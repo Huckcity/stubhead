@@ -101,21 +101,25 @@ def close(a, b, rel=1e-6):
     Tables print at SPSS's display precision, so round the oracle value to the
     decimals shown before comparing (and require the rounding to agree).
     """
-    if a == ".":
-        a = float("nan")
+    shown = str(a).strip()
+    if shown == ".":
+        shown = "nan"
     try:
-        a = float(a); b = float(b)
+        a = float(shown); b = float(b)
     except (TypeError, ValueError):
         return False
     if math.isnan(a) and math.isnan(b):
         return True
     if math.isnan(a) or math.isnan(b):
         return False
-    shown = str(a)
     decimals = len(shown.split(".")[1]) if "." in shown and "e" not in shown.lower() else 0
     # SPSS columns never show more than 3 decimals; allow 5 for safety.
     decimals = min(decimals, 5)
-    return abs(round(b, decimals) - a) < 1e-9 or abs(a - b) <= rel * max(1.0, abs(b))
+    # The cell is the oracle rounded (SPSS: half away from zero) to the shown
+    # decimals; accept anything within half a display unit of the oracle so
+    # binary ties and float noise do not decide the result.
+    unit = 10.0 ** -decimals
+    return abs(a - b) <= 0.5 * unit + 1e-9 * max(1.0, abs(b))
 
 
 def check(path):

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SPSS Syntax",
+  "scopeName": "source.sps",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#system-variables" },
+    { "include": "#functions" },
+    { "include": "#commands" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.sps", "begin": "/\\*", "end": "\\*/" },
+        {
+          "name": "comment.line.sps",
+          "match": "^\\s*\\*.*?(\\.\\s*$|$)"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.single.sps", "begin": "'", "end": "'", "patterns": [{ "name": "constant.character.escape.sps", "match": "''" }] },
+        { "name": "string.quoted.double.sps", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.sps", "match": "\"\"" }] }
+      ]
+    },
+    "system-variables": {
+      "patterns": [
+        { "name": "variable.language.sps", "match": "\\$(CASENUM|SYSMIS|THRU|ALL|LAG)\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.sps",
+          "match": "\\b(ABS|ARSIN|ARTAN|CDFNORM|CDF\\.[A-Z]+|COMPUTE|CONCAT|COS|EXP|LENGTH|LN|LOWER|LTRIM|MAX|MEAN|MIN|MOD|NORMAL|RND|RV\\.[A-Z0-9.]+|SD|SQRT|STRING|SUBSTR|SUM|SYSFUNC|TIME\\.DAYS|TIME\\.HMS|TRIM|UPCASE|VALUE|VARIANCE)\\s*(?=\\()"
+        }
+      ]
+    },
+    "commands": {
+      "patterns": [
+        {
+          "name": "keyword.control.sps",
+          "match": "(?i)^\\s*(ADD|AGGREGATE|ANOVA|APPLY|AUTORECODE|BEGIN|BREAK|CASESTOVARS|CLEAR|COMMENT|COMPUTE|CORRELATIONS|COUNT|CROSSTABS|CTABLES|DATA|DATASET|DEFINE|DELETE|DESCRIPTIVES|DISPLAY|DO|DOCUMENT|ECHO|END|EXAMINE|EXECUTE|EXPORT|FACTOR|FILE|FILTER|FLIP|FORMAT|FORMATS|FREQUENCIES|GET|GLM|GRAPH|IF|INCLUDE|INPUT|INSERT|KEEP|KEYED|LEAVE|LIST|LOGISTIC|LOOP|MATCH|MATRIX|MEANS|MERGE|MISSING|MIXED|NPAR|NUMERIC|OMS|ONEWAY|OUTPUT|PARTIAL|PRESERVE|PRINT|QUICK|RECODE|REG|REGRESSION|RELIABILITY|RENAME|RESTORE|SAVE|SELECT|SET|SHOW|SORT|SPLIT|STRING|SUBTITLE|T|TEMPORARY|TEST|TITLE|TREE|T-TEST|UNIANOVA|VALUE|VARIABLE|VECTOR|WEIGHT|WRITE|XSAVE)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.sps", "match": "(?<![A-Za-z0-9_])[-+]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?(?![A-Za-z0-9_])" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.logical.sps", "match": "(?i)\\b(AND|OR|NOT|EQ|NE|LT|LE|GT|GE)\\b" },
+        { "name": "keyword.operator.sps", "match": "(<=|>=|<>|\\*\\*|[=+\\-*/<>~&|^])" },
+        { "name": "keyword.operator.assignment.sps", "match": "\\." }
+      ]
+    }
+  }
+}

@@ -107,12 +107,10 @@ fn licence_command(args: &[String]) -> anyhow::Result<()> {
 
 fn run_sps(args: &[String]) -> anyhow::Result<()> {
     let path = &args[0];
-    let source = std::fs::read_to_string(path)?;
-    let empty = Dataset::default();
-    let mut session = stubhead_core::Session::new(empty);
-    stubhead_syntax::run(&mut session, &source)?;
+    let mut source = std::fs::read_to_string(path)?;
     let mut format = "csv".to_string();
     let mut out_path: Option<String> = None;
+    let mut data: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -120,6 +118,14 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
             "--html" => format = "html".into(),
             "--xlsx" => format = "xlsx".into(),
             "--spv" => format = "spv".into(),
+            "--data" => {
+                data = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| anyhow::anyhow!("--data needs a path"))?
+                        .clone(),
+                );
+                i += 1;
+            }
             other if (format == "xlsx" || format == "spv") && out_path.is_none() => {
                 out_path = Some(other.to_string());
             }
@@ -127,6 +133,20 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         }
         i += 1;
     }
+    if let Some(dataset) = &data {
+        // Hosted mode: the caller supplies the only dataset and the syntax may
+        // not reach the filesystem or a shell.
+        if let Some(verb) = forbidden_verb(&source) {
+            anyhow::bail!("{verb} is not available when a dataset is supplied with --data");
+        }
+        let absolute = std::fs::canonicalize(dataset)
+            .map_err(|e| anyhow::anyhow!("dataset {}: {e}", dataset))?;
+        let escaped = absolute.display().to_string().replace('\'', "''");
+        source = format!("GET FILE='{escaped}'.\n{source}");
+    }
+    let empty = Dataset::default();
+    let mut session = stubhead_core::Session::new(empty);
+    stubhead_syntax::run(&mut session, &source)?;
     let doc: stubhead_output::Document = session.output.clone().into();
     match format.as_str() {
         "csv" => print!("{}", stubhead_output::items_to_csv(&session.output)),
@@ -145,6 +165,24 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         eprintln!("{line}");
     }
     Ok(())
+}
+
+fn forbidden_verb(source: &str) -> Option<&'static str> {
+    let upper = source.to_ascii_uppercase();
+    for word in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@') {
+        match word {
+            "HOST" => return Some("HOST"),
+            "INCLUDE" => return Some("INCLUDE"),
+            "INSERT" => return Some("INSERT"),
+            "FILE" => return Some("FILE"),
+            "HANDLE" => return Some("FILE HANDLE"),
+            "GET" => return Some("GET"),
+            "SAVE" => return Some("SAVE"),
+            "XSAVE" => return Some("XSAVE"),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn spv_dump(path: &str) -> anyhow::Result<()> {

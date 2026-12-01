@@ -1,0 +1,71 @@
+{
+  "name": "stubhead-sps",
+  "displayName": "Stubhead — SPSS syntax",
+  "description": "Syntax highlighting and one-key runs for SPSS .sps files using the Stubhead engine.",
+  "version": "0.1.0",
+  "publisher": "huckcity",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages", "Data Science"],
+  "keywords": ["spss", "sps", "sav", "statistics", "stubhead"],
+  "main": "./src/extension.js",
+  "activationEvents": ["onLanguage:stubhead-sps"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "stubhead-sps",
+        "aliases": ["SPSS Syntax", "sps"],
+        "extensions": [".sps"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "stubhead-sps",
+        "scopeName": "source.sps",
+        "path": "./syntaxes/stubhead-sps.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "stubhead.runFile",
+        "title": "Stubhead: Run syntax file",
+        "category": "Stubhead"
+      },
+      {
+        "command": "stubhead.runSelection",
+        "title": "Stubhead: Run selected syntax",
+        "category": "Stubhead"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "stubhead.runSelection",
+          "when": "editorLangId == stubhead-sps",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Stubhead",
+      "properties": {
+        "stubhead.binaryPath": {
+          "type": "string",
+          "default": "stubhead",
+          "description": "Path to the stubhead executable."
+        },
+        "stubhead.licence": {
+          "type": "string",
+          "default": "",
+          "description": "Licence key, if one is not installed with `stubhead licence activate`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node test/parser.test.js"
+  }
+}

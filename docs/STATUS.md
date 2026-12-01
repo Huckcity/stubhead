@@ -1,8 +1,7 @@
 # Status
 
-**Milestone:** M1 in progress. Engines are judged; the workbench and the paid
-flow are being verified. Deployment target: Fly app `stubhead`
-(`https://stubhead.fly.dev`) with the Bun server + Rust binary image.
+**Milestone:** M1 shipped (2 Dec 2026). Live at https://stubhead.fly.dev on a
+single Fly machine (in-memory datasets/licences; durable store is M2).
 
 ## Scoreboard (last full run)
 
@@ -39,18 +38,14 @@ Corpus: 186 system files (PSPP, ReadStat, Dataverse, Zenodo, GitHub samples).
 
 ## Next actions
 
-1. Finish agent waves: SAV round-trip, syntax conformance, display precision,
-   web fixes (demo starter syntax, Fly bind).
-2. Full scoreboard on the integrated build; update README/COMPARISON numbers.
-3. Deploy to Fly, set `STUBHEAD_SIGNING_KEY_PEM` and the webhook secret, switch
-   the payment links to `https://stubhead.fly.dev/thanks`.
-4. Complete a sandbox purchase end to end on the deployed host; verify the key
-   with `stubhead licence verify` and run syntax with it.
-5. Public repo + release tag once the numbers are final; memory entry.
+1. Wave 2: CTABLES, MEANS/ONEWAY/GLM, charts, durable store, revocation.
+2. JetBrains plugin and SPSS extension bundle.
+3. Publish the VS Code extension (needs the marketplace publisher account).
+4. Comparison page numbers from the next full scoreboard.
 
 ## Known gaps
 
-* Syntax coverage is the long pole; PSPP conformance is the tracked number.
-* Table display precision now follows PSPP conventions for the six M1 procedures.
+* Syntax coverage is the long pole; PSPP conformance (25.1%) is the tracked number.
+* Display precision matches PSPP for the six M1 procedures.
 * SAV judge misses one file (investigate; likely a pathological fixture).
 * No charts, CTABLES, GLM/LOGISTIC/FACTOR yet (M2/M3).

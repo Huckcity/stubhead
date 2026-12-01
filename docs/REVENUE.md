@@ -11,9 +11,8 @@ approval; nothing live exists.
 | Team | £1,500 / year (5 seats) | `prod_VjSmX6z3HQw92g` | `price_1UhzrARCupACf0ZEkruccuTN` | https://buy.stripe.com/test_7sY00l51TabigNAbuM9Zm1l |
 | Site | £4,900 / year | `prod_VjSmX6z3HQw92g` | `price_1UhzrBRCupACf0ZE8ZKwwEl6` | https://buy.stripe.com/test_fZu6oJcul4QY7d02Yg9Zm1m |
 
-Payment links redirect to `https://stubhead.com/thanks?session_id={CHECKOUT_SESSION_ID}`
-(domain not purchased yet; the Worker will be deployed to a workers.dev host until
-Adam approves the domain).
+Payment links redirect to `https://stubhead.fly.dev/thanks?session_id={CHECKOUT_SESSION_ID}`
+until Adam approves the `stubhead.com` domain.
 
 ## Licence keys
 
@@ -25,10 +24,19 @@ Adam approves the domain).
 * Dev licence for judges: `bench/dev.licence` (gitignored), passed as
   `$STUBHEAD_LICENCE`.
 
-## Still to prove
+## Proven (sandbox)
 
-1. Complete a sandbox checkout with card 4242 4242 4242 4242.
-2. Issue the key automatically (Worker webhook checking the Stripe session) and
-   mail it (Fastmail) with a resend page.
-3. Flip the web app's paid gate to the subscription; free tier = viewer only.
-4. Batching for Adam: domain (stubhead.com), live Stripe objects, nothing else.
+1. Pro purchased on `stubhead.fly.dev` with card 4242 4242 4242 4242; Stripe
+   redirected to `/thanks`.
+2. The production webhook endpoint (`we_1Ui0dWRCupACf0ZEsQ7XA7s4`) verified the
+   signature and issued the Ed25519 key server-side; `/thanks` showed it and
+   `/resend` serves it again.
+3. `stubhead licence verify` accepted the key; `/api/run` returns 402 without it
+   and a table with it; the demo stays free.
+
+## Open
+
+* Durable licence store (single Fly machine today; volume or KV in M2).
+* Revocation on refunds/cancellations (M2).
+* Email delivery of the key (Fastmail) and a support/resend page beyond the link.
+* Live Stripe objects and `stubhead.com` need Adam's approval.

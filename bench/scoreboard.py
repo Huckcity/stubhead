@@ -75,9 +75,9 @@ def main(argv):
             old += "\n| date | " + " | ".join(r["judge"] for r in rows) + " |\n"
             old += "|---|" + "---|" * len(rows) + "\n"
         old += f"| {now} | " + " | ".join(f"{r.get('metric', 0):.1f}%" for r in rows) + " |\n"
-        body = old.split("## History")[1]
+        body = old.split("## History", 1)[1].lstrip("\n")
         head = "\n".join(lines)
-        hist.write_text(head + "\n## History" + body)
+        hist.write_text(head + "\n## History\n\n" + body)
     else:
         hist.write_text("\n".join(lines))
     print(f"wrote {hist}")

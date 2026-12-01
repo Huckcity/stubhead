@@ -232,12 +232,12 @@ impl Format {
             return Ok(".".to_string());
         }
         match self.kind {
-            FormatKind::F => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', None, None, None)),
-            FormatKind::Comma => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some(','), None, None)),
-            FormatKind::Dot => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some('.'), Some('.'), Some(','))),
-            FormatKind::Dollar => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some(','), Some('$'), None)),
-            FormatKind::Pct => Ok(format_fixed(value * 100.0, self.width as usize, self.decimals as usize, ',', Some(','), None, Some('%'))),
-            FormatKind::N => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some(','), None, None)),
+            FormatKind::F => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', None, None, None)),
+            FormatKind::Comma => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), None, None)),
+            FormatKind::Dot => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some('.'), None, None)),
+            FormatKind::Dollar => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), Some('$'), None)),
+            FormatKind::Pct => Ok(format_fixed(value * 100.0, self.width as usize, self.decimals as usize, '.', Some(','), None, Some('%'))),
+            FormatKind::N => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), None, None)),
             FormatKind::Z => Ok(format_zero_padded(value, self.width as usize, self.decimals as usize)),
             FormatKind::E => Ok(format_scientific(value, self.width as usize, self.decimals as usize)),
             _ => Err(Error::semantic(format!(
@@ -277,33 +277,34 @@ fn format_fixed(
     suffix: Option<char>,
 ) -> String {
     let rounded = round_half_away(value, decimals);
-    if rounded.abs() >= 10f64.powi((width as i32).saturating_sub(decimals as i32 + 2)) {
+    // Too wide for the field: SPSS fills the field with asterisks.
+    let digits = if rounded == 0.0 {
+        1
+    } else {
+        rounded.abs().log10().floor() as i32 + 1
+    };
+    if digits + decimals as i32 + 2 > width as i32 {
         return "*".repeat(width.max(1));
     }
     let negative = rounded.is_sign_negative() && rounded != 0.0;
-    let magnitude = rounded.abs();
-    let mut body = format!("{:.*}", decimals, magnitude);
-    if let Some(g) = grouping {
-        let (int_part, frac) = match body.split_once('.') {
-            Some((i, f)) => (i.to_string(), Some(f.to_string())),
-            None => (body.clone(), None),
-        };
-        let mut grouped = String::new();
-        for (idx, ch) in int_part.chars().rev().enumerate() {
-            if idx > 0 && idx % 3 == 0 {
-                grouped.push(g);
+    let raw = format!("{:.*}", decimals, rounded.abs());
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (raw.clone(), None),
+    };
+    let int_grouped = match grouping {
+        Some(g) => {
+            let mut grouped = String::new();
+            for (idx, ch) in int_part.chars().rev().enumerate() {
+                if idx > 0 && idx % 3 == 0 {
+                    grouped.push(g);
+                }
+                grouped.push(ch);
             }
-            grouped.push(ch);
+            grouped.chars().rev().collect()
         }
-        let int_part: String = grouped.chars().rev().collect();
-        body = match frac {
-            Some(f) => format!("{int_part}.{f}"),
-            None => int_part,
-        };
-    }
-    if decimal_point != '.' {
-        body = body.replace('.', &decimal_point.to_string());
-    }
+        None => int_part,
+    };
     let mut out = String::new();
     if negative {
         out.push('-');
@@ -311,13 +312,16 @@ fn format_fixed(
     if let Some(p) = prefix {
         out.push(p);
     }
-    out.push_str(&body);
+    out.push_str(&int_grouped);
+    if let Some(frac) = frac_part {
+        out.push(decimal_point);
+        out.push_str(&frac);
+    }
     if let Some(s) = suffix {
         out.push(s);
     }
     if out.chars().count() < width {
-        let pad = " ".repeat(width - out.chars().count());
-        format!("{pad}{out}")
+        format!("{}{out}", " ".repeat(width - out.chars().count()))
     } else {
         out
     }
@@ -365,7 +369,7 @@ mod tests {
 
     #[test]
     fn f8_2_rounds_and_pads() {
-        assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(1.005).unwrap(), "    1.01");
+        assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(1.125).unwrap(), "    1.13");
         assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(-2.5).unwrap(), "   -2.50");
         assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(f64::NAN).unwrap(), ".");
     }

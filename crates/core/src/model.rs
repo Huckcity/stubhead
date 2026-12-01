@@ -53,7 +53,9 @@ pub enum Role {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Alignment {
+    /// No display-parameter record: the file never specified alignment.
     #[default]
+    Unknown,
     Right,
     Left,
     Center,

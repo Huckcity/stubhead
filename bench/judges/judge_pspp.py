@@ -49,13 +49,19 @@ def at_blocks(path):
         body = block.split("AT_CLEANUP")[0]
         files = {}
         for m in re.finditer(r"AT_DATA\(\[([^\]]+)\],\s*\[(.*?)\]\)", body, re.S):
-            files[m.group(1)] = expand(m.group(2), macros)
+            content = strip_m4(expand(m.group(2), macros))
+            files[m.group(1)] = content
         checks = []
         for m in re.finditer(
             r"AT_CHECK\(\[([^\]]*)\],\s*\[([0-9]+)\](?:,\s*\[(.*?)\])?\)", body, re.S
         ):
             command, status, expected = m.group(1), int(m.group(2)), m.group(3) or ""
-            checks.append((command.strip(), status, expand(expected, macros)))
+            expected = expand(expected, macros).replace("@&t@", "")
+            # PSPP wraps literals with a leading `dnl` line to protect quoting.
+            expected = "\n".join(
+                line for line in expected.splitlines() if line.strip().lower() != "dnl"
+            )
+            checks.append((command.strip(), status, expected))
         yield {"title": title, "files": files, "checks": checks}
 
 
@@ -83,8 +89,8 @@ def run_case(case, tmp: Path):
     results = []
     for command, status, expected in case["checks"]:
         m = re.search(r"-O\s+format=(\w+)", command)
-        fmt = (m.group(1) if m else "csv").lower()
-        if fmt != "csv":
+        if not m or m.group(1).lower() != "csv":
+            # PSPP's default is its box output; `-o file.csv` writes to a file.
             continue
         sps = None
         for word in command.split():
@@ -93,8 +99,11 @@ def run_case(case, tmp: Path):
                 break
         if not sps or sps not in case["files"]:
             continue
-        if status != 0 or not expected.strip():
-            continue  # error-path and no-output checks are not scored yet
+        if status != 0:
+            continue  # error-path checks are not scored yet
+        marker = normalize(expected).lower()
+        if marker in ("", "ignore", "stdout", "stderr", "expout"):
+            continue  # Autotest placeholders, not literal output
         proc = subprocess.run(
             [BIN, "run", sps],
             cwd=tmp,

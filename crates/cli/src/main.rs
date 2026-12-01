@@ -11,7 +11,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("savdump") if args.len() == 2 => savdump(&args[1]),
         Some("vars") if args.len() == 2 => vars(&args[1]),
-        Some("run") if args.len() >= 2 => run_sps(&args[1]),
+        Some("run") if args.len() >= 2 => run_sps(&args[1..]),
+        Some("spv") if args.len() == 2 => spv_dump(&args[1]),
         Some("tokens") if args.len() == 2 => tokens_dump(&args[1]),
         Some("licence") => licence_command(&args[1..]),
         Some("version") | Some("--version") => {
@@ -20,7 +21,7 @@ fn main() -> ExitCode {
         }
         Some("help") | Some("--help") | None => {
             println!(
-                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps>       execute SPSS syntax, output as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
+                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps> [--csv|--html|--xlsx out.xlsx|--spv out.spv]\n  stubhead spv <file.spv>       render an output file as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -104,15 +105,56 @@ fn licence_command(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_sps(path: &str) -> anyhow::Result<()> {
+fn run_sps(args: &[String]) -> anyhow::Result<()> {
+    let path = &args[0];
     let source = std::fs::read_to_string(path)?;
     let empty = Dataset::default();
     let mut session = stubhead_core::Session::new(empty);
     stubhead_syntax::run(&mut session, &source)?;
-    print!("{}", stubhead_output::items_to_csv(&session.output));
+    let mut format = "csv".to_string();
+    let mut out_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--csv" => format = "csv".into(),
+            "--html" => format = "html".into(),
+            "--xlsx" => format = "xlsx".into(),
+            "--spv" => format = "spv".into(),
+            other if (format == "xlsx" || format == "spv") && out_path.is_none() => {
+                out_path = Some(other.to_string());
+            }
+            other => anyhow::bail!("unknown run option {other}"),
+        }
+        i += 1;
+    }
+    let doc: stubhead_output::Document = session.output.clone().into();
+    match format.as_str() {
+        "csv" => print!("{}", stubhead_output::items_to_csv(&session.output)),
+        "html" => print!("{}", stubhead_output::document_to_html(&doc)),
+        "xlsx" => {
+            let out = out_path.ok_or_else(|| anyhow::anyhow!("--xlsx needs a path"))?;
+            stubhead_output::write_xlsx_file(out, &doc)?;
+        }
+        "spv" => {
+            let out = out_path.ok_or_else(|| anyhow::anyhow!("--spv needs a path"))?;
+            stubhead_output::write_spv_file(out, &doc)?;
+        }
+        _ => unreachable!(),
+    }
     for line in &session.log {
         eprintln!("{line}");
     }
+    Ok(())
+}
+
+fn spv_dump(path: &str) -> anyhow::Result<()> {
+    let doc = stubhead_output::read_spv_file(path)?;
+    let items: Vec<stubhead_core::OutputItem> = doc.items.iter().filter_map(|item| match item {
+        stubhead_output::DocItem::Table(t) => Some(stubhead_core::OutputItem::Table(t.clone())),
+        stubhead_output::DocItem::Text(s) => Some(stubhead_core::OutputItem::Text(s.clone())),
+        _ => None,
+    }).collect();
+    print!("{}", stubhead_output::items_to_csv(&items));
     Ok(())
 }
 

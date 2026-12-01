@@ -1,0 +1,34 @@
+# Revenue state
+
+Sandbox only (ALGD Tests, `acct_1UKdiKRCupACf0ZE`). Live objects need Adam's
+approval; nothing live exists.
+
+## Products and prices (Stripe sandbox)
+
+| Tier | Price | Product | Price ID | Payment link |
+|---|---|---|---|---|
+| Pro | £390 / year / seat | `prod_VjSmX6z3HQw92g` | `price_1Uhzr4RCupACf0ZEfIdxmOML` | https://buy.stripe.com/test_eVq5kF1PH2IQ8h4aqI9Zm1k |
+| Team | £1,500 / year (5 seats) | `prod_VjSmX6z3HQw92g` | `price_1UhzrARCupACf0ZEkruccuTN` | https://buy.stripe.com/test_7sY00l51TabigNAbuM9Zm1l |
+| Site | £4,900 / year | `prod_VjSmX6z3HQw92g` | `price_1UhzrBRCupACf0ZE8ZKwwEl6` | https://buy.stripe.com/test_fZu6oJcul4QY7d02Yg9Zm1m |
+
+Payment links redirect to `https://stubhead.com/thanks?session_id={CHECKOUT_SESSION_ID}`
+(domain not purchased yet; the Worker will be deployed to a workers.dev host until
+Adam approves the domain).
+
+## Licence keys
+
+* Ed25519 offline keys, format `SBH1.<b64url(payload)>.<b64url(sig)>`.
+* Verification is in `crates/licence` with the public key compiled in.
+* Signer: `bench/licence_sign.py` (private key at
+  `~/.config/stubhead/licence-signing.pem`, never committed).
+* CLI: `stubhead licence status|activate|verify`.
+* Dev licence for judges: `bench/dev.licence` (gitignored), passed as
+  `$STUBHEAD_LICENCE`.
+
+## Still to prove
+
+1. Complete a sandbox checkout with card 4242 4242 4242 4242.
+2. Issue the key automatically (Worker webhook checking the Stripe session) and
+   mail it (Fastmail) with a resend page.
+3. Flip the web app's paid gate to the subscription; free tier = viewer only.
+4. Batching for Adam: domain (stubhead.com), live Stripe objects, nothing else.

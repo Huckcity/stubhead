@@ -13,13 +13,14 @@ fn main() -> ExitCode {
         Some("vars") if args.len() == 2 => vars(&args[1]),
         Some("run") if args.len() >= 2 => run_sps(&args[1]),
         Some("tokens") if args.len() == 2 => tokens_dump(&args[1]),
+        Some("licence") => licence_command(&args[1..]),
         Some("version") | Some("--version") => {
             println!("stubhead {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some("help") | Some("--help") | None => {
             println!(
-                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps>       execute SPSS syntax, output as CSV\n",
+                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps>       execute SPSS syntax, output as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -70,6 +71,35 @@ fn tokens_dump(path: &str) -> anyhow::Result<()> {
     let tokens = stubhead_syntax::tokenizer::tokenize(&source)?;
     for t in tokens {
         println!("{:?}", t);
+    }
+    Ok(())
+}
+
+fn licence_command(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("status") | None => match stubhead_licence::current() {
+            None => println!("Free tier: no licence installed. Buy at {}", stubhead_licence::BUY_URL),
+            Some(Ok(l)) => println!(
+                "{} licence for {} ({} seat{}), expires {}",
+                l.tier.as_str().to_uppercase(),
+                l.email,
+                l.seats,
+                if l.seats == 1 { "" } else { "s" },
+                l.expiry_date()
+            ),
+            Some(Err(e)) => println!("Licence problem: {e}"),
+        },
+        Some("activate") => {
+            let key = args.get(1).ok_or_else(|| anyhow::anyhow!("activate needs a key"))?;
+            let l = stubhead_licence::activate(key)?;
+            println!("Activated {} licence, expires {}", l.tier.as_str(), l.expiry_date());
+        }
+        Some("verify") => {
+            let key = args.get(1).ok_or_else(|| anyhow::anyhow!("verify needs a key"))?;
+            let l = stubhead_licence::verify(key)?;
+            println!("Valid {} licence for {}, expires {}", l.tier.as_str(), l.email, l.expiry_date());
+        }
+        Some(other) => anyhow::bail!("unknown licence command {other}"),
     }
     Ok(())
 }

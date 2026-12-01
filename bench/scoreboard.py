@@ -48,6 +48,9 @@ def main(argv):
     rows.append(run_judge("judge_sav", sav_args, "sav.json"))
     pspp_args = ["--limit", sample] if sample else []
     rows.append(run_judge("judge_pspp", pspp_args, "pspp.json"))
+    for name in ["judge_stats", "judge_spv", "judge_e2e"]:
+        if (JUDGES / f"{name}.py").exists():
+            rows.append(run_judge(name, [], f"{name.split('_', 1)[1]}.json"))
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [

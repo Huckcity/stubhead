@@ -13,5 +13,6 @@ stubhead-core = { workspace = true }
 stubhead-sav = { workspace = true }
 stubhead-output = { workspace = true }
 stubhead-syntax = { workspace = true }
+stubhead-licence = { workspace = true }
 anyhow.workspace = true
 serde_json.workspace = true

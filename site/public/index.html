@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Inspect survey files, run SPSS syntax and read your results in one careful workbench.">
+    <title>Stubhead — the survey syntax workbench</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/app.ts"></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <div class="masthead-note">
+          <span class="eyebrow">SURVEY COMPUTING / 01</span>
+          <p>Syntax in. Tables out. Your data stays in view.</p>
+        </div>
+        <div class="plan-strip" aria-label="Plan information">
+          <span class="plan-free">FREE <b>£0</b></span>
+          <span class="plan-divider" aria-hidden="true"></span>
+          <span class="plan-pro">PRO <b>£390 / seat / year</b></span>
+          <a id="upgrade" class="button button-small button-quiet" href="#pricing">Plans</a>
+        </div>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="page-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> THE SPSS-COMPATIBLE WORKBENCH</p>
+            <h1 id="page-title">From survey file<br>to <em>finished table.</em></h1>
+            <p class="hero-deck">Open the .sav you already have. Run the syntax you already trust. Keep every result beside its source.</p>
+          </div>
+          <div class="hero-index" aria-label="Workbench reference">
+            <span>FIELD NOTE</span>
+            <strong>001</strong>
+            <span>DATA → SYNTAX → OUTPUT</span>
+          </div>
+        </section>
+
+        <section id="workbench" class="workbench" aria-label="Stubhead analysis workbench">
+          <div class="workbench-head">
+            <div class="workbench-title">
+              <p class="eyebrow">WORKBENCH / 01</p>
+              <p id="dataset-summary" class="workbench-summary">A file, a question, a table.</p>
+            </div>
+            <div class="load-actions">
+              <button id="use-demo" class="button button-primary" type="button">Load the 500-case demo</button>
+              <button id="choose-file" class="button button-secondary" type="button">Choose .sav file</button>
+              <input id="file-input" class="visually-hidden" type="file" accept=".sav,.zsav" aria-label="Choose a SAV or ZSAV file" tabindex="-1" aria-hidden="true">
+            </div>
+          </div>
+          <div id="dropzone" class="dropzone" aria-label="File drop area">
+            <span class="dropzone-symbol" aria-hidden="true">↳</span>
+            <span>or drop a <b>.sav</b> / <b>.zsav</b> file here <small>100 MB maximum</small></span>
+          </div>
+
+          <div class="workspace-grid">
+            <aside id="dataset-panel" class="panel dataset-panel" aria-labelledby="dataset-heading">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">01 / SOURCE</p>
+                  <h2 id="dataset-heading">Dataset</h2>
+                </div>
+                <span id="dataset-status" class="status-chip">NO FILE</span>
+              </div>
+              <div id="dataset-empty" class="empty-card">
+                <span class="empty-mark" aria-hidden="true">∅</span>
+                <p>Your dictionary will appear here.</p>
+                <small>Load the demo or choose a local file to begin.</small>
+              </div>
+              <div id="dataset-detail" hidden>
+                <div class="dataset-facts">
+                  <span id="dataset-file-name" class="dataset-file-name"></span>
+                  <span id="dataset-case-count" class="fact-count"></span>
+                </div>
+                <div class="section-rule"><span>VARIABLE DICTIONARY</span><span id="variable-count">0 FIELDS</span></div>
+                <ul id="variable-list" class="variable-list" aria-label="Variable dictionary"></ul>
+                <details id="preview-section" class="preview-section">
+                  <summary>First 200 rows <span id="preview-count">0 shown</span></summary>
+                  <div id="preview-table-wrap" class="table-scroll preview-scroll"></div>
+                </details>
+              </div>
+              <p id="dataset-error" class="inline-error" role="alert" hidden></p>
+            </aside>
+
+            <section id="syntax-panel" class="panel syntax-panel" aria-labelledby="syntax-heading">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">02 / INSTRUCTIONS</p>
+                  <h2 id="syntax-heading">Syntax</h2>
+                </div>
+                <span class="syntax-hint">Ctrl / ⌘ + Enter to run</span>
+              </div>
+              <label class="visually-hidden" for="syntax">SPSS syntax editor</label>
+              <textarea id="syntax" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-describedby="syntax-help" placeholder="DESCRIPTIVES VARIABLES=age income satisfaction."></textarea>
+              <div class="editor-foot">
+                <p id="syntax-help">Use SPSS-style commands. The loaded dataset is attached automatically.</p>
+                <button id="run" class="button button-primary run-button" type="button" disabled><span class="run-glyph" aria-hidden="true">▶</span> Run syntax</button>
+              </div>
+              <div class="sample-strip" aria-label="Sample syntax snippets">
+                <span class="sample-label">START WITH</span>
+                <button class="sample-button" type="button" data-sample="descriptives">DESCRIPTIVES</button>
+                <button class="sample-button" type="button" data-sample="frequencies">FREQUENCIES</button>
+              </div>
+              <p id="run-status" class="run-status" role="status" aria-live="polite"></p>
+            </section>
+
+            <section id="output-panel" class="panel output-panel" aria-labelledby="output-heading">
+              <div class="panel-heading output-heading-row">
+                <div>
+                  <p class="eyebrow">03 / RESULTS</p>
+                  <h2 id="output-heading">Output</h2>
+                </div>
+                <div class="output-actions">
+                  <button id="download-csv" class="button button-small button-quiet" type="button" disabled>CSV</button>
+                  <button id="download-html" class="button button-small button-quiet" type="button" disabled>HTML</button>
+                </div>
+              </div>
+              <div id="output-empty" class="output-empty">
+                <div class="output-rule" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+                <p>Results land here, ready to review.</p>
+                <small>Load a dataset, then run a procedure.</small>
+              </div>
+              <div id="output-error" class="output-error" role="alert" hidden>
+                <span class="error-mark" aria-hidden="true">!</span>
+                <div><strong>Run did not complete</strong><p id="output-error-message"></p></div>
+              </div>
+              <div id="output-results" hidden>
+                <p id="output-status" class="output-status" role="status" aria-live="polite"></p>
+                <div id="output-table-wrap" class="output-table-list"></div>
+              </div>
+            </section>
+          </div>
+          <div class="workbench-foot">
+            <span><i aria-hidden="true"></i> SESSION FILES EXPIRE AFTER 1 HOUR</span>
+            <span>SESSION WORKBENCH · USER PATHS REJECTED</span>
+          </div>
+        </section>
+
+        <section id="pricing" class="pricing-section" aria-labelledby="pricing-heading">
+          <div class="pricing-intro">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> PRICING / ANNUAL LICENCES</p>
+            <h2 id="pricing-heading">Buy the room your work needs.</h2>
+            <p>Start with the free viewer. Add a licence when your team needs full syntax, exports or batch work.</p>
+            <span class="sandbox-note">SANDBOX CHECKOUT · TEST PAYMENTS ONLY</span>
+          </div>
+          <div class="pricing-grid">
+            <article class="price-card price-card-featured">
+              <p class="eyebrow">FOR THE ANALYST</p>
+              <h3>Pro</h3>
+              <p class="price-amount"><strong>£390</strong><span>/ seat / year</span></p>
+              <p class="price-description">Full procedure set, syntax, exports and .spv support.</p>
+              <a class="button button-primary" href="/checkout?tier=pro">Choose Pro</a>
+            </article>
+            <article class="price-card">
+              <p class="eyebrow">FOR THE RESEARCH TEAM</p>
+              <h3>Team</h3>
+              <p class="price-amount"><strong>£1,500</strong><span>/ year · 5 seats</span></p>
+              <p class="price-description">Shared templates, batch runs and an audit log for five people.</p>
+              <a class="button button-secondary" href="/checkout?tier=team">Choose Team</a>
+            </article>
+            <article class="price-card">
+              <p class="eyebrow">FOR THE ORGANISATION</p>
+              <h3>Site</h3>
+              <p class="price-amount"><strong>£4,900</strong><span>/ year</span></p>
+              <p class="price-description">Unlimited internal seats, SSO and an on-prem binary.</p>
+              <a class="button button-secondary" href="/checkout?tier=site">Choose Site</a>
+            </article>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan"><span>Free · £0</span><span class="footer-separator" aria-hidden="true">/</span><span>Pro · £390 per seat / year</span><a id="upgrade-footer" class="text-link" href="#pricing">See all plans</a></div>
+        </footer>
+        <dialog id="upgrade-dialog" class="upgrade-dialog" aria-labelledby="upgrade-title">
+          <div class="dialog-sheet">
+            <button id="close-upgrade" class="dialog-close" type="button" aria-label="Close upgrade information">×</button>
+            <p class="eyebrow">LICENCE / PRO</p>
+            <h2 id="upgrade-title">Keep your own file in the workflow.</h2>
+            <p>Syntax runs on uploaded datasets need a valid licence. Pro is £390 per seat per year; the checkout buttons use the Stripe sandbox.</p>
+            <div class="dialog-actions">
+              <a class="button button-primary" href="/checkout?tier=pro">Choose Pro · £390 / year</a>
+              <button id="close-upgrade-secondary" class="button button-secondary" type="button">Stay with Free</button>
+            </div>
+          </div>
+        </dialog>
+      </main>
+    </div>
+  </body>
+</html>

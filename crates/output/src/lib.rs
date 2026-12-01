@@ -1,13 +1,45 @@
-//! Exporters for the output IR: CSV (PSPP-compatible), HTML and JSON.
+//! Output engine: exporters for the output IR and the SPV viewer format.
+//!
+//! * CSV in the shape PSPP's `-O format=csv` produces.
+//! * HTML fragments and standalone documents.
+//! * XLSX workbooks, one sheet per table.
+//! * `.spv` read and write, including the light pivot-table binary member.
 
-use stubhead_core::{Cell, OutputItem, Table};
+use stubhead_core::{OutputItem, Table};
 
-fn cell_text(cell: &Cell) -> String {
-    match cell {
-        Cell::Num(v, d) => format!("{:.1$}", v, *d as usize),
-        Cell::Text(s) => s.clone(),
-        Cell::Empty => String::new(),
+pub mod doc;
+pub mod html;
+pub mod light;
+pub mod spv;
+pub mod xlsx;
+pub mod xml;
+pub mod zip;
+
+pub use doc::{DocItem, Document, Heading};
+pub use html::{cell_text, document_to_html, html_escape, items_to_html, table_to_html};
+pub use spv::{read_spv, read_spv_file, write_spv, write_spv_file};
+pub use xlsx::{write_xlsx, write_xlsx_file};
+
+/// SPSS prints numbers without a leading zero (`.50`, `-.03`) and system
+/// missing as `.`.
+pub fn spss_number(value: f64, decimals: u8) -> String {
+    if value.is_nan() {
+        return ".".to_string();
     }
+    let d = decimals as usize;
+    let factor = 10f64.powi(d as i32);
+    let scaled = (value * factor).abs();
+    let rounded = (scaled + 0.5).floor() / factor * value.signum();
+    let mut body = format!("{:.*}", d, rounded.abs());
+    if rounded.is_sign_negative() && rounded != 0.0 {
+        body.insert(0, '-');
+    }
+    if body.starts_with("0.") {
+        body.remove(0);
+    } else if body.starts_with("-0.") {
+        body.remove(1);
+    }
+    body
 }
 
 /// Render one table as RFC 4180 CSV with a `Table: <title>` header line, the
@@ -53,44 +85,10 @@ fn csv_escape(s: String) -> String {
     }
 }
 
-pub fn table_to_html(table: &Table) -> String {
-    let mut out = String::new();
-    out.push_str("<table class=\"sh-table\">\n<caption>");
-    out.push_str(&html_escape(&table.title));
-    out.push_str("</caption>\n<thead><tr>");
-    for title in &table.column_titles {
-        out.push_str("<th>");
-        out.push_str(&html_escape(title));
-        out.push_str("</th>");
-    }
-    out.push_str("</tr></thead>\n<tbody>\n");
-    for row in &table.rows {
-        out.push_str("<tr>");
-        for cell in row {
-            let class = match cell {
-                Cell::Num(..) => " class=\"num\"",
-                _ => "",
-            };
-            out.push_str(&format!("<td{class}>"));
-            out.push_str(&html_escape(&cell_text(cell)));
-            out.push_str("</td>");
-        }
-        out.push_str("</tr>\n");
-    }
-    out.push_str("</tbody>\n</table>\n");
-    out
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stubhead_core::{Cell, OutputItem, Table};
 
     #[test]
     fn csv_has_table_header_and_numbers() {
@@ -102,9 +100,41 @@ mod tests {
     }
 
     #[test]
+    fn spss_number_style() {
+        assert_eq!(spss_number(0.5, 2), ".50");
+        assert_eq!(spss_number(-0.031, 2), "-.03");
+        assert_eq!(spss_number(0.0, 2), ".00");
+        assert_eq!(spss_number(7.07, 2), "7.07");
+        assert_eq!(spss_number(500.0, 0), "500");
+        assert_eq!(spss_number(f64::NAN, 2), ".");
+    }
+
+    #[test]
     fn csv_escapes_commas() {
         let mut t = Table::new("x", vec!["a".into()]);
         t.push_row(vec![Cell::Text("a,b".into())]);
         assert!(table_to_csv(&t).contains("\"a,b\""));
+    }
+
+    #[test]
+    fn csv_ignores_headings() {
+        let doc = Document::new()
+            .with(DocItem::text("log line"))
+            .with(DocItem::Heading(Heading {
+                label: "Section".into(),
+                command: None,
+                level: 1,
+            }));
+        let items = doc.to_output_items();
+        assert_eq!(items_to_csv(&items), "log line\n");
+    }
+
+    #[test]
+    fn document_api_round_trips_output_items() {
+        let mut t = Table::new("t", vec!["a".into()]);
+        t.push_row(vec![Cell::Num(1.0, 0)]);
+        let items = vec![OutputItem::Table(t), OutputItem::PageBreak];
+        let doc = Document::from(items.clone());
+        assert_eq!(doc.to_output_items(), items);
     }
 }

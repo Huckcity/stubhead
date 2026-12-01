@@ -5,8 +5,9 @@ files, run your existing `.sps` syntax, get the tables — in a browser, on the
 command line, in CI. Built to run an agency's or a research group's SPSS
 workflow without an IBM licence server.
 
-Work in progress. Numbers below are from the scoreboard of the current commit;
-they are not marketing claims.
+Live workbench: **https://stubhead.fly.dev** (free demo + paid Pro via Stripe
+sandbox). Numbers below come from the scoreboard of the current commit; they
+are not marketing claims.
 
 ## Status
 

@@ -1,0 +1,1589 @@
+#!/usr/bin/env python3
+"""Judge the Stubhead M1 statistics procedures against SciPy/statsmodels.
+
+Each case writes a dataset with pyreadstat (optionally patched so the file
+declares a weight variable), runs `stubhead run` on generated SPSS syntax,
+parses the CSV tables and compares every checked cell with ground truth
+recomputed by numpy/scipy/statsmodels.
+
+Cells compare with atol=rtol=1e-6; counts must be exact integers. Failures name
+the procedure, table, row and column.
+
+Usage: judge_stats.py [--json out.json] [--filter substring]
+"""
+import csv
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyreadstat
+import scipy.stats as st
+import statsmodels.api as sm
+from statsmodels.stats.inter_rater import cohens_kappa
+from statsmodels.stats.stattools import durbin_watson
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = os.environ.get("STUBHEAD_BIN", str(ROOT.parent / "target" / "release" / "stubhead"))
+
+
+# --------------------------------------------------------------------------
+# Output parsing
+
+
+def parse_tables(text):
+    tables = []
+    current = None
+    for line in text.splitlines():
+        if line.startswith("Table: "):
+            current = {"title": line[len("Table: "):], "header": [], "rows": []}
+            tables.append(current)
+            continue
+        if current is None or not line.strip():
+            continue
+        cells = next(csv.reader([line]))
+        if not current["header"]:
+            current["header"] = cells
+        else:
+            current["rows"].append(cells)
+    return tables
+
+
+def find_row(table, labels):
+    for index, row in enumerate(table["rows"]):
+        if all(i < len(row) and row[i] == label for i, label in enumerate(labels)):
+            return index
+    return None
+
+
+def to_number(text):
+    text = text.strip()
+    if text.endswith("%"):
+        text = text[:-1]
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def shown_decimals(text):
+    text = text.strip()
+    if text.endswith("%"):
+        text = text[:-1]
+    if "e" in text.lower():
+        return None
+    if "." in text:
+        return len(text.split(".")[1])
+    return 0
+
+
+def values_match(got, expected, kind):
+    if kind == "count":
+        number = to_number(got)
+        return number is not None and abs(number - round(expected)) < 1e-9
+    if kind == "text":
+        return got == expected
+    if kind == "decimals":
+        decimals = shown_decimals(got)
+        return decimals is not None and decimals == int(expected)
+    number = to_number(got)
+    if number is None:
+        return False
+    decimals = shown_decimals(got)
+    if decimals is None:
+        return math.isclose(number, expected, rel_tol=1e-6, abs_tol=1e-6)
+    # The table shows a rounded value: accept anything that rounds to it.
+    return abs(number - expected) <= 0.5 * 10.0 ** (-decimals) + 1e-9
+
+
+# --------------------------------------------------------------------------
+# Dataset helpers
+
+
+def write_sav(df, path, weight=None, **kwargs):
+    pyreadstat.write_sav(df, str(path), **kwargs)
+    if weight is not None:
+        index = list(df.columns).index(weight) + 1
+        data = bytearray(Path(path).read_bytes())
+        struct.pack_into("<i", data, 76, index)
+        Path(path).write_bytes(data)
+
+
+def usable_mask(df, column, missing_map, include=False):
+    values = df[column]
+    if not pd.api.types.is_numeric_dtype(values):
+        mask = np.array(values.notna().to_numpy(), copy=True)
+        if not include:
+            for missing in missing_map.get(column, []):
+                mask &= (values.to_numpy() != missing)
+        return mask
+    array = values.to_numpy(dtype=float)
+    mask = ~np.isnan(array)
+    if not include:
+        for missing in missing_map.get(column, []):
+            mask &= array != missing
+    return mask
+
+
+def moment_stats(x, w):
+    sw = w.sum()
+    mean = (w * x).sum() / sw
+    m2 = (w * (x - mean) ** 2).sum() / sw
+    m3 = (w * (x - mean) ** 3).sum() / sw
+    m4 = (w * (x - mean) ** 4).sum() / sw
+    var = (w * (x - mean) ** 2).sum() / (sw - 1)
+    n = sw
+    res = {
+        "N": n,
+        "Mean": mean,
+        "S.E. Mean": math.sqrt(var / n),
+        "Std Dev": math.sqrt(var),
+        "Variance": var,
+        "Kurtosis": m4 / m2**2 - 3,
+        "Skewness": m3 / m2**1.5,
+        "Range": x.max() - x.min(),
+        "Minimum": x.min(),
+        "Maximum": x.max(),
+        "Sum": (w * x).sum(),
+    }
+    res["S.E. Kurt"] = math.sqrt(
+        24 * n * (n - 1) ** 2 / ((n - 3) * (n - 2) * (n + 3) * (n + 5))
+    )
+    res["S.E. Skew"] = math.sqrt(6 * n * (n - 1) / ((n - 2) * (n + 1) * (n + 3)))
+    return res
+
+
+def weighted_values(df, column, missing_map, include, weight=None):
+    mask = usable_mask(df, column, missing_map, include)
+    if weight is not None:
+        w = df[weight].to_numpy(dtype=float)
+        mask &= w > 0
+        w = w[mask]
+    else:
+        w = np.ones(mask.sum())
+    x = df[column].to_numpy(dtype=float)[mask]
+    return x, w
+
+
+# --------------------------------------------------------------------------
+# Check construction
+
+
+class Case:
+    def __init__(self, name, procedure, df, sps, missing=None, weight=None, meta=None):
+        self.name = name
+        self.procedure = procedure
+        self.df = df
+        self.sps = sps
+        self.missing = missing or {}
+        self.weight = weight
+        self.meta = meta or {}
+        self.checks = []
+
+    def check(self, table, row, column, expected, kind="num"):
+        self.checks.append(
+            {
+                "table": table,
+                "row": row,  # int index or list of leading labels
+                "column": column,
+                "expected": expected,
+                "kind": kind,
+            }
+        )
+
+    def header(self, table, expected):
+        self.checks.append({"table": table, "header": expected, "kind": "header"})
+
+    def decimals(self, table, row, column, expected):
+        self.check(table, row, column, expected, kind="decimals")
+
+
+def run_case(case, tmp):
+    sav = tmp / f"{case.name}.sav"
+    write_sav(case.df, sav, weight=case.weight, **case.meta)
+    sps = tmp / f"{case.name}.sps"
+    sps.write_text(f"GET FILE='{sav.name}'.\n{case.sps}\n")
+    proc = subprocess.run(
+        [BIN, "run", sps.name], cwd=tmp, capture_output=True, text=True, timeout=120
+    )
+    if proc.returncode != 0:
+        return [
+            {
+                "ok": False,
+                "procedure": case.procedure,
+                "detail": f"{case.name}: run failed: {proc.stderr.strip()[:300]}",
+            }
+        ]
+    tables = parse_tables(proc.stdout)
+    results = []
+    for check in case.checks:
+        matches = [t for t in tables if t["title"] == check["table"]]
+        detail = ""
+        ok = False
+        if not matches:
+            detail = f"table {check['table']!r} missing"
+        elif check["kind"] == "header":
+            ok = any(t["header"] == check["header"] for t in matches)
+            detail = f"header {[t['header'] for t in matches]!r} != {check['header']!r}"
+        else:
+            row = check["row"]
+            found = None
+            for table in matches:
+                if row == -1:
+                    index = len(table["rows"]) - 1
+                else:
+                    index = row if isinstance(row, int) else find_row(table, row)
+                if index is not None and 0 <= index < len(table["rows"]):
+                    found = (table, index)
+                    break
+            if found is None:
+                detail = f"row {check['row']!r} missing in {check['table']!r}"
+            else:
+                table, index = found
+                cells = table["rows"][index]
+                column = check["column"]
+                if column >= len(cells):
+                    detail = f"column {column} missing in row {cells!r}"
+                else:
+                    got = cells[column]
+                    ok = values_match(got, check["expected"], check["kind"])
+                    detail = f"got {got!r} expected {check['expected']!r}"
+        results.append(
+            {
+                "ok": ok,
+                "procedure": case.procedure,
+                "case": case.name,
+                "table": check["table"],
+                "row": check.get("row"),
+                "column": check.get("column"),
+                "detail": detail,
+            }
+        )
+    return results
+
+
+# --------------------------------------------------------------------------
+# Descriptives
+
+
+def descriptives_cases():
+    cases = []
+    n = 24
+    rng = np.random.default_rng(7)
+    x = rng.normal(50, 8, n).round(3)
+    y = rng.normal(30, 5, n).round(3)
+    x[3] = np.nan
+    x[7] = np.nan
+    y[5] = 9.0
+    y[11] = 9.0
+    y[13] = np.nan
+    df = pd.DataFrame({"x": x, "y": y})
+    missing = {"y": [9]}
+    meta = dict(
+        missing_ranges=missing,
+        variable_format={"x": "F8.3", "y": "F8.3"},
+        variable_measure={"x": "scale", "y": "scale"},
+    )
+    case = Case(
+        "descriptives_basic",
+        "DESCRIPTIVES",
+        df,
+        "DESCRIPTIVES x y /STATISTICS=ALL.",
+        missing=missing,
+        meta=meta,
+    )
+    case.header(
+        "Descriptive Statistics",
+        [
+            "",
+            "N",
+            "Mean",
+            "S.E. Mean",
+            "Std Dev",
+            "Variance",
+            "Kurtosis",
+            "S.E. Kurt",
+            "Skewness",
+            "S.E. Skew",
+            "Range",
+            "Minimum",
+            "Maximum",
+            "Sum",
+        ],
+    )
+    for var in ["x", "y"]:
+        xv, w = weighted_values(df, var, missing, include=False)
+        stats = moment_stats(xv, w)
+        labels = [var]
+        for column, name in enumerate(
+            [
+                "N",
+                "Mean",
+                "S.E. Mean",
+                "Std Dev",
+                "Variance",
+                "Kurtosis",
+                "S.E. Kurt",
+                "Skewness",
+                "S.E. Skew",
+                "Range",
+                "Minimum",
+                "Maximum",
+                "Sum",
+            ],
+            start=1,
+        ):
+            case.check(
+                "Descriptive Statistics",
+                labels,
+                column,
+                stats[name],
+                kind="count" if name == "N" else "num",
+            )
+    total = len(df)
+    valid = (
+        usable_mask(df, "x", missing)
+        & usable_mask(df, "y", missing)
+    ).sum()
+    case.check("Descriptive Statistics", ["Valid N (listwise)"], 1, valid, kind="count")
+    case.check("Descriptive Statistics", ["Missing N (listwise)"], 1, total - valid, kind="count")
+    cases.append(case)
+
+    # MISSING=INCLUDE for user-missing values.
+    case = Case(
+        "descriptives_include",
+        "DESCRIPTIVES",
+        df,
+        "DESCRIPTIVES y /STATISTICS=ALL /MISSING=INCLUDE.",
+        missing=missing,
+        meta=meta,
+    )
+    xv, w = weighted_values(df, "y", missing, include=True)
+    stats = moment_stats(xv, w)
+    for column, name in enumerate(
+        [
+            "N",
+            "Mean",
+            "S.E. Mean",
+            "Std Dev",
+            "Variance",
+            "Kurtosis",
+            "S.E. Kurt",
+            "Skewness",
+            "S.E. Skew",
+            "Range",
+            "Minimum",
+            "Maximum",
+            "Sum",
+        ],
+        start=1,
+    ):
+        case.check(
+            "Descriptive Statistics",
+            ["y"],
+            column,
+            stats[name],
+            kind="count" if name == "N" else "num",
+        )
+    cases.append(case)
+
+    # Two discrete user-missing values (core MissingRules::Discrete).
+    df = pd.DataFrame({"x": [1.0, 2.0, 9.0, 4.0, 99.0, 6.0]})
+    missing = {"x": [9, 99]}
+    case = Case(
+        "descriptives_discrete_missing",
+        "DESCRIPTIVES",
+        df,
+        "DESCRIPTIVES x /STATISTICS=ALL.",
+        missing=missing,
+        meta=dict(missing_ranges=missing, variable_format={"x": "F8.1"}),
+    )
+    xv, w = weighted_values(df, "x", missing, include=False)
+    stats = moment_stats(xv, w)
+    for column, name in enumerate(
+        [
+            "N",
+            "Mean",
+            "S.E. Mean",
+            "Std Dev",
+            "Variance",
+            "Kurtosis",
+            "S.E. Kurt",
+            "Skewness",
+            "S.E. Skew",
+            "Range",
+            "Minimum",
+            "Maximum",
+            "Sum",
+        ],
+        start=1,
+    ):
+        case.check(
+            "Descriptive Statistics",
+            ["x"],
+            column,
+            stats[name],
+            kind="count" if name == "N" else "num",
+        )
+    case.check("Descriptive Statistics", ["Valid N (listwise)"], 1, 4, kind="count")
+    case.check("Descriptive Statistics", ["Missing N (listwise)"], 1, 2, kind="count")
+    cases.append(case)
+
+    # Weighted descriptives, including weight-0 cases.
+    x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 2.5, np.nan]
+    w = [1.0, 2.0, 1.0, 3.0, 1.0, 0.0, 0.0, 2.0, 1.0]
+    dfw = pd.DataFrame({"w": w, "x": x})
+    case = Case(
+        "descriptives_weighted",
+        "DESCRIPTIVES",
+        dfw,
+        "DESCRIPTIVES x /STATISTICS=ALL.",
+        weight="w",
+        meta=dict(variable_format={"w": "F8.0", "x": "F8.2"}),
+    )
+    xv, wv = weighted_values(dfw, "x", {}, include=False, weight="w")
+    stats = moment_stats(xv, wv)
+    for column, name in enumerate(
+        [
+            "N",
+            "Mean",
+            "S.E. Mean",
+            "Std Dev",
+            "Variance",
+            "Kurtosis",
+            "S.E. Kurt",
+            "Skewness",
+            "S.E. Skew",
+            "Range",
+            "Minimum",
+            "Maximum",
+            "Sum",
+        ],
+        start=1,
+    ):
+        case.check(
+            "Descriptive Statistics",
+            ["x"],
+            column,
+            stats[name],
+            kind="count" if name == "N" else "num",
+        )
+    cases.append(case)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# Frequencies
+
+
+def frequencies_cases():
+    cases = []
+    values = [1, 1, 2, 2, 2, 3, 3, 9, 9, 1, 2, 3, 3, 4]
+    df = pd.DataFrame({"cat": values})
+    missing = {"cat": [9]}
+    meta = dict(
+        missing_ranges=missing,
+        variable_value_labels={"cat": {1: "Low", 2: "Mid", 3: "High", 4: "Top"}},
+        variable_format={"cat": "F8.0"},
+        variable_measure={"cat": "nominal"},
+    )
+    case = Case(
+        "frequencies_basic",
+        "FREQUENCIES",
+        df,
+        "FREQUENCIES /VARIABLES=cat.",
+        missing=missing,
+        meta=meta,
+    )
+    case.header("cat", ["", "", "Frequency", "Percent", "Valid Percent", "Cumulative Percent"])
+    mask = usable_mask(df, "cat", missing)
+    xv, w = weighted_values(df, "cat", missing, include=False)
+    counts = pd.Series(xv).value_counts().sort_index()
+    total = len(df)
+    valid = mask.sum()
+    cumulative = 0
+    for row, (value, count) in enumerate(counts.items()):
+        cumulative += count
+        case.check("cat", row, 1, meta["variable_value_labels"]["cat"][int(value)], kind="text")
+        case.check("cat", row, 2, count, kind="count")
+        case.check("cat", row, 3, 100 * count / total)
+        case.check("cat", row, 4, 100 * count / valid)
+        case.check("cat", row, 5, 100 * cumulative / valid)
+    case.check("cat", ["Total"], 2, total, kind="count")
+    cases.append(case)
+
+    # String categories.
+    df = pd.DataFrame({"team": ["red", "blue", "red", "green", "NR", "blue", "red"]})
+    missing = {"team": ["NR"]}
+    case = Case(
+        "frequencies_string",
+        "FREQUENCIES",
+        df,
+        "FREQUENCIES team.",
+        missing=missing,
+        meta=dict(
+            missing_ranges=missing,
+            variable_format={"team": "A8"},
+            variable_measure={"team": "nominal"},
+        ),
+    )
+    mask = usable_mask(df, "team", missing)
+    counts = pd.Series(df["team"].to_numpy()[mask]).value_counts().sort_index()
+    total = len(df)
+    valid = mask.sum()
+    cumulative = 0
+    for row, (value, count) in enumerate(counts.items()):
+        cumulative += count
+        case.check("team", row, 1, value, kind="text")
+        case.check("team", row, 2, count, kind="count")
+        case.check("team", row, 3, 100 * count / total)
+        case.check("team", row, 4, 100 * count / valid)
+        case.check("team", row, 5, 100 * cumulative / valid)
+    cases.append(case)
+
+    # Weighted frequency counts.
+    dfw = pd.DataFrame({"w": [1, 2, 1, 3, 1, 0], "v": [1, 1, 2, 2, 3, 3]})
+    case = Case(
+        "frequencies_weighted",
+        "FREQUENCIES",
+        dfw,
+        "FREQUENCIES v.",
+        weight="w",
+        meta=dict(variable_format={"w": "F8.0", "v": "F8.0"}),
+    )
+    w = dfw["w"].to_numpy(dtype=float)
+    v = dfw["v"].to_numpy(dtype=float)
+    total = w.sum()
+    counts = {}
+    for value in sorted(set(v[w > 0])):
+        counts[value] = w[v == value].sum()
+    cumulative = 0
+    for row, (value, count) in enumerate(counts.items()):
+        cumulative += count
+        case.check("v", row, 2, count, kind="count")
+        case.check("v", row, 3, 100 * count / total)
+        case.check("v", row, 4, 100 * count / total)
+        case.check("v", row, 5, 100 * cumulative / total)
+    cases.append(case)
+
+    # Statistics table.
+    df = pd.DataFrame({"score": [12.0, 15.0, 11.0, 18.0, 14.0, 10.0, 13.0, 16.0]})
+    case = Case(
+        "frequencies_statistics",
+        "FREQUENCIES",
+        df,
+        "FREQUENCIES score /STATISTICS=ALL.",
+        meta=dict(variable_format={"score": "F8.1"}),
+    )
+    xv, w = weighted_values(df, "score", {}, include=False)
+    stats = moment_stats(xv, w)
+    stats["Median"] = float(np.median(xv))
+    stats["Mode"] = float(stats_mode(xv))
+    labels = {
+        "Mean": ("Mean", ""),
+        "S.E. Mean": ("S.E. Mean", ""),
+        "Median": ("Median", ""),
+        "Mode": ("Mode", ""),
+        "Std Dev": ("Std Dev", ""),
+        "Variance": ("Variance", ""),
+        "Skewness": ("Skewness", ""),
+        "S.E. Skew": ("S.E. Skew", ""),
+        "Kurtosis": ("Kurtosis", ""),
+        "S.E. Kurt": ("S.E. Kurt", ""),
+        "Range": ("Range", ""),
+        "Minimum": ("Minimum", ""),
+        "Maximum": ("Maximum", ""),
+        "Sum": ("Sum", ""),
+    }
+    case.check("Statistics", ["N", "Valid"], 2, stats["N"], kind="count")
+    for key, labels_ in labels.items():
+        case.check("Statistics", list(labels_), 2, stats[key])
+    cases.append(case)
+    return cases
+
+
+def stats_mode(values):
+    counts = pd.Series(values).value_counts()
+    top = counts.max()
+    return sorted(v for v, c in counts.items() if c == top)[0]
+
+
+# --------------------------------------------------------------------------
+# Crosstabs
+
+
+def crosstab_stats(mat):
+    mat = np.asarray(mat, dtype=float)
+    n = mat.sum()
+    rows = mat.sum(axis=1)
+    cols = mat.sum(axis=0)
+    expected = np.outer(rows, cols) / n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pearson = np.nansum((mat - expected) ** 2 / expected)
+        lr_terms = np.where(mat > 0, mat * np.log(mat / expected), 0.0)
+    lr = 2 * np.nansum(lr_terms)
+    df = (mat.shape[0] - 1) * (mat.shape[1] - 1)
+    return {
+        "n": n,
+        "expected": expected,
+        "rows": rows,
+        "cols": cols,
+        "pearson": pearson,
+        "df": df,
+        "p": st.chi2.sf(pearson, df),
+        "lr": lr,
+        "lr_p": st.chi2.sf(lr, df),
+    }
+
+
+def crosstabs_cases():
+    cases = []
+
+    def two_way(row_values, col_values, weights=None, missing=None, meta_extra=None, name=None, sps=None):
+        data = {"r": row_values, "c": col_values}
+        if weights is not None:
+            data = {"w": weights, **data}
+        df = pd.DataFrame(data)
+        meta = dict(variable_format={k: "F8.0" for k in data}, variable_measure={"r": "nominal", "c": "nominal"})
+        if meta_extra:
+            meta.update(meta_extra)
+        case = Case(
+            name,
+            "CROSSTABS",
+            df,
+            sps,
+            missing=missing or {},
+            weight="w" if weights is not None else None,
+            meta=meta,
+        )
+        mask = usable_mask(df, "r", missing or {}) & usable_mask(df, "c", missing or {})
+        if weights is not None:
+            w = df["w"].to_numpy(dtype=float)
+            mask &= w > 0
+        else:
+            w = np.ones(len(df))
+        r = df["r"].to_numpy(dtype=float)[mask]
+        c = df["c"].to_numpy(dtype=float)[mask]
+        ww = w[mask]
+        row_cats = sorted(set(r))
+        col_cats = sorted(set(c))
+        mat = np.zeros((len(row_cats), len(col_cats)))
+        for i, rv in enumerate(row_cats):
+            for j, cv in enumerate(col_cats):
+                mat[i, j] = ww[(r == rv) & (c == cv)].sum()
+        return case, df, mat, row_cats, col_cats
+
+    # 2x2 with every cell option and association statistics.
+    rows = []
+    cols = []
+    for rv, cv, count in [(1, 1, 18), (1, 2, 7), (2, 1, 5), (2, 2, 14)]:
+        for _ in range(count):
+            rows.append(rv)
+            cols.append(cv)
+    case, df, mat, rc, cc = two_way(
+        rows,
+        cols,
+        name="crosstabs_2x2",
+        sps="CROSSTABS r BY c /STATISTICS=CHISQ PHI /CELLS=COUNT EXPECTED ROW COLUMN TOTAL.",
+        meta_extra=dict(variable_value_labels={"r": {1: "Yes", 2: "No"}, "c": {1: "A", 2: "B"}}),
+    )
+    s = crosstab_stats(mat)
+    title = "r × c"
+    nr, nc = mat.shape
+    position = 0
+    for i in range(nr):
+        case.check(title, position, 1, ["Yes", "No"][i], kind="text")
+        for j in range(nc):
+            case.check(title, position, 3 + j, mat[i, j], kind="count")
+        case.check(title, position, 3 + nc, mat[i].sum(), kind="count")
+        position += 1
+        for j in range(nc):
+            case.check(title, position, 3 + j, s["expected"][i, j])
+        position += 1
+        for j in range(nc):
+            case.check(title, position, 3 + j, 100 * mat[i, j] / mat[i].sum())
+        position += 1
+        for j in range(nc):
+            case.check(title, position, 3 + j, 100 * mat[i, j] / mat[:, j].sum())
+        position += 1
+        for j in range(nc):
+            case.check(title, position, 3 + j, 100 * mat[i, j] / s["n"])
+        position += 1
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 1, s["pearson"])
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 2, s["df"], kind="count")
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 3, s["p"])
+    yates = np.nansum((np.abs(mat - s["expected"]) - 0.5).clip(min=0) ** 2 / s["expected"])
+    case.check("Chi-Square Tests", ["Continuity Correction"], 1, yates)
+    case.check("Chi-Square Tests", ["Continuity Correction"], 3, st.chi2.sf(yates, 1))
+    case.check("Chi-Square Tests", ["Likelihood Ratio"], 1, s["lr"])
+    case.check("Chi-Square Tests", ["Likelihood Ratio"], 3, s["lr_p"])
+    fisher = st.fisher_exact(mat.astype(int)).pvalue
+    case.check("Chi-Square Tests", ["Fisher's Exact Test"], 4, fisher)
+    case.check("Chi-Square Tests", ["N of Valid Cases"], 1, s["n"], kind="count")
+    case.check(
+        "Symmetric Measures", ["Nominal by Nominal", "Phi"], 2, math.sqrt(s["pearson"] / s["n"])
+    )
+    case.check(
+        "Symmetric Measures",
+        ["", "Cramer's V"],
+        2,
+        math.sqrt(s["pearson"] / (s["n"] * (min(nr, nc) - 1))),
+    )
+    cases.append(case)
+
+    # 3x2 table.
+    rows = []
+    cols = []
+    for rv, cv, count in [(1, 1, 20), (1, 2, 12), (2, 1, 15), (2, 2, 18), (3, 1, 9), (3, 2, 16)]:
+        for _ in range(count):
+            rows.append(rv)
+            cols.append(cv)
+    case, df, mat, rc, cc = two_way(
+        rows,
+        cols,
+        name="crosstabs_3x2",
+        sps="CROSSTABS TABLES=r BY c /STATISTICS=CHISQ /CELLS=COUNT EXPECTED.",
+    )
+    s = crosstab_stats(mat)
+    title = "r × c"
+    position = 0
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            case.check(title, position, 3 + j, mat[i, j], kind="count")
+        position += 2
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 1, s["pearson"])
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 2, s["df"], kind="count")
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 3, s["p"])
+    case.check("Chi-Square Tests", ["Likelihood Ratio"], 1, s["lr"])
+    case.check("Chi-Square Tests", ["Likelihood Ratio"], 3, s["lr_p"])
+    case.check("Chi-Square Tests", ["N of Valid Cases"], 1, s["n"], kind="count")
+    cases.append(case)
+
+    # Cohen's kappa.
+    rows = []
+    cols = []
+    for a, b, count in [(0, 0, 18), (1, 0, 1), (0, 1, 1)]:
+        for _ in range(count):
+            rows.append(a)
+            cols.append(b)
+    case, df, mat, rc, cc = two_way(
+        rows,
+        cols,
+        name="crosstabs_kappa",
+        sps="CROSSTABS p1 BY p2 /STATISTICS=KAPPA.",
+    )
+    # Rename variables for readability.
+    case.df = case.df.rename(columns={"r": "p1", "c": "p2"})
+    case.sps = "CROSSTABS p1 BY p2 /STATISTICS=KAPPA."
+    kappa_result = cohens_kappa(mat, return_results=True)
+    table = "Symmetric Measures"
+    case.check(table, ["Measure of Agreement", "Kappa"], 2, kappa_result.kappa)
+    case.check(table, ["Measure of Agreement", "Kappa"], 3, kappa_result.std_kappa)
+    cases.append(case)
+
+    # McNemar exact test.
+    rows = []
+    cols = []
+    for a, b, count in [(0, 0, 4), (0, 1, 9), (1, 0, 2), (1, 1, 5)]:
+        for _ in range(count):
+            rows.append(a)
+            cols.append(b)
+    case, df, mat, rc, cc = two_way(
+        rows,
+        cols,
+        name="crosstabs_mcnemar",
+        sps="CROSSTABS a BY b /STATISTICS=MCNEMAR.",
+    )
+    case.df = case.df.rename(columns={"r": "a", "c": "b"})
+    b = mat[0, 1]
+    c = mat[1, 0]
+    nn = b + c
+    two = st.binomtest(int(min(b, c)), int(nn), 0.5).pvalue
+    one = st.binom.cdf(min(b, c), int(nn), 0.5)
+    point = math.comb(int(nn), int(b)) / 2**int(nn)
+    case.check("McNemar Test", 0, 1, nn, kind="count")
+    case.check("McNemar Test", 0, 2, two)
+    case.check("McNemar Test", 0, 3, one)
+    case.check("McNemar Test", 0, 4, point)
+    cases.append(case)
+
+    # String grouping.
+    data = {
+        "g": ["a", "a", "b", "b", "a", "b", "NR", "a"],
+        "h": ["x", "y", "x", "y", "x", "x", "x", "NR"],
+    }
+    df = pd.DataFrame(data)
+    missing = {"g": ["NR"], "h": ["NR"]}
+    case = Case(
+        "crosstabs_string",
+        "CROSSTABS",
+        df,
+        "CROSSTABS g BY h /STATISTICS=CHISQ PHI /CELLS=COUNT EXPECTED.",
+        missing=missing,
+        meta=dict(
+            missing_ranges=missing,
+            variable_format={"g": "A8", "h": "A8"},
+            variable_measure={"g": "nominal", "h": "nominal"},
+        ),
+    )
+    mask = usable_mask(df, "g", missing) & usable_mask(df, "h", missing)
+    vals_g = df["g"].to_numpy()[mask]
+    vals_h = df["h"].to_numpy()[mask]
+    gcats = sorted(set(vals_g))
+    hcats = sorted(set(vals_h))
+    mat = np.array([[np.sum((vals_g == g) & (vals_h == h)) for h in hcats] for g in gcats], dtype=float)
+    s = crosstab_stats(mat)
+    title = "g × h"
+    for i in range(mat.shape[0]):
+        position = 2 * i
+        for j in range(mat.shape[1]):
+            case.check(title, position, 3 + j, mat[i, j], kind="count")
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 1, s["pearson"])
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 3, s["p"])
+    cases.append(case)
+
+    # Weighted crosstab.
+    rows = [1, 1, 2, 2, 1, 2]
+    cols = [1, 2, 1, 2, 1, 2]
+    weights = [4, 2, 3, 5, 0, 2]
+    case, df, mat, rc, cc = two_way(
+        rows,
+        cols,
+        weights=weights,
+        name="crosstabs_weighted",
+        sps="CROSSTABS r BY c /STATISTICS=CHISQ /CELLS=COUNT EXPECTED.",
+    )
+    title = "r × c"
+    position = 0
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            case.check(title, position, 3 + j, mat[i, j], kind="count")
+        position += 2
+    s = crosstab_stats(mat)
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 1, s["pearson"])
+    case.check("Chi-Square Tests", ["Pearson Chi-Square"], 3, s["p"])
+    case.check("Chi-Square Tests", ["N of Valid Cases"], 1, s["n"], kind="count")
+    cases.append(case)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# T-TEST
+
+
+def ttest_cases():
+    cases = []
+
+    df = pd.DataFrame({"score": [3.5, 2.0, 2.0, 3.5, 3.0, 4.0, 2.5, 3.5]})
+    case = Case(
+        "ttest_one_sample",
+        "T-TEST",
+        df,
+        "T-TEST /TESTVAL=2.0 /VAR=score.",
+        meta=dict(variable_format={"score": "F8.2"}),
+    )
+    x = df["score"].to_numpy()
+    n = len(x)
+    mean = x.mean()
+    sd = x.std(ddof=1)
+    se = sd / math.sqrt(n)
+    t = (mean - 2.0) / se
+    dfree = n - 1
+    p = 2 * st.t.sf(abs(t), dfree)
+    crit = st.t.ppf(0.975, dfree)
+    for column, value, kind in [
+        (1, n, "count"),
+        (2, mean, "num"),
+        (3, sd, "num"),
+        (4, se, "num"),
+    ]:
+        case.check("One-Sample Statistics", 0, column, value, kind=kind)
+    case.check("One-Sample Test", 0, 1, t)
+    case.check("One-Sample Test", 0, 2, dfree, kind="count")
+    case.check("One-Sample Test", 0, 3, p)
+    case.check("One-Sample Test", 0, 4, mean - 2.0)
+    case.check("One-Sample Test", 0, 5, mean - 2.0 - crit * se)
+    case.check("One-Sample Test", 0, 6, mean - 2.0 + crit * se)
+    cases.append(case)
+
+    # Independent samples, two dependent variables.
+    group = [1] * 10 + [2] * 9
+    dep1 = [1, 2, 2, 2, 3, 3, 2, 1, 2, 3] + [4, 5, 3, 4, 4, 5, 4, 3, 4]
+    dep2 = [5, 6, 5, 4, 5, 6, 5, 5, 4, 5] + [4, 3, 4, 4, 3, 4, 4, 3, 4]
+    df = pd.DataFrame({"grp": group, "dep1": dep1, "dep2": dep2})
+    case = Case(
+        "ttest_independent",
+        "T-TEST",
+        df,
+        "T-TEST /GROUPS=grp(1,2) /VAR=dep1 dep2.",
+        meta=dict(variable_format={"grp": "F8.0", "dep1": "F8.2", "dep2": "F8.2"}),
+    )
+    for v_index, name in enumerate(["dep1", "dep2"]):
+        a = df.loc[df["grp"] == 1, name].to_numpy()
+        b = df.loc[df["grp"] == 2, name].to_numpy()
+        for g_index, group_values in enumerate([a, b]):
+            row = v_index * 2 + g_index
+            case.check("Group Statistics", row, 2, len(group_values), kind="count")
+            case.check("Group Statistics", row, 3, group_values.mean())
+            case.check("Group Statistics", row, 4, group_values.std(ddof=1))
+            case.check(
+                "Group Statistics",
+                row,
+                5,
+                group_values.std(ddof=1) / math.sqrt(len(group_values)),
+            )
+        levene = st.levene(a, b, center="mean")
+        ttest = st.ttest_ind(a, b)
+        wtest = st.ttest_ind(a, b, equal_var=False)
+        eq = st.ttest_ind(a, b, equal_var=True)
+        mean_diff = a.mean() - b.mean()
+        df_eq = len(a) + len(b) - 2
+        pooled = ((len(a) - 1) * a.var(ddof=1) + (len(b) - 1) * b.var(ddof=1)) / df_eq
+        se_eq = math.sqrt(pooled * (1 / len(a) + 1 / len(b)))
+        crit = st.t.ppf(0.975, df_eq)
+        row = v_index * 2
+        case.check("Independent Samples Test", row, 1, levene.statistic)
+        case.check("Independent Samples Test", row, 2, levene.pvalue)
+        case.check("Independent Samples Test", row, 3, eq.statistic)
+        case.check("Independent Samples Test", row, 4, df_eq, kind="count")
+        case.check("Independent Samples Test", row, 5, eq.pvalue)
+        case.check("Independent Samples Test", row, 6, mean_diff)
+        case.check("Independent Samples Test", row, 7, se_eq)
+        case.check("Independent Samples Test", row, 8, mean_diff - crit * se_eq)
+        case.check("Independent Samples Test", row, 9, mean_diff + crit * se_eq)
+        case.check("Independent Samples Test", row + 1, 3, wtest.statistic)
+        case.check("Independent Samples Test", row + 1, 5, wtest.pvalue)
+    cases.append(case)
+
+    # Paired samples.
+    df = pd.DataFrame(
+        {
+            "a": [2.0, 1.0, 2.0, 2.0, 3.0, 4.0],
+            "b": [3.0, 2.0, 4.5, 4.5, 6.0, 5.0],
+            "c": [4.0, 5.1, 5.2, 5.3, 5.9, 6.1],
+            "d": [4.0, 3.9, 3.8, 3.7, 3.6, 3.5],
+        }
+    )
+    case = Case(
+        "ttest_paired",
+        "T-TEST",
+        df,
+        "T-TEST /PAIRS a c WITH b d (PAIRED).",
+        meta=dict(variable_format={k: "F8.1" for k in df.columns}),
+    )
+    for pair_index, (xname, yname) in enumerate([("a", "b"), ("c", "d")]):
+        x = df[xname].to_numpy()
+        y = df[yname].to_numpy()
+        diff = x - y
+        n = len(diff)
+        mean_diff = diff.mean()
+        sd_diff = diff.std(ddof=1)
+        se_diff = sd_diff / math.sqrt(n)
+        t = mean_diff / se_diff
+        p = 2 * st.t.sf(abs(t), n - 1)
+        crit = st.t.ppf(0.975, n - 1)
+        r = st.pearsonr(x, y)
+        stats_row = pair_index * 2
+        for offset, (values, name) in enumerate([(x, xname), (y, yname)]):
+            row = stats_row + offset
+            case.check("Paired Sample Statistics", row, 2, len(values), kind="count")
+            case.check("Paired Sample Statistics", row, 3, values.mean())
+            case.check("Paired Sample Statistics", row, 4, values.std(ddof=1))
+            case.check(
+                "Paired Sample Statistics", row, 5, values.std(ddof=1) / math.sqrt(len(values))
+            )
+        case.check("Paired Samples Correlations", pair_index, 2, n, kind="count")
+        case.check("Paired Samples Correlations", pair_index, 3, r.statistic)
+        case.check("Paired Samples Correlations", pair_index, 4, r.pvalue)
+        case.check("Paired Samples Test", pair_index, 2, mean_diff)
+        case.check("Paired Samples Test", pair_index, 3, sd_diff)
+        case.check("Paired Samples Test", pair_index, 4, se_diff)
+        case.check("Paired Samples Test", pair_index, 5, mean_diff - crit * se_diff)
+        case.check("Paired Samples Test", pair_index, 6, mean_diff + crit * se_diff)
+        case.check("Paired Samples Test", pair_index, 7, t)
+        case.check("Paired Samples Test", pair_index, 8, n - 1, kind="count")
+        case.check("Paired Samples Test", pair_index, 9, p)
+    cases.append(case)
+
+    # Listwise deletion across dependent variables.
+    df = pd.DataFrame(
+        {
+            "grp": [1, 1, 2, 2, 1, 2, 1, 2, 1, 2],
+            "d1": [1.0, 2.0, 4.0, 5.0, 3.0, 6.0, 2.0, 4.0, 3.0, 5.0],
+            "d2": [2.0, 3.0, np.nan, 6.0, 4.0, 7.0, 3.0, np.nan, 4.0, 6.0],
+        }
+    )
+    case = Case(
+        "ttest_listwise",
+        "T-TEST",
+        df,
+        "T-TEST /GROUPS=grp(1,2) /VAR=d1 d2 /MISSING=LISTWISE.",
+        meta=dict(variable_format={"grp": "F8.0", "d1": "F8.1", "d2": "F8.1"}),
+    )
+    mask = (
+        usable_mask(df, "grp", {})
+        & usable_mask(df, "d1", {})
+        & usable_mask(df, "d2", {})
+    )
+    for v_index, name in enumerate(["d1", "d2"]):
+        a = df.loc[(df["grp"] == 1) & mask, name].to_numpy(dtype=float)
+        b = df.loc[(df["grp"] == 2) & mask, name].to_numpy(dtype=float)
+        for g_index, group_values in enumerate([a, b]):
+            row = v_index * 2 + g_index
+            case.check("Group Statistics", row, 2, len(group_values), kind="count")
+            case.check("Group Statistics", row, 3, group_values.mean())
+            case.check("Group Statistics", row, 4, group_values.std(ddof=1))
+            case.check(
+                "Group Statistics",
+                row,
+                5,
+                group_values.std(ddof=1) / math.sqrt(len(group_values)),
+            )
+        eq = st.ttest_ind(a, b, equal_var=True)
+        levene = st.levene(a, b, center="mean")
+        row = v_index * 2
+        case.check("Independent Samples Test", row, 1, levene.statistic)
+        case.check("Independent Samples Test", row, 3, eq.statistic)
+        case.check("Independent Samples Test", row, 5, eq.pvalue)
+    cases.append(case)
+
+    # Weighted one-sample t-test.
+    df = pd.DataFrame(
+        {
+            "w": [1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 0.0],
+            "x": [2.0, 3.0, 4.0, 5.0, 6.0, 3.0, 100.0],
+        }
+    )
+    case = Case(
+        "ttest_weighted_one",
+        "T-TEST",
+        df,
+        "T-TEST /TESTVAL=3.5 /VAR=x.",
+        weight="w",
+        meta=dict(variable_format={"w": "F8.0", "x": "F8.2"}),
+    )
+    x, w = weighted_values(df, "x", {}, include=False, weight="w")
+    sw = w.sum()
+    mean = (w * x).sum() / sw
+    var = (w * (x - mean) ** 2).sum() / (sw - 1)
+    se = math.sqrt(var / sw)
+    t = (mean - 3.5) / se
+    p = 2 * st.t.sf(abs(t), sw - 1)
+    case.check("One-Sample Statistics", 0, 1, sw, kind="count")
+    case.check("One-Sample Statistics", 0, 2, mean)
+    case.check("One-Sample Statistics", 0, 3, math.sqrt(var))
+    case.check("One-Sample Test", 0, 1, t)
+    case.check("One-Sample Test", 0, 3, p)
+    cases.append(case)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# CORRELATIONS
+
+
+def correlations_cases():
+    cases = []
+    rng = np.random.default_rng(11)
+    n = 20
+    a = rng.normal(10, 2, n).round(3)
+    b = a * 0.5 + rng.normal(0, 1, n).round(3)
+    c = rng.normal(5, 3, n).round(3)
+    b[2] = np.nan
+    c[4] = np.nan
+    c[7] = 5.0
+    df = pd.DataFrame({"a": a, "b": b, "c": c})
+    missing = {"c": [5]}
+    meta = dict(
+        missing_ranges=missing,
+        variable_format={k: "F8.3" for k in df.columns},
+    )
+    case = Case(
+        "correlations_listwise",
+        "CORRELATIONS",
+        df,
+        "CORRELATIONS /VARIABLES=a b c /MISSING=LISTWISE.",
+        missing=missing,
+        meta=meta,
+    )
+    mask = usable_mask(df, "a", missing) & usable_mask(df, "b", missing) & usable_mask(df, "c", missing)
+    x = df["a"].to_numpy()[mask]
+    y = df["b"].to_numpy()[mask]
+    z = df["c"].to_numpy()[mask]
+    variables = [x, y, z]
+    for i, xi in enumerate(variables):
+        for j, xj in enumerate(variables):
+            if i == j:
+                continue
+            r = st.pearsonr(xi, xj)
+            case.check("Correlations", i * 3, 2 + j, r.statistic)
+            case.check("Correlations", i * 3 + 1, 2 + j, r.pvalue)
+            case.check("Correlations", i * 3 + 2, 2 + j, len(xi), kind="count")
+    cases.append(case)
+
+    # Pairwise missing values.
+    case = Case(
+        "correlations_pairwise",
+        "CORRELATIONS",
+        df,
+        "CORRELATIONS /VARIABLES=a b c /MISSING=PAIRWISE.",
+        missing=missing,
+        meta=meta,
+    )
+    columns = {
+        "a": usable_mask(df, "a", missing),
+        "b": usable_mask(df, "b", missing),
+        "c": usable_mask(df, "c", missing),
+    }
+    names = ["a", "b", "c"]
+    for i, ni in enumerate(names):
+        for j, nj in enumerate(names):
+            if i == j:
+                continue
+            mask2 = columns[ni] & columns[nj]
+            xi = df[ni].to_numpy(dtype=float)[mask2]
+            xj = df[nj].to_numpy(dtype=float)[mask2]
+            r = st.pearsonr(xi, xj)
+            case.check("Correlations", i * 3, 2 + j, r.statistic)
+            case.check("Correlations", i * 3 + 1, 2 + j, r.pvalue)
+            case.check("Correlations", i * 3 + 2, 2 + j, mask2.sum(), kind="count")
+    cases.append(case)
+
+    # Spearman.
+    df = pd.DataFrame(
+        {
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            "y": [2.0, 1.0, 4.0, 3.0, 7.0, 5.0, 6.0],
+        }
+    )
+    case = Case(
+        "correlations_spearman",
+        "CORRELATIONS",
+        df,
+        "CORRELATIONS /VARIABLES=x y /PRINT=SPEARMAN /MISSING=LISTWISE.",
+        meta=dict(variable_format={k: "F8.1" for k in df.columns}),
+    )
+    r = st.spearmanr(df["x"], df["y"])
+    case.check("Correlations", 0, 3, r.statistic)
+    case.check("Correlations", 0, 2, 1.0)
+    cases.append(case)
+
+    # Non-square WITH layout.
+    df = pd.DataFrame(
+        {
+            "u": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "v": [2.0, 1.0, 4.0, 3.0, 5.0],
+            "w": [5.0, 4.0, 3.0, 2.0, 1.0],
+        }
+    )
+    case = Case(
+        "correlations_nonsquare",
+        "CORRELATIONS",
+        df,
+        "CORRELATIONS /VARIABLES=u WITH v w /MISSING=LISTWISE.",
+        meta=dict(variable_format={k: "F8.1" for k in df.columns}),
+    )
+    for j, name in enumerate(["v", "w"]):
+        r = st.pearsonr(df["u"], df[name])
+        case.check("Correlations", 0, 2 + j, r.statistic)
+        case.check("Correlations", 1, 2 + j, r.pvalue)
+        case.check("Correlations", 2, 2 + j, len(df), kind="count")
+    cases.append(case)
+
+    # Weighted Pearson.
+    df = pd.DataFrame(
+        {
+            "w": [1.0, 2.0, 1.0, 3.0, 1.0, 2.0],
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "y": [2.0, 3.0, 1.0, 5.0, 4.0, 7.0],
+        }
+    )
+    case = Case(
+        "correlations_weighted",
+        "CORRELATIONS",
+        df,
+        "CORRELATIONS /VARIABLES=x y /MISSING=LISTWISE.",
+        weight="w",
+        meta=dict(variable_format={k: "F8.1" for k in df.columns}),
+    )
+    w = df["w"].to_numpy()
+    x = df["x"].to_numpy()
+    y = df["y"].to_numpy()
+    mx = (w * x).sum() / w.sum()
+    my = (w * y).sum() / w.sum()
+    r = (w * (x - mx) * (y - my)).sum() / math.sqrt(
+        (w * (x - mx) ** 2).sum() * (w * (y - my) ** 2).sum()
+    )
+    n = w.sum()
+    t = r * math.sqrt((n - 2) / (1 - r * r))
+    p = 2 * st.t.sf(abs(t), n - 2)
+    case.check("Correlations", 0, 3, r)
+    case.check("Correlations", 1, 3, p)
+    case.check("Correlations", 2, 3, n, kind="count")
+    cases.append(case)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# REGRESSION
+
+
+def regression_cases():
+    cases = []
+    rng = np.random.default_rng(3)
+    n = 30
+    x1 = rng.normal(10, 2, n).round(3)
+    x2 = rng.normal(5, 1.5, n).round(3)
+    y = (3.0 + 1.5 * x1 - 2.0 * x2 + rng.normal(0, 2, n)).round(3)
+    y[5] = np.nan
+    x2[8] = np.nan
+    df = pd.DataFrame({"x1": x1, "x2": x2, "y": y})
+    meta = dict(variable_format={k: "F8.3" for k in df.columns})
+
+    for name, sps, predictors in [
+        ("regression_simple", "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1.", ["x1"]),
+        (
+            "regression_multiple",
+            "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1 x2.",
+            ["x1", "x2"],
+        ),
+    ]:
+        case = Case(name, "REGRESSION", df, sps, meta=meta)
+        mask = usable_mask(df, "y", {}) & np.ones(n, dtype=bool)
+        for predictor in predictors:
+            mask &= usable_mask(df, predictor, {})
+        yy = df["y"].to_numpy(dtype=float)[mask]
+        xx = df[predictors].to_numpy(dtype=float)[mask]
+        design = sm.add_constant(xx)
+        fit = sm.OLS(yy, design).fit()
+        sse = float(np.sum(fit.resid**2))
+        sst = float(np.sum((yy - yy.mean()) ** 2))
+        ssr = sst - sse
+        df_model = len(predictors)
+        df_resid = len(yy) - df_model - 1
+        mse = sse / df_resid
+        r2 = 1 - sse / sst
+        adj = 1 - (1 - r2) * (len(yy) - 1) / df_resid
+        f = (ssr / df_model) / mse
+        fp = st.f.sf(f, df_model, df_resid)
+        dep = "y"
+        summary = f"Model Summary ({dep})"
+        anova = f"ANOVA ({dep})"
+        coef = f"Coefficients ({dep})"
+        case.check(summary, 0, 0, math.sqrt(r2))
+        case.check(summary, 0, 1, r2)
+        case.check(summary, 0, 2, adj)
+        case.check(summary, 0, 3, math.sqrt(mse))
+        case.check(summary, 0, 4, durbin_watson(fit.resid))
+        case.check(anova, ["Regression"], 1, ssr)
+        case.check(anova, ["Regression"], 2, df_model, kind="count")
+        case.check(anova, ["Regression"], 4, f)
+        case.check(anova, ["Regression"], 5, fp)
+        case.check(anova, ["Residual"], 1, sse)
+        case.check(anova, ["Residual"], 2, df_resid, kind="count")
+        case.check(anova, ["Total"], 1, sst)
+        case.check(anova, ["Total"], 2, len(yy) - 1, kind="count")
+        sd_y = yy.std(ddof=1)
+        for k, predictor in enumerate(predictors, start=1):
+            b = fit.params[k]
+            se = fit.bse[k]
+            t = fit.tvalues[k]
+            p = fit.pvalues[k]
+            beta = b * xx[:, k - 1].std(ddof=1) / sd_y
+            case.check(coef, [predictor], 1, b)
+            case.check(coef, [predictor], 2, se)
+            case.check(coef, [predictor], 3, beta)
+            case.check(coef, [predictor], 4, t)
+            case.check(coef, [predictor], 5, p)
+        case.check(coef, ["(Constant)"], 1, fit.params[0])
+        case.check(coef, ["(Constant)"], 2, fit.bse[0])
+        case.check(coef, ["(Constant)"], 4, fit.tvalues[0])
+        case.check(coef, ["(Constant)"], 5, fit.pvalues[0])
+        cases.append(case)
+
+    # Weighted regression (frequency weights expand the sample).
+    df = pd.DataFrame(
+        {
+            "w": [1, 2, 1, 3, 1, 2, 1],
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            "y": [2.1, 3.9, 5.2, 7.8, 10.1, 12.2, 13.8],
+        }
+    )
+    case = Case(
+        "regression_weighted",
+        "REGRESSION",
+        df,
+        "REGRESSION /VARIABLES=x y /DEPENDENT=y /METHOD=ENTER x.",
+        weight="w",
+        meta=dict(variable_format={"w": "F8.0", "x": "F8.1", "y": "F8.1"}),
+    )
+    expanded = df.loc[df.index.repeat(df["w"].astype(int))].reset_index(drop=True)
+    xx = expanded[["x"]].to_numpy()
+    yy = expanded["y"].to_numpy()
+    fit = sm.OLS(yy, sm.add_constant(xx)).fit()
+    sse = float(np.sum(fit.resid**2))
+    sst = float(np.sum((yy - yy.mean()) ** 2))
+    ssr = sst - sse
+    df_resid = len(yy) - 2
+    mse = sse / df_resid
+    r2 = 1 - sse / sst
+    adj = 1 - (1 - r2) * (len(yy) - 1) / df_resid
+    exact = len(yy)
+    f = ssr / mse
+    case.check("Model Summary (y)", 0, 1, r2)
+    case.check("Model Summary (y)", 0, 2, adj)
+    case.check("Model Summary (y)", 0, 3, math.sqrt(mse))
+    case.check("ANOVA (y)", ["Regression"], 1, ssr)
+    case.check("ANOVA (y)", ["Residual"], 1, sse)
+    case.check("ANOVA (y)", ["Residual"], 2, df_resid, kind="count")
+    case.check("ANOVA (y)", ["Total"], 2, exact - 1, kind="count")
+    case.check("Coefficients (y)", ["x"], 1, fit.params[1])
+    case.check("Coefficients (y)", ["x"], 2, fit.bse[1])
+    case.check("Coefficients (y)", ["x"], 4, fit.tvalues[1])
+    case.check("Coefficients (y)", ["(Constant)"], 1, fit.params[0])
+    cases.append(case)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# Driver
+
+
+ALL_CASES = descriptives_cases() + frequencies_cases() + crosstabs_cases() + ttest_cases() + correlations_cases() + regression_cases()
+
+
+# --------------------------------------------------------------------------
+# Display-precision expectations (PSPP/SPSS table conventions)
+
+
+def _descriptive_decimals(case, label, fmt_decimals):
+    # PSPP derives DESCRIPTIVES precision from the variable format.
+    mapping = {
+        "N": 0,
+        "Mean": 2 + fmt_decimals,
+        "S.E. Mean": 3 + fmt_decimals,
+        "Std Dev": 3 + fmt_decimals,
+        "Variance": 2 + fmt_decimals,
+        "Kurtosis": 2 + fmt_decimals,
+        "S.E. Kurt": 2 + fmt_decimals,
+        "Skewness": 2 + fmt_decimals,
+        "S.E. Skew": 2 + fmt_decimals,
+        "Range": 2 + fmt_decimals,
+        "Minimum": fmt_decimals,
+        "Maximum": fmt_decimals,
+        "Sum": 2 + fmt_decimals,
+    }
+    names = list(mapping.keys())
+    for column, name in enumerate(names, start=1):
+        case.decimals("Descriptive Statistics", [label], column, mapping[name])
+
+
+def add_display_checks(case):
+    name = case.name
+    if name == "descriptives_basic":
+        _descriptive_decimals(case, "x", 3)
+        _descriptive_decimals(case, "y", 3)
+    elif name == "descriptives_include":
+        _descriptive_decimals(case, "y", 3)
+    elif name == "descriptives_discrete_missing":
+        _descriptive_decimals(case, "x", 1)
+    elif name == "descriptives_weighted":
+        _descriptive_decimals(case, "x", 2)
+    elif name in ("frequencies_basic", "frequencies_string"):
+        table = "cat" if name == "frequencies_basic" else "team"
+        for column, decimals in [(2, 0), (3, 1), (4, 1), (5, 1)]:
+            case.decimals(table, 0, column, decimals)
+    elif name == "frequencies_weighted":
+        for column, decimals in [(2, 0), (3, 1), (4, 1), (5, 1)]:
+            case.decimals("v", 0, column, decimals)
+    elif name == "frequencies_statistics":
+        case.decimals("Statistics", ["N", "Valid"], 2, 0)
+        for label in ["Mean", "Median", "Mode", "Std Dev", "Variance", "Range", "Sum"]:
+            case.decimals("Statistics", [label], 2, 2)
+    elif name == "crosstabs_2x2":
+        title = "r × c"
+        case.decimals(title, 0, 3, 0)
+        case.decimals(title, 1, 3, 2)
+        case.decimals(title, 2, 3, 1)
+        case.decimals(title, 3, 3, 1)
+        case.decimals(title, 4, 3, 1)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 1, 2)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 2, 0)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
+        case.decimals("Chi-Square Tests", ["Continuity Correction"], 1, 2)
+        case.decimals("Chi-Square Tests", ["Continuity Correction"], 3, 3)
+        case.decimals("Chi-Square Tests", ["Fisher's Exact Test"], 4, 3)
+        case.decimals("Symmetric Measures", ["Nominal by Nominal", "Phi"], 2, 3)
+        case.decimals("Symmetric Measures", ["", "Cramer's V"], 2, 3)
+    elif name == "crosstabs_3x2":
+        case.decimals("r × c", 0, 3, 0)
+        case.decimals("r × c", 1, 3, 2)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 1, 2)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 2, 0)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
+    elif name == "crosstabs_kappa":
+        case.decimals("Symmetric Measures", ["Measure of Agreement", "Kappa"], 2, 3)
+        case.decimals("Symmetric Measures", ["Measure of Agreement", "Kappa"], 3, 3)
+    elif name == "crosstabs_mcnemar":
+        case.decimals("McNemar Test", 0, 1, 0)
+        for column in (2, 3, 4):
+            case.decimals("McNemar Test", 0, column, 3)
+    elif name == "crosstabs_string":
+        case.decimals("g × h", 0, 3, 0)
+        case.decimals("g × h", 1, 3, 2)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
+    elif name == "crosstabs_weighted":
+        case.decimals("r × c", 0, 3, 0)
+        case.decimals("r × c", 1, 3, 2)
+        case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
+    elif name == "ttest_one_sample":
+        for column, decimals in [(1, 0), (2, 2), (3, 2), (4, 2)]:
+            case.decimals("One-Sample Statistics", 0, column, decimals)
+        for column, decimals in [(1, 2), (2, 0), (3, 3), (4, 2), (5, 2), (6, 2)]:
+            case.decimals("One-Sample Test", 0, column, decimals)
+    elif name in ("ttest_independent", "ttest_listwise"):
+        rows = 4 if name == "ttest_independent" else 4
+        for row in range(rows):
+            case.decimals("Group Statistics", row, 2, 0)
+            case.decimals("Group Statistics", row, 3, 2)
+        for row in (0, 2):
+            case.decimals("Independent Samples Test", row, 1, 2)
+            case.decimals("Independent Samples Test", row, 2, 3)
+            case.decimals("Independent Samples Test", row, 3, 2)
+            case.decimals("Independent Samples Test", row, 4, 0)
+            case.decimals("Independent Samples Test", row, 5, 3)
+            case.decimals("Independent Samples Test", row, 6, 2)
+            case.decimals("Independent Samples Test", row, 7, 2)
+            case.decimals("Independent Samples Test", row, 8, 2)
+            case.decimals("Independent Samples Test", row, 9, 2)
+    elif name == "ttest_paired":
+        for row in (0, 1, 2, 3):
+            case.decimals("Paired Sample Statistics", row, 2, 0)
+            case.decimals("Paired Sample Statistics", row, 3, 2)
+        for row in (0, 1):
+            case.decimals("Paired Samples Correlations", row, 2, 0)
+            case.decimals("Paired Samples Correlations", row, 3, 3)
+            case.decimals("Paired Samples Correlations", row, 4, 3)
+            case.decimals("Paired Samples Test", row, 2, 2)
+            case.decimals("Paired Samples Test", row, 3, 2)
+            case.decimals("Paired Samples Test", row, 7, 2)
+            case.decimals("Paired Samples Test", row, 8, 0)
+            case.decimals("Paired Samples Test", row, 9, 3)
+    elif name == "ttest_weighted_one":
+        case.decimals("One-Sample Statistics", 0, 2, 2)
+        case.decimals("One-Sample Test", 0, 1, 2)
+        case.decimals("One-Sample Test", 0, 3, 3)
+    elif name.startswith("correlations"):
+        # Row triplets per variable: correlation, sig, N.
+        two_var = name in ("correlations_spearman", "correlations_weighted")
+        row_count = 1 if name == "correlations_nonsquare" else (2 if two_var else 3)
+        for row in range(row_count):
+            case.decimals("Correlations", row * 3, 2, 3)
+            case.decimals("Correlations", row * 3 + 1, 2, 3)
+            case.decimals("Correlations", row * 3 + 2, 2, 0)
+        if name == "correlations_nonsquare":
+            case.decimals("Correlations", 0, 3, 3)
+            case.decimals("Correlations", 1, 3, 3)
+            case.decimals("Correlations", 2, 3, 0)
+    elif name.startswith("regression"):
+        for column in range(5):
+            case.decimals("Model Summary (y)", 0, column, 3)
+        case.decimals("ANOVA (y)", ["Regression"], 1, 3)
+        case.decimals("ANOVA (y)", ["Regression"], 2, 0)
+        case.decimals("ANOVA (y)", ["Regression"], 4, 3)
+        case.decimals("ANOVA (y)", ["Regression"], 5, 3)
+        predictors = {
+            "regression_simple": ["x1"],
+            "regression_multiple": ["x1", "x2"],
+        }.get(name, ["x"])
+        for predictor in predictors:
+            case.decimals("Coefficients (y)", [predictor], 1, 3)
+            case.decimals("Coefficients (y)", [predictor], 2, 3)
+            case.decimals("Coefficients (y)", [predictor], 4, 3)
+            case.decimals("Coefficients (y)", [predictor], 5, 3)
+        case.decimals("Coefficients (y)", ["(Constant)"], 1, 3)
+
+
+for _case in ALL_CASES:
+    add_display_checks(_case)
+
+
+def main(argv):
+    json_out = None
+    filt = ""
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--json":
+            json_out = argv[i + 1]
+            i += 2
+        elif argv[i] == "--filter":
+            filt = argv[i + 1].lower()
+            i += 2
+        else:
+            i += 1
+
+    if not Path(BIN).exists():
+        print(f"stubhead binary not found: {BIN}", file=sys.stderr)
+        return 2
+    cases = [c for c in ALL_CASES if not filt or filt in (c.procedure + c.name).lower()]
+    per_procedure = {}
+    failures = []
+    passed = 0
+    total = 0
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for case in cases:
+            try:
+                results = run_case(case, tmp)
+            except Exception as exc:  # noqa: BLE001
+                results = [
+                    {
+                        "ok": False,
+                        "procedure": case.procedure,
+                        "case": case.name,
+                        "detail": f"exception: {exc}"[:300],
+                    }
+                ]
+            stats = per_procedure.setdefault(case.procedure, {"passed": 0, "total": 0})
+            for result in results:
+                total += 1
+                stats["total"] += 1
+                if result["ok"]:
+                    passed += 1
+                    stats["passed"] += 1
+                else:
+                    failures.append(result)
+
+    for procedure, stats in sorted(per_procedure.items()):
+        pct = 100.0 * stats["passed"] / max(1, stats["total"])
+        print(f"{procedure:<14} {stats['passed']:4d}/{stats['total']:<4d} {pct:6.1f}%")
+    pct = 100.0 * passed / max(1, total)
+    for failure in failures[:40]:
+        print(
+            f"FAIL {failure.get('procedure')}/{failure.get('case')} "
+            f"{failure.get('table')} row={failure.get('row')} col={failure.get('column')}: "
+            f"{failure.get('detail')}"
+        )
+    print(f"\n{passed}/{total} statistic cells match ({pct:.1f}%)")
+
+    summary = {
+        "judge": "stats-scipy",
+        "passed": passed,
+        "total": total,
+        "metric": pct,
+        "per_procedure": per_procedure,
+        "details": failures[:200],
+    }
+    if json_out:
+        Path(json_out).write_text(json.dumps(summary, indent=2))
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

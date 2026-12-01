@@ -1,0 +1,623 @@
+//! Unit tests with textbook values for the M1 procedures.
+
+use stubhead_core::{
+    Cell, Column, ColumnValues, Command, Dataset, OutputItem, Session, Table, Token, TokenKind,
+    VarType, Variable,
+};
+
+use crate::dispatch;
+
+fn word(w: &str) -> Token {
+    Token {
+        kind: TokenKind::Word(w.into()),
+        line: 1,
+    }
+}
+fn num(v: f64) -> Token {
+    Token {
+        kind: TokenKind::Number(v),
+        line: 1,
+    }
+}
+fn punct(c: char) -> Token {
+    Token {
+        kind: TokenKind::Punct(c),
+        line: 1,
+    }
+}
+fn command(name: &str, tokens: Vec<Token>) -> Command {
+    Command {
+        name: name.into(),
+        tokens,
+        line: 1,
+    }
+}
+
+fn dataset(vars: Vec<(&str, VarType, ColumnValues)>) -> Dataset {
+    let mut dict = stubhead_core::Dictionary::default();
+    let mut columns = Vec::new();
+    for (name, ty, values) in vars {
+        let mut var = Variable::new(name, ty.clone());
+        var.print_format = match ty {
+            VarType::Numeric => stubhead_core::Format::f8_2(),
+            VarType::String(w) => stubhead_core::Format::a(w as u8),
+        };
+        dict.vars.push(var);
+        columns.push(Column { values });
+    }
+    if let Some(first) = columns.first() {
+        dict.n_cases = first.values.len();
+    }
+    Dataset {
+        dict,
+        columns,
+        deleted: Vec::new(),
+    }
+}
+
+fn nums(values: &[f64]) -> ColumnValues {
+    ColumnValues::Num(values.to_vec())
+}
+
+fn run_on(ds: Dataset, name: &str, tokens: Vec<Token>) -> Vec<OutputItem> {
+    let mut session = Session::new(ds);
+    let cmd = command(name, tokens);
+    dispatch(&mut session, &cmd).expect("dispatch");
+    session.take_output()
+}
+
+fn tables(items: &[OutputItem]) -> Vec<&Table> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Table(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find<'a>(items: &'a [OutputItem], title: &str) -> &'a Table {
+    tables(items)
+        .into_iter()
+        .find(|t| t.title == title)
+        .unwrap_or_else(|| panic!("table {title:?} not found"))
+}
+
+fn col(table: &Table, title: &str) -> usize {
+    table
+        .column_titles
+        .iter()
+        .position(|c| c == title)
+        .unwrap_or_else(|| panic!("column {title:?} not found in {:?}", table.column_titles))
+}
+
+fn cell_num(table: &Table, row: usize, column: usize) -> f64 {
+    match &table.rows[row][column] {
+        Cell::Num(v, _) => *v,
+        other => panic!("not numeric: {other:?}"),
+    }
+}
+
+fn row_index(table: &Table, first: &str, second: &str) -> usize {
+    table
+        .rows
+        .iter()
+        .position(|r| {
+            let a = matches!(&r[0], Cell::Text(t) if t == first);
+            let b = if second.is_empty() {
+                !matches!(&r[1], Cell::Text(_))
+            } else {
+                matches!(&r[1], Cell::Text(t) if t == second)
+            };
+            a && b
+        })
+        .unwrap_or_else(|| panic!("row {first}/{second} not found"))
+}
+
+fn close(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() < tol, "{a} vs {b}");
+}
+
+/// Compare a displayed cell with the oracle at the precision the table shows.
+fn cell_close(table: &Table, row: usize, column: usize, expected: f64) {
+    let cell = &table.rows[row][column];
+    let (text, decimals) = match cell {
+        Cell::Num(value, decimals) => (format!("{value}"), *decimals as i32),
+        Cell::Text(text) => {
+            let cleaned = text.trim_end_matches('%');
+            let decimals = cleaned
+                .split_once('.')
+                .map(|(_, fraction)| fraction.len() as i32)
+                .unwrap_or(0);
+            (cleaned.to_string(), decimals)
+        }
+        Cell::Empty => panic!("empty cell"),
+    };
+    let got: f64 = text.parse().unwrap_or_else(|_| panic!("not numeric: {text:?}"));
+    let tolerance = 0.5 * 10f64.powi(-decimals) + 1e-9;
+    assert!(
+        (got - expected).abs() <= tolerance,
+        "{got} vs {expected} (displayed {text})"
+    );
+}
+
+#[test]
+fn descriptives_textbook() {
+    let ds = dataset(vec![(
+        "x",
+        VarType::Numeric,
+        nums(&[1.0, 2.0, 3.0, 4.0, 5.0]),
+    )]);
+    let mut tokens = vec![word("x"), punct('/'), word("STATISTICS"), punct('='), word("ALL")];
+    tokens.push(Token {
+        kind: TokenKind::End,
+        line: 1,
+    });
+    let out = run_on(ds, "DESCRIPTIVES", tokens);
+    let table = find(&out, "Descriptive Statistics");
+    let row = 0;
+    cell_close(table, row, col(table, "N"), 5.0);
+    cell_close(table, row, col(table, "Mean"), 3.0);
+    cell_close(table, row, col(table, "Std Dev"), 2.5f64.sqrt());
+    cell_close(table, row, col(table, "Variance"), 2.5);
+    cell_close(table, row, col(table, "Kurtosis"), -1.3);
+    cell_close(table, row, col(table, "S.E. Kurt"), 2.0);
+    cell_close(table, row, col(table, "Skewness"), 0.0);
+    cell_close(table, row, col(table, "S.E. Skew"), (120.0f64 / 144.0).sqrt());
+    cell_close(table, row, col(table, "Range"), 4.0);
+    cell_close(table, row, col(table, "Sum"), 15.0);
+    let listwise = row_index(table, "Valid N (listwise)", "");
+    cell_close(table, listwise, 1, 5.0);
+}
+
+#[test]
+fn frequencies_counts_and_percentages() {
+    let mut ds = dataset(vec![(
+        "x",
+        VarType::Numeric,
+        nums(&[1.0, 1.0, 2.0, 3.0, 9.0]),
+    )]);
+    ds.dict.vars[0].missing = stubhead_core::MissingRules::One(9.0);
+    let tokens = vec![
+        word("x"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("ALL"),
+    ];
+    let out = run_on(ds, "FREQUENCIES", tokens);
+    let table = find(&out, "x");
+    // Rows: valid 1, 2, 3, missing 9, total.
+    cell_close(table, 0, 2, 2.0);
+    cell_close(table, 0, 3, 40.0); // percent of all 5
+    cell_close(table, 0, 4, 50.0); // valid percent of 4
+    cell_close(table, 3, 2, 1.0); // missing 9.00
+    cell_close(table, 4, 2, 5.0); // total
+    let stats = find(&out, "Statistics");
+    let valid = row_index(stats, "N", "Valid");
+    cell_close(stats, valid, 2, 4.0);
+    let missing = stats
+        .rows
+        .iter()
+        .position(|r| matches!(&r[1], Cell::Text(t) if t == "Missing"))
+        .unwrap();
+    cell_close(stats, missing, 2, 1.0);
+    let mean = row_index(stats, "Mean", "");
+    cell_close(stats, mean, 2, 1.75);
+}
+
+#[test]
+fn crosstabs_chi_square_textbook() {
+    let mut r = Vec::new();
+    let mut c = Vec::new();
+    for (i, j, n) in [(1.0, 1.0, 20), (1.0, 2.0, 10), (2.0, 1.0, 5), (2.0, 2.0, 15)] {
+        for _ in 0..n {
+            r.push(i);
+            c.push(j);
+        }
+    }
+    let ds = dataset(vec![
+        ("r", VarType::Numeric, nums(&r)),
+        ("c", VarType::Numeric, nums(&c)),
+    ]);
+    let tokens = vec![
+        word("r"),
+        word("BY"),
+        word("c"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("CHISQ"),
+        word("PHI"),
+        punct('/'),
+        word("CELLS"),
+        punct('='),
+        word("COUNT"),
+        word("EXPECTED"),
+    ];
+    let out = run_on(ds, "CROSSTABS", tokens);
+    let chi = find(&out, "Chi-Square Tests");
+    let pearson = 0;
+    cell_close(chi, pearson, col(chi, "Value"), 8.3333333333);
+    cell_close(chi, pearson, col(chi, "Asymptotic Sig. (2-tailed)"), 0.0038924171);
+    let yates = chi
+        .rows
+        .iter()
+        .position(|r| matches!(&r[0], Cell::Text(t) if t == "Continuity Correction"))
+        .unwrap();
+    cell_close(chi, yates, col(chi, "Value"), 6.75);
+    let measures = find(&out, "Symmetric Measures");
+    let phi_row = measures
+        .rows
+        .iter()
+        .position(|r| matches!(&r[1], Cell::Text(t) if t == "Phi"))
+        .unwrap();
+    cell_close(measures, phi_row, col(measures, "Value"), (8.3333333333f64 / 50.0).sqrt());
+}
+
+#[test]
+fn crosstabs_kappa_textbook() {
+    let mut p1 = Vec::new();
+    let mut p2 = Vec::new();
+    for (a, b, n) in [(0.0, 0.0, 18), (1.0, 0.0, 1), (0.0, 1.0, 1)] {
+        for _ in 0..n {
+            p1.push(a);
+            p2.push(b);
+        }
+    }
+    let ds = dataset(vec![
+        ("p1", VarType::Numeric, nums(&p1)),
+        ("p2", VarType::Numeric, nums(&p2)),
+    ]);
+    let tokens = vec![
+        word("p1"),
+        word("BY"),
+        word("p2"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("KAPPA"),
+    ];
+    let out = run_on(ds, "CROSSTABS", tokens);
+    let table = find(&out, "Symmetric Measures");
+    let kappa = table
+        .rows
+        .iter()
+        .position(|r| matches!(&r[1], Cell::Text(t) if t == "Kappa"))
+        .unwrap();
+    cell_close(table, kappa, col(table, "Value"), -0.052631578947);
+    cell_close(table, kappa, col(table, "Asymp. Std. Error"), 0.0372);
+}
+
+#[test]
+fn crosstabs_fisher_exact_textbook() {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for (i, j, n) in [(1.0, 1.0, 8), (1.0, 2.0, 2), (2.0, 1.0, 1), (2.0, 2.0, 5)] {
+        for _ in 0..n {
+            a.push(i);
+            b.push(j);
+        }
+    }
+    let ds = dataset(vec![
+        ("a", VarType::Numeric, nums(&a)),
+        ("b", VarType::Numeric, nums(&b)),
+    ]);
+    let tokens = vec![
+        word("a"),
+        word("BY"),
+        word("b"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("CHISQ"),
+    ];
+    let out = run_on(ds, "CROSSTABS", tokens);
+    let table = find(&out, "Chi-Square Tests");
+    let row = table
+        .rows
+        .iter()
+        .position(|r| matches!(&r[0], Cell::Text(t) if t == "Fisher's Exact Test"))
+        .unwrap();
+    cell_close(table, row, col(table, "Exact Sig. (2-tailed)"), 0.034965034965034965);
+}
+
+#[test]
+fn paired_t_test_textbook() {
+    let ds = dataset(vec![
+        ("a", VarType::Numeric, nums(&[2.0, 1.0, 2.0, 2.0, 3.0])),
+        ("b", VarType::Numeric, nums(&[3.0, 2.0, 4.5, 4.5, 6.0])),
+    ]);
+    let tokens = vec![
+        punct('/'),
+        word("PAIRS"),
+        punct('='),
+        word("a"),
+        word("WITH"),
+        word("b"),
+        punct('('),
+        word("PAIRED"),
+        punct(')'),
+    ];
+    let out = run_on(ds, "T-TEST", tokens);
+    let test = find(&out, "Paired Samples Test");
+    cell_close(test, 0, col(test, "t"), -4.780914437337574);
+    cell_close(test, 0, col(test, "df"), 4.0);
+    cell_close(test, 0, col(test, "Sig. (2-tailed)"), 0.008769659458325604);
+    cell_close(test, 0, col(test, "Mean"), -2.0);
+    let corr = find(&out, "Paired Samples Correlations");
+    cell_close(corr, 0, col(corr, "Correlation"), 0.91766293548);
+}
+
+#[test]
+fn independent_t_test_textbook() {
+    let mut group = Vec::new();
+    let mut dep = Vec::new();
+    for &v in &[1.1, 1.1, 1.1, 1.1, 1.1, 2.1, 2.1, 2.1, 2.1, 2.1] {
+        group.push(v);
+    }
+    for &v in &[1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 5.0] {
+        dep.push(v);
+    }
+    let ds = dataset(vec![
+        ("indep", VarType::Numeric, nums(&group)),
+        ("dep1", VarType::Numeric, nums(&dep)),
+    ]);
+    let tokens = vec![
+        punct('/'),
+        word("GROUPS"),
+        punct('='),
+        word("indep"),
+        punct('('),
+        num(1.1),
+        punct(','),
+        num(2.1),
+        punct(')'),
+        punct('/'),
+        word("VAR"),
+        punct('='),
+        word("dep1"),
+    ];
+    let out = run_on(ds, "T-TEST", tokens);
+    let test = find(&out, "Independent Samples Test");
+    cell_close(test, 0, col(test, "Levene's F"), 0.0);
+    cell_close(test, 0, col(test, "t"), -4.47213595499958);
+    cell_close(test, 0, col(test, "df"), 8.0);
+    cell_close(test, 0, col(test, "Sig. (2-tailed)"), 0.0020773377112267804);
+    cell_close(test, 1, col(test, "t"), -4.47213595499958);
+}
+
+#[test]
+fn one_sample_t_test_textbook() {
+    let ds = dataset(vec![(
+        "abc",
+        VarType::Numeric,
+        nums(&[3.5, 2.0, 2.0, 3.5, 3.0, 4.0]),
+    )]);
+    let tokens = vec![
+        punct('/'),
+        word("TESTVAL"),
+        punct('='),
+        num(2.0),
+        punct('/'),
+        word("VAR"),
+        punct('='),
+        word("abc"),
+    ];
+    let out = run_on(ds, "T-TEST", tokens);
+    let test = find(&out, "One-Sample Test");
+    cell_close(test, 0, col(test, "t"), 2.9277002188456);
+    cell_close(test, 0, col(test, "df"), 5.0);
+    cell_close(test, 0, col(test, "Sig. (2-tailed)"), 0.03271993555093155);
+    cell_close(test, 0, col(test, "Mean Difference"), 1.0);
+}
+
+#[test]
+fn correlations_pearson_and_spearman() {
+    let ds = dataset(vec![
+        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0])),
+        ("y", VarType::Numeric, nums(&[2.0, 1.0, 4.0, 3.0, 5.0])),
+    ]);
+    let tokens = vec![
+        punct('/'),
+        word("VARIABLES"),
+        punct('='),
+        word("x"),
+        word("y"),
+        punct('/'),
+        word("MISSING"),
+        punct('='),
+        word("LISTWISE"),
+    ];
+    let out = run_on(ds.clone(), "CORRELATIONS", tokens);
+    let table = find(&out, "Correlations");
+    // Row x: [name, Pearson, x, y]; rows repeat for y.
+    cell_close(table, 0, 3, 0.8);
+    cell_close(table, 0, 2, 1.0);
+
+    let tokens = vec![
+        punct('/'),
+        word("VARIABLES"),
+        punct('='),
+        word("x"),
+        word("y"),
+        punct('/'),
+        word("PRINT"),
+        punct('='),
+        word("SPEARMAN"),
+        word("NOSIG"),
+    ];
+    let out = run_on(ds, "CORRELATIONS", tokens);
+    let table = find(&out, "Correlations");
+    cell_close(table, 0, 3, 0.8);
+}
+
+#[test]
+fn regression_textbook() {
+    let ds = dataset(vec![
+        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0])),
+        ("y", VarType::Numeric, nums(&[2.0, 4.0, 5.0, 4.0, 5.0])),
+    ]);
+    let tokens = vec![
+        punct('/'),
+        word("VARIABLES"),
+        punct('='),
+        word("x"),
+        word("y"),
+        punct('/'),
+        word("DEPENDENT"),
+        punct('='),
+        word("y"),
+        punct('/'),
+        word("METHOD"),
+        punct('='),
+        word("ENTER"),
+        word("x"),
+    ];
+    let out = run_on(ds, "REGRESSION", tokens);
+    let summary = find(&out, "Model Summary (y)");
+    cell_close(summary, 0, col(summary, "R Square"), 0.6);
+    cell_close(summary, 0, col(summary, "Adjusted R Square"), 1.0 - 0.4 * 4.0 / 3.0);
+    cell_close(summary, 0, col(summary, "Durbin-Watson"), 4.84 / 2.4);
+    let anova = find(&out, "ANOVA (y)");
+    cell_close(anova, 0, col(anova, "Sum of Squares"), 3.6);
+    cell_close(anova, 1, col(anova, "Sum of Squares"), 2.4);
+    cell_close(anova, 0, col(anova, "F"), 4.5);
+    let coef = find(&out, "Coefficients (y)");
+    let constant = coef
+        .rows
+        .iter()
+        .position(|r| matches!(&r[0], Cell::Text(t) if t == "(Constant)"))
+        .unwrap();
+    let slope = coef
+        .rows
+        .iter()
+        .position(|r| matches!(&r[0], Cell::Text(t) if t == "x"))
+        .unwrap();
+    cell_close(coef, constant, col(coef, "B"), 2.2);
+    cell_close(coef, slope, col(coef, "B"), 0.6);
+    cell_close(coef, slope, col(coef, "Std. Error"), (0.8f64 / 10.0).sqrt());
+}
+
+#[test]
+fn user_missing_listwise_count() {
+    let mut ds = dataset(vec![
+        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 0.0])),
+        ("y", VarType::Numeric, nums(&[1.0, 0.0, 3.0, 4.0])),
+    ]);
+    ds.dict.vars[0].missing = stubhead_core::MissingRules::One(0.0);
+    ds.dict.vars[1].missing = stubhead_core::MissingRules::One(0.0);
+    let tokens = vec![word("x"), word("y")];
+    let out = run_on(ds, "DESCRIPTIVES", tokens);
+    let table = find(&out, "Descriptive Statistics");
+    let row = row_index(table, "Valid N (listwise)", "");
+    cell_close(table, row, 1, 2.0);
+    let row = row_index(table, "Missing N (listwise)", "");
+    cell_close(table, row, 1, 2.0);
+}
+
+#[test]
+fn weighted_descriptives_weight_zero() {
+    let mut ds = dataset(vec![
+        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0])),
+        ("w", VarType::Numeric, nums(&[1.0, 2.0, 1.0, 3.0, 1.0, 0.0, 0.0])),
+    ]);
+    ds.dict.weight = Some(1);
+    let tokens = vec![word("x"), punct('/'), word("STATISTICS"), punct('='), word("ALL")];
+    let out = run_on(ds, "DESCRIPTIVES", tokens);
+    let table = find(&out, "Descriptive Statistics");
+    cell_close(table, 0, col(table, "N"), 8.0);
+    cell_close(table, 0, col(table, "Mean"), 3.125);
+    cell_close(table, 0, col(table, "Std Dev"), (12.875f64 / 7.0).sqrt());
+    cell_close(table, 0, col(table, "Minimum"), 1.0);
+    cell_close(table, 0, col(table, "Maximum"), 5.0);
+}
+
+#[test]
+fn split_ttest_command_name_is_accepted() {
+    let ds = dataset(vec![(
+        "abc",
+        VarType::Numeric,
+        nums(&[3.5, 2.0, 2.0, 3.5, 3.0, 4.0]),
+    )]);
+    let tokens = vec![
+        punct('-'),
+        word("TEST"),
+        punct('/'),
+        word("TESTVAL"),
+        punct('='),
+        num(2.0),
+        punct('/'),
+        word("VAR"),
+        punct('='),
+        word("abc"),
+    ];
+    let out = run_on(ds, "T", tokens);
+    let test = find(&out, "One-Sample Test");
+    cell_close(test, 0, col(test, "t"), 2.9277002188456);
+}
+
+#[test]
+fn weighted_variance_of_constant_is_zero() {
+    let mut ds = dataset(vec![
+        ("w", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 1.0])),
+        ("x", VarType::Numeric, nums(&[3420.0, 3420.0, 3420.0, 3420.0])),
+    ]);
+    ds.dict.weight = Some(0);
+    let tokens = vec![
+        word("x"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("ALL"),
+    ];
+    let out = run_on(ds, "DESCRIPTIVES", tokens);
+    let table = find(&out, "Descriptive Statistics");
+    cell_close(table, 0, col(table, "Std Dev"), 0.0);
+    cell_close(table, 0, col(table, "Variance"), 0.0);
+    cell_close(table, 0, col(table, "Range"), 0.0);
+    assert!(matches!(
+        table.rows[0][col(table, "Skewness")],
+        Cell::Text(ref t) if t == "."
+    ));
+    assert!(matches!(
+        table.rows[0][col(table, "Kurtosis")],
+        Cell::Text(ref t) if t == "."
+    ));
+}
+
+#[test]
+fn descriptive_decimals_follow_format() {
+    let mut ds = dataset(vec![(
+        "x",
+        VarType::Numeric,
+        nums(&[1.0, 2.0, 3.0, 4.0, 5.0]),
+    )]);
+    // F1.0: mean carries 2 decimals, S.E./Std Dev 3, minimum as the format.
+    ds.dict.vars[0].print_format = stubhead_core::Format::new(
+        stubhead_core::FormatKind::F,
+        1,
+        0,
+    );
+    let tokens = vec![
+        word("x"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("ALL"),
+    ];
+    let out = run_on(ds, "DESCRIPTIVES", tokens);
+    let table = find(&out, "Descriptive Statistics");
+    assert!(matches!(
+        table.rows[0][col(table, "Mean")],
+        Cell::Num(v, 2) if (v - 3.0).abs() < 1e-12
+    ));
+    assert!(matches!(
+        table.rows[0][col(table, "Std Dev")],
+        Cell::Num(_, 3)
+    ));
+    assert!(matches!(
+        table.rows[0][col(table, "Minimum")],
+        Cell::Num(_, 0)
+    ));
+}

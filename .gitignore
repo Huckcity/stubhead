@@ -1,0 +1,9 @@
+target/
+target-*/
+bench/tools/
+bench/corpus/
+bench/out/
+__pycache__/
+*.pyc
+site/screenshots/
+*.spv

@@ -1,0 +1,11 @@
+[package]
+name = "stubhead-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stubhead-core = { workspace = true }
+stubhead-sav = { workspace = true }
+stubhead-stats = { workspace = true }
+thiserror.workspace = true

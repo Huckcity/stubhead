@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/sav",
+    "crates/syntax",
+    "crates/stats",
+    "crates/output",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Huckcity/stubhead"
+
+[workspace.dependencies]
+stubhead-core = { path = "crates/core" }
+stubhead-sav = { path = "crates/sav" }
+stubhead-syntax = { path = "crates/syntax" }
+stubhead-stats = { path = "crates/stats" }
+stubhead-output = { path = "crates/output" }
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+libm = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+debug = 1

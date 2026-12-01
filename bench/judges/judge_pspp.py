@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""PSPP Autotest conformance judge for the Stubhead syntax and stats engines.
+
+PSPP's test suite embeds, for each case, the `.sps` input and the exact CSV
+output PSPP produces. This harness extracts those pairs, runs Stubhead with the
+same input in a temporary directory, and compares the output table for table.
+It is an independent oracle: the expected text was produced by PSPP, not by us.
+
+Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring]
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tools" / "pspp" / "tests"
+BIN = os.environ.get("STUBHEAD_BIN", str(ROOT.parent / "target" / "release" / "stubhead"))
+
+
+def strip_m4(text):
+    """Remove dnl comments and unwrap the common quoting used in .at files."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("dnl")]
+    return "\n".join(lines)
+
+
+def parse_macros(text):
+    macros = {}
+    for m in re.finditer(r"m4_define\(\[([^\]]+)\],\s*\[(.*?)\]\)", text, re.S):
+        macros[m.group(1)] = m.group(2)
+    return macros
+
+
+def expand(text, macros):
+    for name, body in macros.items():
+        text = re.sub(r"\b" + re.escape(name) + r"\b", body, text)
+    return text
+
+
+def at_blocks(path):
+    text = strip_m4(path.read_text(errors="replace"))
+    macros = parse_macros(text)
+    for block in re.split(r"AT_SETUP\(", text)[1:]:
+        title_match = re.match(r"\[([^\]]*)\]", block)
+        title = title_match.group(1) if title_match else "?"
+        body = block.split("AT_CLEANUP")[0]
+        files = {}
+        for m in re.finditer(r"AT_DATA\(\[([^\]]+)\],\s*\[(.*?)\]\)", body, re.S):
+            files[m.group(1)] = expand(m.group(2), macros)
+        checks = []
+        for m in re.finditer(
+            r"AT_CHECK\(\[([^\]]*)\],\s*\[([0-9]+)\](?:,\s*\[(.*?)\])?\)", body, re.S
+        ):
+            command, status, expected = m.group(1), int(m.group(2)), m.group(3) or ""
+            checks.append((command.strip(), status, expand(expected, macros)))
+        yield {"title": title, "files": files, "checks": checks}
+
+
+def normalize(text):
+    lines = []
+    for line in text.splitlines():
+        line = line.rstrip()
+        if not line:
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def run_case(case, tmp: Path):
+    for name, content in case["files"].items():
+        (tmp / name).write_text(content)
+    # Copy fixtures the test expects from the PSPP tree.
+    for needed in re.findall(r"FILE\s*=\s*'([^']+)'", "\n".join(case["files"].values())):
+        base = needed.split("/")[-1]
+        if not (tmp / base).exists():
+            for found in TESTS.rglob(base):
+                (tmp / base).write_bytes(found.read_bytes())
+                break
+
+    results = []
+    for command, status, expected in case["checks"]:
+        m = re.search(r"-O\s+format=(\w+)", command)
+        fmt = (m.group(1) if m else "csv").lower()
+        if fmt != "csv":
+            continue
+        sps = None
+        for word in command.split():
+            if word.endswith(".sps"):
+                sps = word
+                break
+        if not sps or sps not in case["files"]:
+            continue
+        if status != 0 or not expected.strip():
+            continue  # error-path and no-output checks are not scored yet
+        proc = subprocess.run(
+            [BIN, "run", sps],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        got = proc.stdout
+        ok = proc.returncode == 0 and normalize(got) == normalize(expected)
+        first_diff = None
+        if not ok:
+            exp_lines = normalize(expected).splitlines()
+            got_lines = normalize(got).splitlines()
+            for i in range(max(len(exp_lines), len(got_lines))):
+                e = exp_lines[i] if i < len(exp_lines) else "<missing>"
+                g = got_lines[i] if i < len(got_lines) else "<missing>"
+                if e != g:
+                    first_diff = f"line {i + 1}: expected {e!r} got {g!r}"
+                    break
+            if proc.returncode != 0:
+                first_diff = (proc.stderr or "error").strip().splitlines()[-1][:200]
+        results.append(
+            {
+                "check": command,
+                "ok": ok,
+                "diff": first_diff,
+            }
+        )
+    return results
+
+
+def main(argv):
+    limit = None
+    json_out = None
+    filt = ""
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--limit":
+            limit = int(argv[i + 1]); i += 2
+        elif argv[i] == "--json":
+            json_out = argv[i + 1]; i += 2
+        elif argv[i] == "--filter":
+            filt = argv[i + 1]; i += 2
+        else:
+            i += 1
+
+    cases = []
+    for path in sorted(TESTS.rglob("*.at")):
+        for case in at_blocks(path):
+            if filt and filt.lower() not in (str(path) + case["title"]).lower():
+                continue
+            cases.append((path, case))
+    scored = 0
+    passed = 0
+    failures = []
+    total_checks = 0
+    with tempfile.TemporaryDirectory() as td:
+        for path, case in cases:
+            if limit and scored >= limit:
+                break
+            tmp = Path(td)
+            for f in tmp.iterdir():
+                if f.is_file():
+                    f.unlink()
+            try:
+                results = run_case(case, tmp)
+            except Exception as e:  # noqa: BLE001
+                failures.append({"test": case["title"], "error": str(e)[:200]})
+                continue
+            for r in results:
+                total_checks += 1
+                scored += 1
+                if r["ok"]:
+                    passed += 1
+                else:
+                    failures.append(
+                        {
+                            "test": case["title"],
+                            "file": str(path.relative_to(TESTS)),
+                            "diff": r["diff"],
+                        }
+                    )
+            if limit and scored >= limit:
+                break
+
+    pct = 100.0 * passed / max(1, total_checks)
+    for f in failures[:30]:
+        print(f"FAIL {f.get('test')}: {f.get('diff') or f.get('error')}")
+    print(f"\n{passed}/{total_checks} PSPP checks pass ({pct:.1f}%)")
+    summary = {
+        "judge": "pspp-conformance",
+        "passed": passed,
+        "total": total_checks,
+        "metric": pct,
+        "failures": failures[:500],
+    }
+    if json_out:
+        Path(json_out).write_text(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

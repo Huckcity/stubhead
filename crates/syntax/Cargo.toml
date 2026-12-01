@@ -9,3 +9,6 @@ stubhead-core = { workspace = true }
 stubhead-sav = { workspace = true }
 stubhead-stats = { workspace = true }
 thiserror.workspace = true
+
+[dev-dependencies]
+stubhead-output = { workspace = true }

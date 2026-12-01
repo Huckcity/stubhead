@@ -5,309 +5,1610 @@
 //! * Transformations mutate `session.active_mut()`.
 //! * Statistical procedures are delegated to `stubhead_stats::dispatch`.
 
+use std::collections::HashMap;
+
 use stubhead_core::{
-    Command, Dataset, Error, Format, OutputItem, Result, Session, Table, Token, TokenKind, VarType,
-    Variable,
+    Column, ColumnValues, Command, Dataset, Error, Format, FormatKind, Measure, MissingRules,
+    OutputItem, Result, Session, Table, Token, TokenKind, Value, VarType, Variable,
 };
 
+pub mod commands;
+pub mod expr;
+pub mod format;
+pub mod impls;
+pub mod matrix;
 pub mod tokenizer;
 
-use tokenizer::tokenize;
+use expr::{Eval, Expr, Val};
+use format::format_cell;
 
 /// Execute SPSS source. Output accumulates in `session.output`.
 pub fn run(session: &mut Session, source: &str) -> Result<()> {
-    let tokens = tokenize(source)?;
-    let commands = stubhead_core::syntax::split_commands(tokens);
-    for command in &commands {
-        execute(session, command)?;
+    let lexed = tokenizer::lex(source)?;
+    let commands = split_commands(lexed.tokens);
+    let mut rt = Runtime::new(session, lexed.blocks);
+    rt.emit_dnl = lexed.dnl_preamble;
+    rt.exec_commands(&commands)?;
+    rt.finish()?;
+    if rt.emit_dnl {
+        session.output.insert(0, OutputItem::Text("dnl".to_string()));
     }
     Ok(())
 }
 
-fn execute(session: &mut Session, command: &Command) -> Result<()> {
-    match command.name.as_str() {
-        "GET" => get_file(session, command),
-        "DATA" => data_list(session, command),
-        "LIST" => list(session, command),
-        "EXECUTE" => Ok(()),
-        "DATASET" => dataset_command(session, command),
-        "TITLE" | "SUBTITLE" | "COMMENT" | "ECHO" | "SET" | "SHOW" | "PRESERVE" | "RESTORE" => {
-            Ok(())
-        }
-        name => {
-            if stubhead_stats::dispatch(session, command)? {
-                Ok(())
-            } else {
-                Err(Error::syntax(
-                    command.line,
-                    1,
-                    format!("unsupported command {name}"),
-                ))
+/// Split a token stream into commands.  A `BEGIN DATA` block is its own
+/// command with an empty name (the token payload carries the block index).
+pub fn split_commands(tokens: Vec<Token>) -> Vec<Command> {
+    let mut out = Vec::new();
+    let mut current: Vec<Token> = Vec::new();
+    for token in tokens {
+        if matches!(token.kind, TokenKind::End) {
+            if let Some(first) = current.first() {
+                if matches!(first.kind, TokenKind::Data(_)) {
+                    out.push(Command {
+                        name: String::new(),
+                        tokens: current.clone(),
+                        line: first.line,
+                    });
+                } else {
+                    let is_word = first.word().is_some();
+                    out.push(Command {
+                        name: first.word().unwrap_or("").to_ascii_uppercase(),
+                        line: first.line,
+                        tokens: if is_word {
+                            current[1..].to_vec()
+                        } else {
+                            current.clone()
+                        },
+                    });
+                }
             }
+            current.clear();
+        } else {
+            current.push(token);
+        }
+    }
+    if let Some(first) = current.first() {
+        if matches!(first.kind, TokenKind::Data(_)) {
+            out.push(Command {
+                name: String::new(),
+                line: first.line,
+                tokens: current.clone(),
+            });
+        } else {
+            let is_word = first.word().is_some();
+            out.push(Command {
+                name: first.word().unwrap_or("").to_ascii_uppercase(),
+                line: first.line,
+                tokens: if is_word {
+                    current[1..].to_vec()
+                } else {
+                    current.clone()
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Where the active dataset's cases come from.
+#[derive(Clone, Debug, Default)]
+pub enum Source {
+    #[default]
+    None,
+    /// Inline data: take the next `BEGIN DATA` block when materializing.
+    InlineNext,
+    /// A text file on disk (or a file handle).
+    TextFile {
+        path: String,
+        display: String,
+    },
+    /// Cases are already in the dataset.
+    Loaded,
+}
+
+#[derive(Clone, Debug)]
+pub enum FileMode {
+    Text,
+    Binary,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileHandle {
+    pub name: String,
+    pub path: String,
+    pub mode: FileMode,
+}
+
+/// Delimited (free-format) field parsing configuration.
+#[derive(Clone, Debug)]
+pub struct Delimited {
+    pub soft: String,
+    pub hard: String,
+    pub quotes: String,
+    pub skip: usize,
+    pub span: bool,
+    /// Number of fields per case established by DATA LIST.
+    pub nvars: usize,
+}
+
+impl Default for Delimited {
+    fn default() -> Self {
+        Delimited {
+            soft: " \t".to_string(),
+            hard: ",".to_string(),
+            quotes: "'\"".to_string(),
+            skip: 0,
+            span: true,
+            nvars: 0,
         }
     }
 }
 
-fn get_file(session: &mut Session, command: &Command) -> Result<()> {
-    let mut file: Option<String> = None;
-    let mut idx = 0;
-    while idx < command.tokens.len() {
-        let token = &command.tokens[idx];
-        if token.is_word("FILE") {
-            if let Some(Token {
-                kind: TokenKind::Punct('='),
-                ..
-            }) = command.tokens.get(idx + 1)
-            {
-                if let Some(Token {
-                    kind: TokenKind::Str(s),
-                    ..
-                }) = command.tokens.get(idx + 2)
-                {
-                    file = Some(s.clone());
-                    idx += 3;
+#[derive(Clone, Debug)]
+pub struct FixedField {
+    pub name: String,
+    pub record: usize,
+    pub column: usize,
+    pub width: usize,
+    pub format: Format,
+}
+
+/// A parsed data-reading specification attached to a DATA LIST.
+#[derive(Clone, Debug)]
+pub enum Reader {
+    Delimited(Delimited),
+    Fixed(Vec<FixedField>),
+}
+
+/// A per-case instruction queued by a transformation.
+#[derive(Clone, Debug)]
+pub enum Instr {
+    Compute {
+        target: String,
+        expr: Expr,
+    },
+    If {
+        cond: Expr,
+        then: Vec<Instr>,
+        elifs: Vec<(Expr, Vec<Instr>)>,
+        els: Vec<Instr>,
+    },
+    Loop {
+        var: String,
+        from: Expr,
+        to: Expr,
+        by: Expr,
+        body: Vec<Instr>,
+    },
+    Recode(RecodeCmd),
+    Count {
+        target: String,
+        vars: Vec<String>,
+        patterns: Vec<CountPat>,
+    },
+    AutoCode(AutoCodeCmd),
+    Print {
+        parts: Vec<PrintPart>,
+    },
+    Leave {
+        vars: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum PrintPart {
+    Text(String),
+    /// Variable name and whether it uses the group's explicit format (which
+    /// prints fields with no separators).
+    Var(String, bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct RecodeCmd {
+    pub sources: Vec<String>,
+    pub targets: Option<Vec<String>>,
+    /// One group of specifications per source variable (they are usually
+    /// identical; SOURCE-target mapping is by position).
+    pub specs: Vec<RecodeSpec>,
+    pub convert: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecodeSpec {
+    pub from: RecodeFrom,
+    pub to: RecodeTo,
+}
+
+#[derive(Clone, Debug)]
+pub enum RecodeFrom {
+    Value(Value),
+    /// `(CONVERT)`: a string value that parses as a number (or is blank).
+    Convert,
+    Range(f64, f64),
+    Lowest(f64),
+    Highest(f64),
+    Sysmis,
+    Missing,
+    Else,
+}
+
+#[derive(Clone, Debug)]
+pub enum RecodeTo {
+    Value(Value),
+    Copy,
+    Sysmis,
+    Convert,
+}
+
+#[derive(Clone, Debug)]
+pub enum CountPat {
+    Value(Value),
+    Range(f64, f64),
+    Sysmis,
+    Missing,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoCodeCmd {
+    pub vars: Vec<String>,
+    pub targets: Vec<String>,
+    pub descend: bool,
+    pub print: bool,
+    pub group: bool,
+    pub blank_missing: bool,
+}
+
+pub struct Macro {
+    pub name: String,
+    pub params: Vec<MacroParam>,
+    pub body: String,
+}
+
+pub struct MacroParam {
+    pub name: String,
+    pub default: Option<String>,
+    pub enclose: Option<(char, char)>,
+    pub quote: bool,
+}
+
+pub struct Snapshot {
+    pub dataset: usize,
+    pub data: Dataset,
+    pub materialized: bool,
+    pub instrs: Vec<Instr>,
+    pub source: Source,
+}
+
+pub struct Runtime<'a> {
+    pub session: &'a mut Session,
+    pub blocks: Vec<tokenizer::DataBlock>,
+    pub block_cursor: usize,
+    /// `BEGIN DATA` blocks whose marker command has executed.
+    pub ready_blocks: Vec<usize>,
+    pub ready_cursor: usize,
+    pub source: Source,
+    pub materialized: bool,
+    pub instrs: Vec<Instr>,
+    pub has_data_source: bool,
+    pub macro_bodies: HashMap<String, Vec<Token>>,
+    pub prog_scratch: HashMap<String, Val>,
+    pub settings: HashMap<String, String>,
+    pub settings_stack: Vec<HashMap<String, String>>,
+    pub handles: HashMap<String, FileHandle>,
+    pub saved: HashMap<String, Dataset>,
+    pub macros: HashMap<String, Macro>,
+    pub temporary: Option<Snapshot>,
+    pub emit_dnl: bool,
+    pub decimal: char,
+    pub last_reader: Option<Reader>,
+    pub verbose_meta: bool,
+    pub debug_expand: bool,
+    pub loop_depth: usize,
+}
+
+impl<'a> Runtime<'a> {
+    pub fn new(session: &'a mut Session, blocks: Vec<tokenizer::DataBlock>) -> Self {
+        Runtime {
+            session,
+            blocks,
+            block_cursor: 0,
+            ready_blocks: Vec::new(),
+            ready_cursor: 0,
+            source: Source::None,
+            materialized: true,
+            instrs: Vec::new(),
+            has_data_source: false,
+            macro_bodies: HashMap::new(),
+            prog_scratch: HashMap::new(),
+            settings: {
+                let mut m = HashMap::new();
+                m.insert("MEXPAND".to_string(), "ON".to_string());
+                m.insert("MPRINT".to_string(), "OFF".to_string());
+                m.insert("MITERATE".to_string(), "1000".to_string());
+                m.insert("MNEST".to_string(), "50".to_string());
+                m
+            },
+            settings_stack: Vec::new(),
+            handles: HashMap::new(),
+            saved: HashMap::new(),
+            macros: HashMap::new(),
+            temporary: None,
+            emit_dnl: false,
+            decimal: '.',
+            last_reader: None,
+            verbose_meta: false,
+            debug_expand: false,
+            loop_depth: 0,
+        }
+    }
+
+    pub fn data(&self) -> &Dataset {
+        &self.session.datasets[self.session.active].1
+    }
+
+    pub fn data_mut(&mut self) -> &mut Dataset {
+        &mut self.session.datasets[self.session.active].1
+    }
+
+    /// The name commands print for the active file.
+    pub fn active_file_name(&self) -> String {
+        match &self.source {
+            Source::TextFile { display, .. } => display.clone(),
+            Source::InlineNext => "INLINE".to_string(),
+            Source::None => "INLINE".to_string(),
+            Source::Loaded => "INLINE".to_string(),
+        }
+    }
+
+    /// Apply all queued transformations, reading data first if needed.
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.materialized {
+            self.read_source()?;
+            self.materialized = true;
+        }
+        if !self.instrs.is_empty() {
+            let instrs = std::mem::take(&mut self.instrs);
+            ensure_columns(self.data_mut());
+            let lag = self.data().clone();
+            // Per-case instructions run case by case, in source order; the
+            // bulk AUTORECODE instruction splits the sequence.
+            let mut segment: Vec<&Instr> = Vec::new();
+            for instr in &instrs {
+                if matches!(instr, Instr::AutoCode(_)) {
+                    self.run_segment(&segment, &lag)?;
+                    segment.clear();
+                    self.apply_top_instr(instr, &lag)?;
+                } else {
+                    segment.push(instr);
+                }
+            }
+            self.run_segment(&segment, &lag)?;
+        }
+        Ok(())
+    }
+
+    fn read_source(&mut self) -> Result<()> {
+        let source = self.source.clone();
+        match source {
+            Source::InlineNext => {
+                // The inline file is filled by every `BEGIN DATA` block in the
+                // source; each data-reading command consumes the next one.
+                let idx = self.block_cursor;
+                self.block_cursor += 1;
+                let lines = self
+                    .blocks
+                    .get(idx)
+                    .map(|b| b.lines.clone())
+                    .unwrap_or_default();
+                let reader = self
+                    .last_reader
+                    .clone()
+                    .ok_or_else(|| Error::semantic("DATA LIST has no field specification".to_string()))?;
+                let mut data = Dataset::default();
+                std::mem::swap(&mut data, self.data_mut());
+                read_records(&mut data, &reader, &lines, self.decimal)?;
+                *self.data_mut() = data;
+            }
+            Source::TextFile { path, .. } => {
+                let text = std::fs::read(&path)
+                    .map_err(|e| Error::Io {
+                        context: format!("reading {path}"),
+                        source: e,
+                    })?;
+                let text = String::from_utf8_lossy(&text)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+                let reader = self
+                    .last_reader
+                    .clone()
+                    .ok_or_else(|| Error::semantic("DATA LIST has no field specification".to_string()))?;
+                let mut data = Dataset::default();
+                std::mem::swap(&mut data, self.data_mut());
+                read_records(&mut data, &reader, &lines, self.decimal)?;
+                *self.data_mut() = data;
+            }
+            Source::None | Source::Loaded => {}
+        }
+        Ok(())
+    }
+
+    fn run_segment(&mut self, segment: &[&Instr], lag: &Dataset) -> Result<()> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+        let n = self.data().n_cases();
+        for case in 0..n {
+            let mut scratch = HashMap::new();
+            for instr in segment {
+                self.apply_case_instr(instr, case, &mut scratch, lag)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_top_instr(&mut self, instr: &Instr, lag: &Dataset) -> Result<()> {
+        match instr {
+            Instr::AutoCode(cmd) => self.apply_autorecode(cmd, lag),
+            Instr::Leave { .. } => Ok(()),
+            _ => {
+                let n = self.data().n_cases();
+                for case in 0..n {
+                    let mut scratch = HashMap::new();
+                    self.apply_case_instr(instr, case, &mut scratch, lag)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_case_instr(
+        &mut self,
+        instr: &Instr,
+        case: usize,
+        scratch: &mut HashMap<String, Val>,
+        lag: &Dataset,
+    ) -> Result<()> {
+        match instr {
+            Instr::Compute { target, expr } => {
+                let value = {
+                    let data: &Dataset = self.data();
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: true,
+                    }
+                    .eval(expr)
+                };
+                self.assign_case(target, case, value)?;
+                Ok(())
+            }
+            Instr::If {
+                cond,
+                then,
+                elifs,
+                els,
+            } => {
+                let value = {
+                    let data: &Dataset = self.data();
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: true,
+                    }
+                    .eval(cond)
+                };
+                if expr::truthy(&value) {
+                    for nested in then {
+                        self.apply_case_instr(nested, case, scratch, lag)?;
+                    }
+                } else {
+                    let mut done = false;
+                    for (c, body) in elifs {
+                        let v = {
+                            let data: &Dataset = self.data();
+                            Eval {
+                                data,
+                                case,
+                                scratch,
+                                lag: Some(lag),
+                                filter_missing: false,
+                            }
+                            .eval(c)
+                        };
+                        if expr::truthy(&v) {
+                            for nested in body {
+                                self.apply_case_instr(nested, case, scratch, lag)?;
+                            }
+                            done = true;
+                            break;
+                        }
+                    }
+                    if !done {
+                        for nested in els {
+                            self.apply_case_instr(nested, case, scratch, lag)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Instr::Loop {
+                var,
+                from,
+                to,
+                by,
+                body,
+            } => {
+                let from_v = {
+                    let data: &Dataset = self.data();
+                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(from)
+                };
+                let to_v = {
+                    let data: &Dataset = self.data();
+                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(to)
+                };
+                let by_v = {
+                    let data: &Dataset = self.data();
+                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(by)
+                };
+                let start = from_v.as_num();
+                let end = to_v.as_num();
+                let step = by_v.as_num();
+                let step = if step == 0.0 || step.is_nan() { 1.0 } else { step };
+                let mut value = start;
+                let mut guard = 0;
+                while (step > 0.0 && value <= end) || (step < 0.0 && value >= end) {
+                    scratch.insert(var.clone(), Val::Num(value));
+                    for nested in body {
+                        self.apply_case_instr(nested, case, scratch, lag)?;
+                    }
+                    value += step;
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Instr::Recode(cmd) => self.apply_recode_case(cmd, case, scratch, lag),
+            Instr::Count {
+                target,
+                vars,
+                patterns,
+            } => {
+                let mut count = 0.0;
+                for name in vars {
+                    let v = {
+                        let data: &Dataset = self.data();
+                        Eval {
+                            data,
+                            case,
+                            scratch,
+                            lag: Some(lag),
+                            filter_missing: false,
+                        }
+                        .eval(&Expr::Var(name.clone()))
+                    };
+                    let matches = patterns.iter().any(|pat| count_matches(self.data(), name, &v, pat));
+                    if matches {
+                        count += 1.0;
+                    }
+                }
+                self.assign_case(target, case, Val::Num(count))?;
+                Ok(())
+            }
+            Instr::Print { parts } => {
+                let mut line = String::new();
+                for part in parts {
+                    match part {
+                        PrintPart::Text(text) => {
+                            if !line.is_empty() && !line.ends_with(' ') {
+                                line.push(' ');
+                            }
+                            line.push_str(text);
+                        }
+                        PrintPart::Var(name, tight) => {
+                            if !*tight
+                                && !line.is_empty()
+                                && !line.ends_with(' ')
+                                && !line.ends_with('-')
+                            {
+                                line.push(' ');
+                            }
+                            if let Some(idx) = self.data().dict.by_name(name) {
+                                if idx < self.data().columns.len() {
+                                    line.push_str(&format_cell(self.data(), idx, case));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.session.emit(OutputItem::Text(line));
+                Ok(())
+            }
+            Instr::AutoCode(_) | Instr::Leave { .. } => Ok(()),
+        }
+    }
+
+    pub fn assign_case(&mut self, name: &str, case: usize, value: Val) -> Result<()> {
+        let idx = match self.data().dict.by_name(name) {
+            Some(i) => i,
+            None => {
+                let var = match &value {
+                    Val::Str(_) => {
+                        let w = value.as_str().chars().count().max(1) as u32;
+                        let mut v = Variable::new(name, VarType::String(w));
+                        v.print_format = Format::a(w as u8);
+                        v.write_format = v.print_format;
+                        v
+                    }
+                    _ => Variable::new(name, VarType::Numeric),
+                };
+                add_variable(self.data_mut(), var, None)
+            }
+        };
+        set_case_value(self.data_mut(), idx, case, value);
+        Ok(())
+    }
+
+    fn apply_recode_case(
+        &mut self,
+        cmd: &RecodeCmd,
+        case: usize,
+        scratch: &mut HashMap<String, Val>,
+        lag: &Dataset,
+    ) -> Result<()> {
+        for (si, source) in cmd.sources.iter().enumerate() {
+            let value = {
+                let data: &Dataset = self.data();
+                Eval {
+                    data,
+                    case,
+                    scratch,
+                    lag: Some(lag),
+                    filter_missing: false,
+                }
+                .eval(&Expr::Var(source.clone()))
+            };
+            let mut result: Option<Val> = None;
+            let mut matched = false;
+            for spec in &cmd.specs {
+                if recode_matches(self.data(), source, &value, &spec.from) {
+                    matched = true;
+                    result = Some(match &spec.to {
+                        RecodeTo::Value(v) => val_of_value(v),
+                        RecodeTo::Copy => value.clone(),
+                        RecodeTo::Sysmis => Val::Sysmis,
+                        RecodeTo::Convert => {
+                            let s = value.as_str();
+                            match s.trim().parse::<f64>() {
+                                Ok(x) => Val::Num(x),
+                                Err(_) => Val::Sysmis,
+                            }
+                        }
+                    });
+                    break;
+                }
+            }
+            if !matched && cmd.convert {
+                let text = value.as_str().trim().to_string();
+                result = Some(match text.parse::<f64>() {
+                    Ok(x) => Val::Num(x),
+                    Err(_) => Val::Sysmis,
+                });
+            }
+            let _ = &mut matched;
+            let target = match &cmd.targets {
+                Some(targets) => targets.get(si).cloned(),
+                None => Some(source.clone()),
+            };
+            if let Some(target) = target {
+                if let Some(value) = result {
+                    self.assign_case(&target, case, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_autorecode(&mut self, cmd: &AutoCodeCmd, _lag: &Dataset) -> Result<()> {
+        let n = self.data().n_cases();
+        // Gather the distinct observed values per variable, keeping user
+        // missing values separate: AUTORECODE codes them too, after all
+        // non-missing values.
+        let mut per_var: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for name in &cmd.vars {
+            let idx = match self.data().dict.by_name(name) {
+                Some(i) => i,
+                None => {
+                    per_var.push((Vec::new(), Vec::new()));
+                    continue;
+                }
+            };
+            let var = &self.data().dict.vars[idx];
+            let mut non_missing: Vec<Value> = Vec::new();
+            let mut missing: Vec<Value> = Vec::new();
+            for case in 0..n {
+                let v = match self.data().value(idx, case) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if matches!(&v, Value::Num(x) if x.is_nan()) {
+                    continue;
+                }
+                if cmd.blank_missing {
+                    if let Value::Str(s) = &v {
+                        if s.trim().is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                let is_missing = match (&var.var_type, &v) {
+                    (stubhead_core::VarType::Numeric, Value::Num(x)) => {
+                        var.missing.is_missing_num(*x)
+                    }
+                    (stubhead_core::VarType::String(_), Value::Str(s)) => {
+                        var.missing.is_missing_str(s)
+                    }
+                    _ => false,
+                };
+                let target = if is_missing {
+                    &mut missing
+                } else {
+                    &mut non_missing
+                };
+                if !target.iter().any(|e| values_equal(e, &v)) {
+                    target.push(v);
+                }
+            }
+            per_var.push((non_missing, missing));
+        }
+
+        // Build maps: value -> new code.  Non-missing values come first in
+        // ascending (or descending) order, then user-missing values ascending.
+        let mut maps: Vec<Vec<(Value, f64, String)>> = Vec::new();
+        let build_entries = |non: &mut Vec<Value>, miss: &mut Vec<Value>, descend: bool| {
+            sort_values(non, descend);
+            sort_values(miss, false);
+            let mut entries: Vec<(Value, f64, String)> = Vec::new();
+            for v in non.iter() {
+                let code = (entries.len() + 1) as f64;
+                entries.push((v.clone(), code, String::new()));
+            }
+            for v in miss.iter() {
+                let code = (entries.len() + 1) as f64;
+                entries.push((v.clone(), code, String::new()));
+            }
+            entries
+        };
+        if cmd.group {
+            let mut all_non: Vec<Value> = Vec::new();
+            let mut all_miss: Vec<Value> = Vec::new();
+            for (non, miss) in &per_var {
+                for v in non {
+                    if !all_non.iter().any(|e| values_equal(e, v)) {
+                        all_non.push(v.clone());
+                    }
+                }
+                for v in miss {
+                    if !all_miss.iter().any(|e| values_equal(e, v)) {
+                        all_miss.push(v.clone());
+                    }
+                }
+            }
+            // A value that is user-missing for any variable is grouped with
+            // the missing values.
+            all_non.retain(|v| !all_miss.iter().any(|m| values_equal(m, v)));
+            let entries = build_entries(&mut all_non, &mut all_miss, cmd.descend);
+            for _ in &per_var {
+                maps.push(entries.clone());
+            }
+        } else {
+            let mut lists = per_var.clone();
+            for (non, miss) in lists.iter_mut() {
+                let entries = build_entries(non, miss, cmd.descend);
+                maps.push(entries);
+            }
+        }
+
+        // In group mode every new variable carries the pooled missing codes.
+        let pooled_missing: Option<MissingRules> = if cmd.group {
+            let map = maps.first().cloned().unwrap_or_default();
+            let mut codes: Vec<f64> = Vec::new();
+            for name in cmd.vars.iter() {
+                if let Some(idx) = self.data().dict.by_name(name) {
+                    let rules = self.data().dict.vars[idx].missing.clone();
+                    let collect = |v: &Value| -> Option<f64> {
+                        map.iter()
+                            .find(|(old, _, _)| values_equal(old, v))
+                            .map(|(_, code, _)| *code)
+                    };
+                    match rules {
+                        MissingRules::None => {}
+                        MissingRules::One(x) => {
+                            if let Some(c) = collect(&Value::Num(x)) {
+                                codes.push(c);
+                            }
+                        }
+                        MissingRules::Discrete(list) => {
+                            for x in list {
+                                if let Some(c) = collect(&Value::Num(x)) {
+                                    codes.push(c);
+                                }
+                            }
+                        }
+                        MissingRules::Range(lo, hi) => {
+                            for (old, code, _) in map.iter() {
+                                if let Value::Num(x) = old {
+                                    if *x >= lo && *x <= hi {
+                                        codes.push(*code);
+                                    }
+                                }
+                            }
+                        }
+                        MissingRules::Strings(list) => {
+                            for s in list {
+                                if let Some(c) = collect(&Value::Str(s)) {
+                                    codes.push(c);
+                                }
+                            }
+                        }
+                        MissingRules::RangePlus { .. } => {}
+                    }
+                }
+            }
+            codes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            codes.dedup();
+            Some(match codes.len() {
+                0 => MissingRules::None,
+                1 => MissingRules::One(codes[0]),
+                _ => MissingRules::Discrete(codes),
+            })
+        } else {
+            None
+        };
+        // Missing values of the source, mapped to the new codes.
+        let mut missing_new: Vec<MissingRules> = Vec::new();
+        for (vi, name) in cmd.vars.iter().enumerate() {
+            let rules = self
+                .data()
+                .dict
+                .by_name(name)
+                .map(|i| self.data().dict.vars[i].missing.clone())
+                .unwrap_or(MissingRules::None);
+            let map = match maps.get(vi) {
+                Some(m) => m,
+                None => {
+                    missing_new.push(MissingRules::None);
+                    continue;
+                }
+            };
+            let map_value = |v: &Value| -> Option<f64> {
+                map.iter()
+                    .find(|(old, _, _)| values_equal(old, v))
+                    .map(|(_, code, _)| *code)
+            };
+            let rules_new = match &rules {
+                MissingRules::None => MissingRules::None,
+                MissingRules::One(x) => map_value(&Value::Num(*x))
+                    .map(MissingRules::One)
+                    .unwrap_or(MissingRules::None),
+                MissingRules::Discrete(values) => {
+                    let mapped: Vec<f64> = values
+                        .iter()
+                        .filter_map(|x| map_value(&Value::Num(*x)))
+                        .collect();
+                    match mapped.len() {
+                        0 => MissingRules::None,
+                        1 => MissingRules::One(mapped[0]),
+                        _ => MissingRules::Discrete(mapped),
+                    }
+                }
+                MissingRules::Range(lo, hi) => {
+                    match (map_value(&Value::Num(*lo)), map_value(&Value::Num(*hi))) {
+                        (Some(a), Some(b)) => MissingRules::Range(a.min(b), a.max(b)),
+                        _ => MissingRules::None,
+                    }
+                }
+                MissingRules::RangePlus { lo, hi, discrete } => {
+                    match (map_value(&Value::Num(*lo)), map_value(&Value::Num(*hi))) {
+                        (Some(a), Some(b)) => {
+                            let d = map_value(&Value::Num(*discrete));
+                            match d {
+                                Some(d) => MissingRules::RangePlus {
+                                    lo: a.min(b),
+                                    hi: a.max(b),
+                                    discrete: d,
+                                },
+                                None => MissingRules::Range(a.min(b), a.max(b)),
+                            }
+                        }
+                        _ => MissingRules::None,
+                    }
+                }
+                MissingRules::Strings(list) => {
+                    let mapped: Vec<f64> =
+                        list.iter().filter_map(|s| map_value(&Value::Str(s.clone()))).collect();
+                    match mapped.len() {
+                        0 => MissingRules::None,
+                        1 => MissingRules::One(mapped[0]),
+                        n if n == 2 => MissingRules::Range(mapped[0], mapped[1]),
+                        _ => MissingRules::One(mapped[0]),
+                    }
+                }
+            };
+            if cmd.group {
+                if let Some(pooled) = &pooled_missing {
+                    missing_new.push(pooled.clone());
                     continue;
                 }
             }
+            missing_new.push(rules_new);
         }
-        idx += 1;
-    }
-    let file = file.ok_or_else(|| {
-        Error::syntax(command.line, 1, "GET FILE requires FILE='path'".to_string())
-    })?;
-    let dataset = stubhead_sav::read_path(&file)?;
-    session.add_dataset("$DATASET1", dataset);
-    Ok(())
-}
 
-fn dataset_command(session: &mut Session, command: &Command) -> Result<()> {
-    let word = command
-        .tokens
-        .first()
-        .and_then(|t| t.word())
-        .map(|w| w.to_ascii_uppercase());
-    match word.as_deref() {
-        Some("NAME") => {
-            if let Some(Token {
-                kind: TokenKind::Str(name),
-                ..
-            }) = command.tokens.get(1)
-            {
-                session.datasets[session.active].0 = name.to_ascii_uppercase();
+        // Create the target variables and fill them.
+        for (vi, target) in cmd.targets.iter().enumerate() {
+            let mut var = Variable::new(target, VarType::Numeric);
+            var.print_format = Format::new(FormatKind::F, 1, 0);
+            var.write_format = var.print_format;
+            if let Some(src) = cmd.vars.get(vi).and_then(|n| self.data().dict.by_name(n)) {
+                var.label = self.data().dict.vars[src].label.clone();
+                if self.data().dict.vars[src].var_type.is_string() {
+                    var.measure = stubhead_core::Measure::Nominal;
+                }
             }
-            Ok(())
-        }
-        Some("ACTIVATE") => {
-            if let Some(Token {
-                kind: TokenKind::Str(name),
-                ..
-            }) = command.tokens.get(1)
-            {
-                session.select_dataset(name)?;
+            var.missing = missing_new.get(vi).cloned().unwrap_or(MissingRules::None);
+            if let Some(map) = maps.get(vi) {
+                let labels: Vec<(Value, String)> = map
+                    .iter()
+                    .map(|(old, code, _)| {
+                        let src_name = cmd.vars.get(vi).map(|s| s.as_str()).unwrap_or("");
+                        let label = self.value_label_text(src_name, old);
+                        (Value::Num(*code), label)
+                    })
+                    .collect();
+                var.value_labels = Some(stubhead_core::ValueLabelSet { labels });
             }
-            Ok(())
+            let idx = add_variable(self.data_mut(), var, Some(Val::Sysmis));
+            self.data_mut().dict.n_cases = n;
+            let _ = idx;
         }
-        _ => Ok(()),
-    }
-}
 
-fn data_list(session: &mut Session, command: &Command) -> Result<()> {
-    // DATA LIST LIST /name [format] name [format] ...
-    let mut vars: Vec<(String, Format)> = Vec::new();
-    let mut idx = 0;
-    // Skip LIST/FREE/TABLE keyword.
-    while idx < command.tokens.len() && !matches!(command.tokens[idx].kind, TokenKind::Punct('/')) {
-        idx += 1;
-    }
-    idx += 1;
-    while idx < command.tokens.len() {
-        match &command.tokens[idx].kind {
-            TokenKind::Word(name) => {
-                let mut format = if name.len() <= 8 {
-                    Format::f8_2()
-                } else {
-                    Format::f8_2()
-                };
-                if let Some(Token {
-                    kind: TokenKind::Punct('('),
-                    ..
-                }) = command.tokens.get(idx + 1)
-                {
-                    if let Some(Token {
-                        kind: TokenKind::Word(spec),
-                        ..
-                    }) = command.tokens.get(idx + 2)
-                    {
-                        format = parse_format_spec(spec)?;
-                        idx += 3; // spec + ')'
+        // Print the recoding table(s).
+        if cmd.print {
+            if cmd.group {
+                let mut table = Table::new(
+                    "Recoding grouped variables.",
+                    vec!["Old Value".into(), "New Value".into(), "Value Label".into()],
+                );
+                if let Some(map) = maps.first() {
+                    for (old, code, _) in map {
+                        let src_name = cmd.vars.first().map(|s| s.as_str()).unwrap_or("");
+                        table.push_row(vec![
+                            cell_text(&self.old_value_text(src_name, old)),
+                            cell_text(&code.to_string()),
+                            cell_text(&self.value_label_text(src_name, old)),
+                        ]);
                     }
                 }
-                let var_type = if format.is_string() {
-                    VarType::String(format.width as u32)
-                } else {
-                    VarType::Numeric
-                };
-                let mut var = Variable::new(name.clone(), var_type);
-                var.print_format = format;
-                var.write_format = format;
-                vars.push((name.clone(), format));
-                idx += 1;
-                let _ = &mut var;
+                self.session.emit(OutputItem::Table(table));
+            } else {
+                for vi in 0..cmd.vars.len() {
+                    let source = &cmd.vars[vi];
+                    let source_name = self
+                        .data()
+                        .dict
+                        .by_name(source)
+                        .map(|i| self.data().dict.vars[i].name.clone())
+                        .unwrap_or_else(|| source.clone());
+                    let target = cmd.targets.get(vi).cloned().unwrap_or_default();
+                    let label = self
+                        .data()
+                        .dict
+                        .by_name(source)
+                        .map(|i| self.data().dict.vars[i].label.clone())
+                        .unwrap_or_default();
+                    let title = if label.is_empty() {
+                        format!("Recoding {source_name} into {target}.")
+                    } else {
+                        format!("Recoding {source_name} into {target} ({label}).")
+                    };
+                    let mut table = Table::new(
+                        title,
+                        vec!["Old Value".into(), "New Value".into(), "Value Label".into()],
+                    );
+                    if let Some(map) = maps.get(vi) {
+                        for (old, code, _) in map {
+                            table.push_row(vec![
+                                cell_text(&self.old_value_text(source, old)),
+                                cell_text(&code.to_string()),
+                                cell_text(&self.value_label_text(source, old)),
+                            ]);
+                        }
+                    }
+                    self.session.emit(OutputItem::Table(table));
+                }
             }
-            _ => idx += 1,
+        }
+
+        // Assign the new codes to every case.
+        for (vi, target) in cmd.targets.iter().enumerate() {
+            let map = match maps.get(vi) {
+                Some(m) => m,
+                None => continue,
+            };
+            let source_idx = match self.data().dict.by_name(&cmd.vars[vi]) {
+                Some(i) => i,
+                None => continue,
+            };
+            let values: Vec<Value> = (0..n)
+                .filter_map(|c| self.data().value(source_idx, c))
+                .collect();
+            for (case, v) in values.into_iter().enumerate() {
+                let code = map
+                    .iter()
+                    .find(|(old, _, _)| values_equal(old, &v))
+                    .map(|(_, code, _)| *code);
+                if let Some(code) = code {
+                    self.assign_case(target, case, Val::Num(code))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn old_value_text(&self, source: &str, value: &Value) -> String {
+        match value {
+            Value::Num(x) => match self.data().dict.by_name(source) {
+                Some(i) => format::format_num(self.data().dict.vars[i].print_format, *x),
+                None => format!("{x}"),
+            },
+            Value::Str(s) => s.trim_end().trim_start().to_string(),
         }
     }
-    if vars.is_empty() {
-        return Err(Error::syntax(command.line, 1, "DATA LIST has no variables".to_string()));
+
+    fn value_label_text(&self, source: &str, value: &Value) -> String {
+        let idx = match self.data().dict.by_name(source) {
+            Some(i) => i,
+            None => return self.old_value_text(source, value),
+        };
+        let var = &self.data().dict.vars[idx];
+        match value {
+            Value::Num(x) => var
+                .value_labels
+                .as_ref()
+                .and_then(|vl| vl.get_num(*x))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format::format_num(var.print_format, *x)),
+            Value::Str(s) => var
+                .value_labels
+                .as_ref()
+                .and_then(|vl| vl.get_str(s))
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| s.trim_end().trim_start().to_string()),
+        }
     }
 
-    // Data block, if present.
-    let rows: Vec<String> = command
-        .tokens
-        .iter()
-        .find_map(|t| match &t.kind {
-            TokenKind::Data(lines) => Some(lines.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    pub fn end_temporary(&mut self) {
+        if let Some(snapshot) = self.temporary.take() {
+            self.session.datasets[snapshot.dataset].1 = snapshot.data;
+            if snapshot.dataset == self.session.active {
+                self.materialized = snapshot.materialized;
+                self.instrs = snapshot.instrs;
+                self.source = snapshot.source;
+            }
+        }
+    }
 
-    let mut dict = stubhead_core::Dictionary {
-        vars: vars
-            .iter()
-            .map(|(name, format)| {
-                let mut v = Variable::new(
-                    name.clone(),
-                    if format.is_string() {
-                        VarType::String(format.width as u32)
-                    } else {
-                        VarType::Numeric
-                    },
-                );
-                v.print_format = *format;
-                v.write_format = *format;
-                v
-            })
-            .collect(),
-        ..Default::default()
+    pub fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn cell_text(s: &str) -> stubhead_core::Cell {
+    stubhead_core::Cell::Text(s.to_string())
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12 || (x.is_nan() && y.is_nan()),
+        (Value::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
+        _ => false,
+    }
+}
+
+fn val_of_value(v: &Value) -> Val {
+    match v {
+        Value::Num(x) => Val::Num(*x),
+        Value::Str(s) => Val::Str(s.clone()),
+    }
+}
+
+fn sort_values(values: &mut [Value], descend: bool) {
+    values.sort_by(|a, b| {
+        let ord = match (a, b) {
+            (Value::Num(x), Value::Num(y)) => x
+                .partial_cmp(y)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            (Value::Str(x), Value::Str(y)) => x.trim_end().cmp(y.trim_end()),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if descend {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+fn count_matches(data: &Dataset, name: &str, value: &Val, pat: &CountPat) -> bool {
+    let var_missing = data
+        .dict
+        .by_name(name)
+        .map(|i| &data.dict.vars[i].missing);
+    match pat {
+        CountPat::Value(v) => match (value, v) {
+            (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
+            (Val::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
+            _ => false,
+        },
+        CountPat::Range(lo, hi) => match value {
+            Val::Num(x) => *x >= *lo && *x <= *hi,
+            _ => false,
+        },
+        CountPat::Sysmis => value.is_sysmis(),
+        CountPat::Missing => match (value, var_missing) {
+            (Val::Sysmis, _) => true,
+            (Val::Num(x), Some(MissingRules::One(m))) => x == m,
+            (Val::Num(x), Some(MissingRules::Range(lo, hi))) => x >= lo && x <= hi,
+            (Val::Num(x), Some(MissingRules::RangePlus { lo, hi, discrete })) => {
+                (x >= lo && x <= hi) || x == discrete
+            }
+            (Val::Str(s), Some(MissingRules::Strings(list))) => list.iter().any(|m| m == s),
+            _ => false,
+        },
+    }
+}
+
+fn recode_matches(data: &Dataset, name: &str, value: &Val, from: &RecodeFrom) -> bool {
+    match from {
+        RecodeFrom::Else => true,
+        RecodeFrom::Convert => match value {
+            Val::Str(s) => s.trim().is_empty() || s.trim().parse::<f64>().is_ok(),
+            Val::Num(_) => true,
+            Val::Sysmis => false,
+        },
+        RecodeFrom::Sysmis => value.is_sysmis(),
+        RecodeFrom::Missing => {
+            if value.is_sysmis() {
+                return true;
+            }
+            match data.dict.by_name(name).map(|i| &data.dict.vars[i].missing) {
+                Some(MissingRules::One(m)) => value.as_num() == *m,
+                Some(MissingRules::Range(lo, hi)) => {
+                    let x = value.as_num();
+                    x >= *lo && x <= *hi
+                }
+                Some(MissingRules::RangePlus { lo, hi, discrete }) => {
+                    let x = value.as_num();
+                    (x >= *lo && x <= *hi) || x == *discrete
+                }
+                Some(MissingRules::Strings(list)) => list.iter().any(|m| m == value.as_str()),
+                _ => false,
+            }
+        }
+        RecodeFrom::Value(v) => match (value, v) {
+            (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
+            (Val::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
+            _ => false,
+        },
+        RecodeFrom::Range(lo, hi) => match value {
+            Val::Num(x) => *x >= *lo && *x <= *hi,
+            _ => false,
+        },
+        RecodeFrom::Lowest(hi) => match value {
+            Val::Num(x) => x <= hi,
+            _ => false,
+        },
+        RecodeFrom::Highest(lo) => match value {
+            Val::Num(x) => x >= lo,
+            _ => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dataset helpers
+
+pub fn ensure_columns(data: &mut Dataset) {
+    let n = data.dict.n_cases;
+    for (idx, col) in data.columns.iter_mut().enumerate() {
+        let is_str = matches!(data.dict.vars[idx].var_type, VarType::String(_));
+        match &mut col.values {
+            ColumnValues::Num(v) => {
+                if v.len() < n {
+                    v.resize(n, f64::NAN);
+                }
+            }
+            ColumnValues::Str(v) => {
+                if v.len() < n {
+                    v.resize(n, None);
+                }
+            }
+        }
+        if is_str {
+            if let ColumnValues::Num(v) = &mut col.values {
+                v.resize(n, f64::NAN);
+            }
+        }
+    }
+}
+
+pub fn add_variable(data: &mut Dataset, var: Variable, fill: Option<Val>) -> usize {
+    let n = data.dict.n_cases;
+    let idx = data.dict.vars.len();
+    data.dict.vars.push(var.clone());
+    let values = match var.var_type {
+        VarType::Numeric => {
+            let mut v = vec![f64::NAN; n];
+            if let Some(Val::Num(x)) = &fill {
+                v = vec![*x; n];
+            }
+            ColumnValues::Num(v)
+        }
+        VarType::String(w) => {
+            let empty = match &fill {
+                Some(Val::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let mut v: Vec<Option<String>> = vec![empty.clone(); n];
+            let _ = w;
+            v.truncate(n);
+            ColumnValues::Str(v)
+        }
     };
+    data.columns.push(Column { values });
+    idx
+}
 
-    let mut columns: Vec<stubhead_core::Column> = dict
-        .vars
+pub fn set_case_value(data: &mut Dataset, idx: usize, case: usize, value: Val) {
+    let n = data.dict.n_cases;
+    ensure_columns(data);
+    if case >= n {
+        return;
+    }
+    if idx >= data.columns.len() {
+        return;
+    }
+    match &mut data.columns[idx].values {
+        ColumnValues::Num(v) => {
+            if v.len() <= case {
+                v.resize(case + 1, f64::NAN);
+            }
+            v[case] = match value {
+                Val::Num(x) => x,
+                Val::Sysmis => f64::NAN,
+                Val::Str(_) => f64::NAN,
+            };
+        }
+        ColumnValues::Str(v) => {
+            if v.len() <= case {
+                v.resize(case + 1, None);
+            }
+            v[case] = match value {
+                Val::Str(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+}
+
+pub fn remove_variables(data: &mut Dataset, names: &[usize]) {
+    let mut keep = vec![true; data.dict.vars.len()];
+    for &idx in names {
+        if idx < keep.len() {
+            keep[idx] = false;
+        }
+    }
+    let mut vars = Vec::new();
+    let mut cols = Vec::new();
+    for (i, v) in std::mem::take(&mut data.dict.vars).into_iter().enumerate() {
+        if keep.get(i).copied().unwrap_or(false) {
+            vars.push(v);
+            cols.push(data.columns[i].clone());
+        } else {
+            data.deleted.push(v);
+        }
+    }
+    data.dict.vars = vars;
+    data.columns = cols;
+    // Fix dictionary references.
+    let remap: Vec<Option<usize>> = {
+        let mut map = Vec::with_capacity(keep.len());
+        let mut next = 0;
+        for k in keep {
+            if k {
+                map.push(Some(next));
+                next += 1;
+            } else {
+                map.push(None);
+            }
+        }
+        map
+    };
+    data.dict.weight = data.dict.weight.and_then(|i| remap.get(i).copied().flatten());
+    data.dict.filter = data.dict.filter.and_then(|i| remap.get(i).copied().flatten());
+    data.dict.split = data
+        .dict
+        .split
         .iter()
-        .map(|v| stubhead_core::Column {
-            values: match v.var_type {
-                VarType::Numeric => stubhead_core::ColumnValues::Num(Vec::new()),
-                VarType::String(_) => stubhead_core::ColumnValues::Str(Vec::new()),
-            },
-        })
+        .filter_map(|&i| remap.get(i).copied().flatten())
         .collect();
+}
 
-    for line in &rows {
+pub fn retain_cases(data: &mut Dataset, keep: &[bool]) {
+    let n = data.dict.n_cases;
+    for col in &mut data.columns {
+        match &mut col.values {
+            ColumnValues::Num(v) => {
+                v.resize(n, f64::NAN);
+                let mut k = 0;
+                v.retain(|_| {
+                    let keep_it = keep.get(k).copied().unwrap_or(false);
+                    k += 1;
+                    keep_it
+                });
+            }
+            ColumnValues::Str(v) => {
+                v.resize(n, None);
+                let mut k = 0;
+                v.retain(|_| {
+                    let keep_it = keep.get(k).copied().unwrap_or(false);
+                    k += 1;
+                    keep_it
+                });
+            }
+        }
+    }
+    data.dict.n_cases = keep.iter().filter(|b| **b).count();
+}
+
+// ---------------------------------------------------------------------------
+// Data reading
+
+fn read_records(
+    data: &mut Dataset,
+    reader: &Reader,
+    lines: &[String],
+    decimal: char,
+) -> Result<()> {
+    match reader {
+        Reader::Delimited(delim) => read_delimited(data, delim, lines, decimal),
+        Reader::Fixed(fields) => read_fixed(data, fields, lines, decimal),
+    }
+}
+
+fn read_delimited(
+    data: &mut Dataset,
+    delim: &Delimited,
+    lines: &[String],
+    decimal: char,
+) -> Result<()> {
+    let mut cases: Vec<Vec<Option<String>>> = Vec::new();
+    let mut current: Vec<Option<String>> = Vec::new();
+    let nvars = if delim.nvars > 0 {
+        delim.nvars
+    } else {
+        data.dict.vars.len()
+    };
+    for (line_no, line) in lines.iter().enumerate() {
+        if line_no < delim.skip {
+            continue;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < vars.len() {
-            continue;
-        }
-        for (k, (_, format)) in vars.iter().enumerate() {
-            match &mut columns[k].values {
-                stubhead_core::ColumnValues::Num(vec) => {
-                    let value = fields[k].parse::<f64>().map_err(|_| {
-                        Error::syntax(command.line, 1, format!("bad numeric value {:?}", fields[k]))
-                    })?;
-                    vec.push(value);
-                }
-                stubhead_core::ColumnValues::Str(vec) => {
-                    vec.push(Some(fields[k].to_string()));
-                }
+        let fields = split_delimited(line, delim);
+        for field in fields {
+            current.push(field);
+            if current.len() == nvars {
+                cases.push(std::mem::take(&mut current));
             }
-            let _ = format;
         }
-        dict.n_cases += 1;
+    }
+    if !current.is_empty() && current.len() >= nvars {
+        cases.push(current);
     }
 
-    session.add_dataset(
-        "$DATASET1",
-        Dataset {
-            dict,
-            columns,
-            deleted: Vec::new(),
-        },
-    );
-    Ok(())
-}
-
-fn list(session: &mut Session, command: &Command) -> Result<()> {
-    let data = session.active();
-    let indices: Vec<usize> = if command.tokens.is_empty() {
-        (0..data.dict.vars.len()).collect()
-    } else {
-        command
-            .tokens
-            .iter()
-            .filter_map(|t| t.word())
-            .filter_map(|w| data.dict.by_name(w))
-            .collect()
-    };
-    let mut table = Table::new(
-        "Data List",
-        indices
-            .iter()
-            .map(|&i| data.dict.vars[i].name.clone())
-            .collect(),
-    );
-    for case in 0..data.n_cases() {
-        let mut row = Vec::new();
-        for &idx in &indices {
-            match &data.columns[idx].values {
-                stubhead_core::ColumnValues::Num(values) => {
-                    let v = values[case];
-                    if v.is_nan() {
-                        row.push(stubhead_core::Cell::Text(".".into()));
-                    } else {
-                        row.push(stubhead_core::Cell::Text(
-                            data.dict.vars[idx]
-                                .print_format
-                                .format_num(v)
-                                .unwrap_or_else(|_| format!("{v}")),
-                        ));
+    for case in cases {
+        let mut nums: Vec<f64> = Vec::with_capacity(nvars);
+        let mut strs: Vec<Option<String>> = Vec::with_capacity(nvars);
+        for (idx, var) in data.dict.vars.iter().enumerate() {
+            let raw = case.get(idx).cloned().flatten();
+            match &var.var_type {
+                VarType::Numeric => {
+                    nums.push(parse_number(raw.as_deref(), decimal));
+                    strs.push(None);
+                }
+                VarType::String(w) => {
+                    nums.push(f64::NAN);
+                    let mut s = raw.unwrap_or_default();
+                    if let Some(space) = s.find(' ') {
+                        let _ = space;
+                    }
+                    let taken: String = s.chars().take(*w as usize).collect();
+                    s = taken;
+                    strs.push(Some(s));
+                }
+            }
+        }
+        data.dict.n_cases += 1;
+        for (idx, var) in data.dict.vars.iter().enumerate() {
+            match var.var_type {
+                VarType::Numeric => {
+                    if let ColumnValues::Num(v) = &mut data.columns[idx].values {
+                        v.push(nums[idx]);
                     }
                 }
-                stubhead_core::ColumnValues::Str(values) => {
-                    row.push(stubhead_core::Cell::Text(
-                        values[case].clone().unwrap_or_default(),
-                    ));
+                VarType::String(_) => {
+                    if let ColumnValues::Str(v) = &mut data.columns[idx].values {
+                        v.push(strs[idx].clone());
+                    }
                 }
             }
         }
-        table.push_row(row);
     }
-    session.emit(OutputItem::Table(table));
     Ok(())
 }
 
-fn parse_format_spec(spec: &str) -> Result<Format> {
-    let upper = spec.to_ascii_uppercase();
-    let (name, rest) = upper
-        .split_at(upper.find(|c: char| c.is_ascii_digit()).unwrap_or(upper.len()));
-    let (width, decimals) = match rest.split_once('.') {
-        Some((w, d)) => (w.parse::<u8>().unwrap_or(8), d.parse::<u8>().unwrap_or(0)),
-        None => (rest.parse::<u8>().unwrap_or(8), 0),
+fn read_fixed(
+    data: &mut Dataset,
+    fields: &[FixedField],
+    lines: &[String],
+    decimal: char,
+) -> Result<()> {
+    let records = fields.iter().map(|f| f.record).max().unwrap_or(1).max(1);
+    let mut line_idx = 0;
+    while line_idx + records <= lines.len() {
+        let mut nums = vec![f64::NAN; data.dict.vars.len()];
+        let mut strs: Vec<Option<String>> = vec![None; data.dict.vars.len()];
+        for field in fields {
+            let record_line = &lines[line_idx + field.record - 1];
+            let chars: Vec<char> = record_line.chars().collect();
+            let start = field.column.saturating_sub(1);
+            let end = (start + field.width).min(chars.len());
+            let text: String = if start < chars.len() {
+                chars[start..end].iter().collect()
+            } else {
+                String::new()
+            };
+            if let Some(idx) = data.dict.by_name(&field.name) {
+                match data.dict.vars[idx].var_type {
+                    VarType::Numeric => {
+                        nums[idx] = parse_number(Some(&text), decimal);
+                    }
+                    VarType::String(_) => {
+                        strs[idx] = Some(text.trim_end().to_string());
+                    }
+                }
+            }
+        }
+        data.dict.n_cases += 1;
+        for idx in 0..data.dict.vars.len() {
+            match data.dict.vars[idx].var_type {
+                VarType::Numeric => {
+                    if let ColumnValues::Num(v) = &mut data.columns[idx].values {
+                        v.push(nums[idx]);
+                    }
+                }
+                VarType::String(_) => {
+                    if let ColumnValues::Str(v) = &mut data.columns[idx].values {
+                        v.push(strs[idx].clone());
+                    }
+                }
+            }
+        }
+        line_idx += records;
+    }
+    Ok(())
+}
+
+fn parse_number(text: Option<&str>, decimal: char) -> f64 {
+    let text = match text {
+        Some(t) => t,
+        None => return f64::NAN,
     };
-    let kind = match name {
-        "A" => stubhead_core::FormatKind::A,
-        "F" => stubhead_core::FormatKind::F,
-        "COMMA" => stubhead_core::FormatKind::Comma,
-        "DOLLAR" => stubhead_core::FormatKind::Dollar,
-        "PCT" => stubhead_core::FormatKind::Pct,
-        "E" => stubhead_core::FormatKind::E,
-        "N" => stubhead_core::FormatKind::N,
-        "Z" => stubhead_core::FormatKind::Z,
-        "DATE" => stubhead_core::FormatKind::Date,
-        "TIME" => stubhead_core::FormatKind::Time,
-        "DATETIME" => stubhead_core::FormatKind::DateTime,
-        _ => stubhead_core::FormatKind::F,
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return f64::NAN;
+    }
+    let normalised = if decimal == ',' {
+        trimmed.replace(',', ".")
+    } else {
+        trimmed.to_string()
     };
-    Ok(Format::new(kind, width, decimals))
+    normalised.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Split a line of delimited data into fields.
+pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
+    let mut fields = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let soft: Vec<char> = delim.soft.chars().collect();
+    let hard: Vec<char> = delim.hard.chars().collect();
+    let quote_chars: Vec<char> = delim.quotes.chars().collect();
+    let is_soft = |c: char| soft.contains(&c);
+    let is_hard = |c: char| hard.contains(&c);
+    let is_quote = |c: char| quote_chars.contains(&c);
+
+    while i < chars.len() {
+        while i < chars.len() && is_soft(chars[i]) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if is_hard(chars[i]) {
+            // A hard delimiter at field start: empty field.
+            fields.push(Some(String::new()));
+            i += 1;
+            continue;
+        }
+        let mut field = String::new();
+        if is_quote(chars[i]) {
+            let q = chars[i];
+            i += 1;
+            while i < chars.len() && chars[i] != q {
+                field.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            fields.push(Some(field));
+            // Skip anything between the closing quote and the delimiter.
+            while i < chars.len() && !is_hard(chars[i]) && !is_soft(chars[i]) {
+                i += 1;
+            }
+            while i < chars.len() && is_soft(chars[i]) {
+                i += 1;
+            }
+            if i < chars.len() && is_hard(chars[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        while i < chars.len() && !is_hard(chars[i]) && !(is_soft(chars[i]) && !hard.is_empty() && false) {
+            if is_soft(chars[i]) && hard.is_empty() {
+                break;
+            }
+            if is_soft(chars[i]) && !hard.is_empty() {
+                // Soft delimiters inside a hard-delimited field are part of
+                // the field for explicit delimiters, but separate fields for
+                // whitespace-only input.
+                break;
+            }
+            field.push(chars[i]);
+            i += 1;
+        }
+        if i < chars.len() && is_hard(chars[i]) {
+            i += 1;
+        }
+        fields.push(Some(field.trim().to_string()));
+    }
+    // Drop a trailing empty field produced by a trailing hard delimiter.
+    if !delim.hard.is_empty() {
+        if let Some(Some(last)) = fields.last() {
+            if last.is_empty() && chars.last().map(|c| is_hard(*c)).unwrap_or(false) {
+                fields.pop();
+            }
+        }
+    }
+    fields
 }

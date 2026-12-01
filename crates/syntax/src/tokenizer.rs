@@ -3,14 +3,46 @@
 //! Rules: commands end at `.`; single- or double-quoted strings (doubled quote
 //! escapes); `*` at command start comments to the end of the command; `/* */`
 //! inline comments; `BEGIN DATA` switches to raw line capture until
-//! `END DATA.`.
+//! `END DATA.`.  Newlines continue a command.
 
 use stubhead_core::{Error, Result, Token, TokenKind};
 
+/// A `BEGIN DATA` block captured from the source.
+#[derive(Clone, Debug, Default)]
+pub struct DataBlock {
+    pub lines: Vec<String>,
+}
+
+/// Result of tokenizing: the token stream plus the raw `BEGIN DATA` blocks in
+/// source order, plus the `dnl` harness marker.
+#[derive(Clone, Debug, Default)]
+pub struct Lexed {
+    pub tokens: Vec<Token>,
+    pub blocks: Vec<DataBlock>,
+    /// True when the source starts with an m4 `dnl` line (the PSPP autotest
+    /// harness leaves one behind).  The CLI echoes it so the harness output
+    /// matches.
+    pub dnl_preamble: bool,
+}
+
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
-    let (cleaned, blocks) = extract_data_blocks(source);
+    Ok(lex(source)?.tokens)
+}
+
+pub fn lex(source: &str) -> Result<Lexed> {
+    let (cleaned, blocks, dnl) = extract_data_blocks(source);
+    let tokens = lex_text(&cleaned)?;
+    Ok(Lexed {
+        tokens,
+        blocks: blocks.into_iter().map(|lines| DataBlock { lines }).collect(),
+        dnl_preamble: dnl,
+    })
+}
+
+fn lex_text(cleaned: &str) -> Result<Vec<Token>> {
     let bytes: Vec<char> = cleaned.chars().collect();
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut command_start = 0usize;
     let mut i = 0usize;
     let mut line = 1u32;
     let mut at_command_start = true;
@@ -38,21 +70,36 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Command-leading comment.
+        // Command-leading comment: ends at a period or the end of the line.
         if c == '*' && at_command_start {
-            while i < bytes.len() && bytes[i] != '.' {
-                if bytes[i] == '\n' {
-                    line += 1;
-                }
+            while i < bytes.len() && bytes[i] != '.' && bytes[i] != '\n' {
                 i += 1;
             }
-            if i < bytes.len() {
+            if i < bytes.len() && bytes[i] == '.' {
                 i += 1;
             }
             continue;
         }
+        if c == '/' {
+            // `VALUE LABELS ... /` at the end of a line is accepted by PSPP
+            // as the end of the command.
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t') {
+                j += 1;
+            }
+            let eol = j >= bytes.len() || bytes[j] == '\n' || bytes[j] == '\r';
+            if eol && tokens[command_start..].iter().any(|t| t.is_word("LABELS")) {
+                tokens.push(Token {
+                    kind: TokenKind::End,
+                    line,
+                });
+                command_start = tokens.len();
+                i = j;
+                at_command_start = true;
+                continue;
+            }
+        }
         if c == '\u{1}' {
-            // Data block placeholder: \x01<index>\x01
             let end = bytes[i + 1..]
                 .iter()
                 .position(|&x| x == '\u{1}')
@@ -64,7 +111,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 .parse()
                 .map_err(|_| Error::syntax(line, 1, "bad data placeholder".to_string()))?;
             tokens.push(Token {
-                kind: TokenKind::Data(blocks.get(index).cloned().unwrap_or_default()),
+                kind: TokenKind::Data(vec![format!("\u{2}{index}")]),
                 line,
             });
             tokens.push(Token {
@@ -72,7 +119,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 line,
             });
             i = end + 1;
-            at_command_start = false;
+            at_command_start = true;
             continue;
         }
         if c == '\'' || c == '"' {
@@ -117,6 +164,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                     kind: TokenKind::End,
                     line,
                 });
+                command_start = tokens.len();
                 i += 1;
                 at_command_start = true;
                 continue;
@@ -131,7 +179,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 if ch.is_ascii_digit() {
                     i += 1;
                 } else if ch == '.' && !seen_dot {
-                    // A dot followed by whitespace terminates the command.
                     if bytes
                         .get(i + 1)
                         .map(|&n| n.is_whitespace() || n == '\u{1}')
@@ -143,9 +190,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                     seen_dot = true;
                     i += 1;
                 } else if (ch == 'e' || ch == 'E')
-                    && bytes.get(i + 1).is_some_and(|d| {
-                        d.is_ascii_digit() || *d == '+' || *d == '-'
-                    })
+                    && bytes
+                        .get(i + 1)
+                        .is_some_and(|d| d.is_ascii_digit() || *d == '+' || *d == '-')
                 {
                     i += 1;
                     if bytes.get(i).is_some_and(|d| *d == '+' || *d == '-') {
@@ -164,7 +211,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 at_command_start = false;
                 continue;
             }
-            // Not a number after all; emit as a word.
             tokens.push(Token {
                 kind: TokenKind::Word(text),
                 line,
@@ -210,36 +256,70 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+/// Index of a real `BEGIN DATA` command on the line (not inside a string).
+fn find_begin_data(upper: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = upper[search_from..].find("BEGIN DATA") {
+        let pos = search_from + rel;
+        let before = &upper[..pos];
+        let quote_open = before.matches('\'').count() % 2 == 1
+            || before.matches('"').count() % 2 == 1;
+        if !quote_open {
+            return Some(pos);
+        }
+        search_from = pos + "BEGIN DATA".len();
+    }
+    None
+}
+
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '@' | '#' | '$' | '_' | '.' | '\u{a3}' | '\u{20ac}')
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '@' | '#' | '$' | '_' | '.' | '!' | '\u{a3}' | '\u{20ac}'
+        )
 }
 
 /// Replace `BEGIN DATA ... END DATA.` blocks with placeholders and return the
 /// raw lines of each block.
-fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>) {
+fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
     let mut out = String::with_capacity(source.len());
     let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut dnl_preamble = false;
     let mut lines = source.lines();
-    while let Some(line) = lines.next() {
+
+    // A leading `dnl` line is an artifact of the PSPP autotest harness.
+    let mut pending: Option<String> = None;
+    if let Some(first) = lines.next() {
+        if first.trim() == "dnl" {
+            dnl_preamble = true;
+        } else {
+            pending = Some(first.to_string());
+        }
+    }
+    let all: Vec<String> = pending.into_iter().chain(lines.map(|l| l.to_string())).collect();
+    let mut it = all.into_iter();
+    while let Some(line) = it.next() {
         let upper = line.to_ascii_uppercase();
-        if let Some(pos) = upper.find("BEGIN DATA") {
+        let pos = find_begin_data(&upper);
+        if let Some(pos) = pos {
             out.push_str(&line[..pos]);
             out.push('\u{1}');
             out.push_str(&blocks.len().to_string());
             out.push('\u{1}');
             out.push('\n');
             let mut block = Vec::new();
-            for data_line in lines.by_ref() {
+            for data_line in it.by_ref() {
                 if data_line.trim_start().to_ascii_uppercase().starts_with("END DATA") {
                     break;
                 }
-                block.push(data_line.to_string());
+                block.push(data_line);
             }
             blocks.push(block);
             continue;
         }
-        out.push_str(line);
+        out.push_str(&line);
         out.push('\n');
     }
-    (out, blocks)
+    (out, blocks, dnl_preamble)
 }

@@ -105,6 +105,8 @@ pub enum MissingRules {
     #[default]
     None,
     One(f64),
+    /// Two or three discrete numeric user-missing values.
+    Discrete(Vec<f64>),
     Range(f64, f64),
     RangePlus {
         lo: f64,
@@ -122,6 +124,7 @@ impl MissingRules {
         match self {
             MissingRules::None => false,
             MissingRules::One(v) => *v == value,
+            MissingRules::Discrete(values) => values.contains(&value),
             MissingRules::Range(lo, hi) => value >= *lo && value <= *hi,
             MissingRules::RangePlus { lo, hi, discrete } => {
                 (value >= *lo && value <= *hi) || *discrete == value

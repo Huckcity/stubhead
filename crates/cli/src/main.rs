@@ -140,6 +140,7 @@ fn dataset_json(ds: &Dataset) -> serde_json::Value {
             match &v.missing {
                 stubhead_core::MissingRules::None => J::Null,
                 stubhead_core::MissingRules::One(a) => json!([a]),
+                stubhead_core::MissingRules::Discrete(values) => json!(values),
                 stubhead_core::MissingRules::Range(a, b) => json!({"range": [a, b]}),
                 stubhead_core::MissingRules::RangePlus { lo, hi, discrete } => {
                     json!({"range": [lo, hi], "discrete": discrete})

@@ -454,6 +454,7 @@ name = "stubhead-syntax"
 version = "0.1.0"
 dependencies = [
  "stubhead-core",
+ "stubhead-output",
  "stubhead-sav",
  "stubhead-stats",
  "thiserror",

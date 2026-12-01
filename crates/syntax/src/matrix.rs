@@ -1,10 +1,12 @@
 //! MATRIX DATA: read correlation/covariance matrices into a dataset.
 
-use stubhead_core::{ColumnValues, Command, Dataset, Error, Format, FormatKind, Measure, Result, VarType, Variable};
+use stubhead_core::{
+    Command, Dataset, Error, Format, FormatKind, Measure, Result, VarType, Variable,
+};
 
+use crate::Runtime;
 use crate::commands::Cur;
 use crate::impls::column_for;
-use crate::Runtime;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Triangle {
@@ -150,7 +152,9 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     }
 
     if var_names.is_empty() {
-        return Err(Error::semantic("MATRIX DATA requires VARIABLES".to_string()));
+        return Err(Error::semantic(
+            "MATRIX DATA requires VARIABLES".to_string(),
+        ));
     }
     for name in var_names.iter_mut() {
         if name.eq_ignore_ascii_case("ROWTYPE_") {
@@ -198,7 +202,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     let explicit_split = split
         .iter()
         .all(|name| var_names.iter().any(|v| v.eq_ignore_ascii_case(name)));
-    let split_fields = if explicit_split { split_count } else { 0 };
+    let _split_fields = if explicit_split { split_count } else { 0 };
     let factor_count = factors.len();
     let mut data_vars: Vec<String> = Vec::new();
     for name in &var_names {
@@ -259,7 +263,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             let single = &fields[0];
             if single.contains('+') || single.contains('-') {
                 fields = single
-                    .split(|c| c == '+' || c == '-')
+                    .split(['+', '-'])
                     .filter(|f| !f.trim().is_empty())
                     .map(|f| f.trim().to_string())
                     .collect();
@@ -313,9 +317,9 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     // Dictionary: split variables first, then ROWTYPE_/VARNAME_, then data.
     let mut dict = stubhead_core::Dictionary::default();
     let mut columns: Vec<stubhead_core::Column> = Vec::new();
-    let mut push_var = |dict: &mut stubhead_core::Dictionary,
-                        columns: &mut Vec<stubhead_core::Column>,
-                        var: Variable| {
+    let push_var = |dict: &mut stubhead_core::Dictionary,
+                    columns: &mut Vec<stubhead_core::Column>,
+                    var: Variable| {
         columns.push(column_for(&var));
         dict.vars.push(var);
     };
@@ -352,10 +356,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         v.measure = Measure::Scale;
         push_var(&mut dict, &mut columns, v);
     }
-    dict.split = split
-        .iter()
-        .filter_map(|name| dict.by_name(name))
-        .collect();
+    dict.split = split.iter().filter_map(|name| dict.by_name(name)).collect();
 
     let mut rows: Vec<Row> = Vec::new();
     let corr_rows_needed = |triangle: Triangle| match triangle {
@@ -367,6 +368,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                     varname: &str,
                     factors: &[String],
                     values: &[f64]| {
+        #[allow(clippy::field_reassign_with_default)]
         let mut row = Row::default();
         row.split = split_values.to_vec();
         row.rowtype = rowtype.to_string();
@@ -406,7 +408,10 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             let split_values: Vec<String> = if explicit_split {
                 key.iter().take(split_count).cloned().collect()
             } else {
-                split.iter().map(|_| format!("{}", group_index + 1)).collect()
+                split
+                    .iter()
+                    .map(|_| format!("{}", group_index + 1))
+                    .collect()
             };
             let factor_values: Vec<String> = key
                 .iter()
@@ -415,16 +420,16 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 .cloned()
                 .collect();
             let mut corr: Vec<&Record> = Vec::new();
-            if let Some(n_obs) = n_sub {
-                if !contents.iter().any(|c| c == "N") || !group.iter().any(|r| r.rowtype == "N") {
-                    rows.push(make_row(
-                        &split_values,
-                        "N",
-                        "",
-                        &factor_values,
-                        &vec![n_obs; n],
-                    ));
-                }
+            if let Some(n_obs) = n_sub
+                && (!contents.iter().any(|c| c == "N") || !group.iter().any(|r| r.rowtype == "N"))
+            {
+                rows.push(make_row(
+                    &split_values,
+                    "N",
+                    "",
+                    &factor_values,
+                    &vec![n_obs; n],
+                ));
             }
             for record in group {
                 if record.rowtype == "CORR" {
@@ -442,7 +447,13 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             if !corr.is_empty() {
                 let matrix = build_matrix(&corr, n, triangle);
                 for (i, name) in data_vars.iter().enumerate() {
-                    rows.push(make_row(&split_values, "CORR", name, &factor_values, &matrix[i]));
+                    rows.push(make_row(
+                        &split_values,
+                        "CORR",
+                        name,
+                        &factor_values,
+                        &matrix[i],
+                    ));
                 }
             }
         }
@@ -475,7 +486,13 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 } else {
                     split.iter().map(|_| format!("{}", cell + 1)).collect()
                 };
-                rows.push(make_row(&split_values, "N", "", &vec![".".to_string(); factor_count], &vec![n_obs; n]));
+                rows.push(make_row(
+                    &split_values,
+                    "N",
+                    "",
+                    &vec![".".to_string(); factor_count],
+                    &vec![n_obs; n],
+                ));
             }
         }
         for group in &content_groups {
@@ -525,30 +542,32 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         let mut cell_index = 0usize;
         while cursor < records.len() {
             let mut produced = false;
-            if let Some(n_obs) = n_sub {
-                if !contents.iter().any(|c| c == "N") {
-                    let split_values: Vec<String> = if explicit_split {
-                        records
-                            .get(cursor)
-                            .map(|r| r.split_key.clone())
-                            .unwrap_or_default()
-                    } else {
-                        split.iter().map(|_| format!("{}", cell_index + 1)).collect()
-                    };
-                    rows.push(make_row(
-                        &split_values,
-                        "N",
-                        "",
-                        &vec![".".to_string(); factor_count],
-                        &vec![n_obs; n],
-                    ));
-                }
+            if let Some(n_obs) = n_sub
+                && !contents.iter().any(|c| c == "N")
+            {
+                let split_values: Vec<String> = if explicit_split {
+                    records
+                        .get(cursor)
+                        .map(|r| r.split_key.clone())
+                        .unwrap_or_default()
+                } else {
+                    split
+                        .iter()
+                        .map(|_| format!("{}", cell_index + 1))
+                        .collect()
+                };
+                rows.push(make_row(
+                    &split_values,
+                    "N",
+                    "",
+                    &vec![".".to_string(); factor_count],
+                    &vec![n_obs; n],
+                ));
             }
             for content in &contents {
                 if content == "CORR" {
                     let needed = corr_rows_needed(triangle);
-                    let slice: Vec<&Record> =
-                        records.iter().skip(cursor).take(needed).collect();
+                    let slice: Vec<&Record> = records.iter().skip(cursor).take(needed).collect();
                     cursor += needed;
                     if slice.is_empty() {
                         continue;
@@ -560,7 +579,10 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                             .map(|r| r.split_key.clone())
                             .unwrap_or_default()
                     } else {
-                        split.iter().map(|_| format!("{}", cell_index + 1)).collect()
+                        split
+                            .iter()
+                            .map(|_| format!("{}", cell_index + 1))
+                            .collect()
                     };
                     for (i, name) in data_vars.iter().enumerate() {
                         rows.push(make_row(
@@ -577,7 +599,10 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                     let split_values: Vec<String> = if explicit_split {
                         record.split_key.clone()
                     } else {
-                        split.iter().map(|_| format!("{}", cell_index + 1)).collect()
+                        split
+                            .iter()
+                            .map(|_| format!("{}", cell_index + 1))
+                            .collect()
                     };
                     rows.push(make_row(
                         &split_values,

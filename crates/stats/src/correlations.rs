@@ -42,31 +42,28 @@ fn split_vars(ds: &stubhead_core::Dataset, tokens: &[Token]) -> (Vec<usize>, Vec
     let mut right = Vec::new();
     let mut seen_with = false;
     for token in tokens {
-        match &token.kind {
-            TokenKind::Word(w) => {
-                if w.eq_ignore_ascii_case("WITH") {
-                    seen_with = true;
-                    continue;
-                }
-                if w.eq_ignore_ascii_case("ALL") {
-                    let target = if seen_with { &mut right } else { &mut left };
-                    for (idx, var) in ds.dict.vars.iter().enumerate() {
-                        if var.is_numeric() && !target.contains(&idx) {
-                            target.push(idx);
-                        }
+        if let TokenKind::Word(w) = &token.kind {
+            if w.eq_ignore_ascii_case("WITH") {
+                seen_with = true;
+                continue;
+            }
+            if w.eq_ignore_ascii_case("ALL") {
+                let target = if seen_with { &mut right } else { &mut left };
+                for (idx, var) in ds.dict.vars.iter().enumerate() {
+                    if var.is_numeric() && !target.contains(&idx) {
+                        target.push(idx);
                     }
-                    continue;
                 }
-                if !is_keyword(w) {
-                    if let Some(idx) = ds.dict.by_name(w) {
-                        let target = if seen_with { &mut right } else { &mut left };
-                        if !target.contains(&idx) {
-                            target.push(idx);
-                        }
-                    }
+                continue;
+            }
+            if !is_keyword(w)
+                && let Some(idx) = ds.dict.by_name(w)
+            {
+                let target = if seen_with { &mut right } else { &mut left };
+                if !target.contains(&idx) {
+                    target.push(idx);
                 }
             }
-            _ => {}
         }
     }
     (left, right)
@@ -159,7 +156,11 @@ fn build(
     }
     let listwise_ok: Vec<bool> = if listwise {
         (0..ds.n_cases())
-            .map(|c| all_vars.iter().all(|&v| case_usable(ds, v, c, include_missing)))
+            .map(|c| {
+                all_vars
+                    .iter()
+                    .all(|&v| case_usable(ds, v, c, include_missing))
+            })
             .collect()
     } else {
         vec![true; ds.n_cases()]
@@ -169,7 +170,12 @@ fn build(
     if descriptives {
         let mut table = Table::new(
             "Descriptive Statistics",
-            vec!["".into(), "Mean".into(), "Std. Deviation".into(), "N".into()],
+            vec![
+                "".into(),
+                "Mean".into(),
+                "Std. Deviation".into(),
+                "N".into(),
+            ],
         );
         for &idx in &all_vars {
             let m = moments_for(ds, idx, include_missing);
@@ -193,7 +199,10 @@ fn build(
     };
 
     for &r in &rows {
-        let mut corr_row = vec![Cell::Text(ds.dict.vars[r].name.clone()), Cell::Text(row_label.into())];
+        let mut corr_row = vec![
+            Cell::Text(ds.dict.vars[r].name.clone()),
+            Cell::Text(row_label.into()),
+        ];
         let mut sig_row = vec![Cell::Empty, Cell::Text("Sig. (2-tailed)".into())];
         let mut n_row = vec![Cell::Empty, Cell::Text("N".into())];
         for &c in &cols {

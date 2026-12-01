@@ -74,14 +74,20 @@ fn build_axis(
             labels = order.iter().map(|&i| labels[i].clone()).collect();
         }
     }
-    Axis { var: idx, cats, labels }
+    Axis {
+        var: idx,
+        cats,
+        labels,
+    }
 }
 
 fn cat_index(axis: &Axis, ds: &stubhead_core::Dataset, case: usize) -> Option<usize> {
     match &ds.columns[axis.var].values {
         ColumnValues::Num(values) => {
             let value = values[case];
-            axis.cats.iter().position(|k| matches!(k, CatKey::Num(v) if *v == value))
+            axis.cats
+                .iter()
+                .position(|k| matches!(k, CatKey::Num(v) if *v == value))
         }
         ColumnValues::Str(values) => {
             let value = values[case].as_deref()?;
@@ -193,14 +199,16 @@ fn fisher_two_tailed(a: f64, b: f64, c: f64, d: f64) -> f64 {
         if k < 0 || k > r1.min(c1) || (c1 - k) < 0 || (r1 - k) < 0 {
             return 0.0;
         }
-        (ln_factorial(r1 as u64) + ln_factorial(r2 as u64) + ln_factorial(c1 as u64)
+        (ln_factorial(r1 as u64)
+            + ln_factorial(r2 as u64)
+            + ln_factorial(c1 as u64)
             + ln_factorial((n - c1) as u64)
             - ln_factorial(n as u64)
             - ln_factorial(k as u64)
             - ln_factorial((r1 - k) as u64)
             - ln_factorial((c1 - k) as u64)
             - ln_factorial((n - c1 - r1 + k) as u64))
-            .exp()
+        .exp()
     };
     let _ = ln_den;
     let p_obs = prob(a);
@@ -232,14 +240,16 @@ fn fisher_one_tailed(a: f64, b: f64, c: f64, d: f64) -> f64 {
         if k < 0 || k > r1.min(c1) || (c1 - k) < 0 || (r1 - k) < 0 {
             return 0.0;
         }
-        (ln_factorial(r1 as u64) + ln_factorial(r2 as u64) + ln_factorial(c1 as u64)
+        (ln_factorial(r1 as u64)
+            + ln_factorial(r2 as u64)
+            + ln_factorial(c1 as u64)
             + ln_factorial((n - c1) as u64)
             - ln_factorial(n as u64)
             - ln_factorial(k as u64)
             - ln_factorial((r1 - k) as u64)
             - ln_factorial((c1 - k) as u64)
             - ln_factorial((n - c1 - r1 + k) as u64))
-            .exp()
+        .exp()
     };
     let lo = 0.max(c1 - r2);
     (lo..=a).map(prob).sum::<f64>().min(1.0)
@@ -255,8 +265,8 @@ fn mcnemar_exact(b: f64, c: f64) -> (f64, f64, f64, f64) {
     let n_int = n as u64;
     let ln_half_n = n * 0.5f64.ln();
     let prob = |k: f64| {
-        let ln = ln_factorial(n_int) - ln_factorial(k as u64) - ln_factorial((n - k) as u64)
-            + ln_half_n;
+        let ln =
+            ln_factorial(n_int) - ln_factorial(k as u64) - ln_factorial((n - k) as u64) + ln_half_n;
         ln.exp()
     };
     let p_obs = prob(b.min(c));
@@ -268,7 +278,10 @@ fn mcnemar_exact(b: f64, c: f64) -> (f64, f64, f64, f64) {
         }
     }
     let two = two.min(1.0);
-    let one = (0..=(b.min(c) as u64)).map(|k| prob(k as f64)).sum::<f64>().min(1.0);
+    let one = (0..=(b.min(c) as u64))
+        .map(|k| prob(k as f64))
+        .sum::<f64>()
+        .min(1.0);
     (n, two, one, p_obs)
 }
 
@@ -393,8 +406,10 @@ fn crosstab(
     let mut cells = vec![vec![0.0f64; nc]; nr];
     let mut valid_n = 0.0;
     for &case in &valid_cases {
-        let (Some(i), Some(j)) = (cat_index(&axis_rows, ds, case), cat_index(&axis_cols, ds, case))
-        else {
+        let (Some(i), Some(j)) = (
+            cat_index(&axis_rows, ds, case),
+            cat_index(&axis_cols, ds, case),
+        ) else {
             continue;
         };
         let w = case_weight(ds, case);
@@ -540,7 +555,11 @@ fn crosstab(
             if opts.resid {
                 push(
                     "Residual",
-                    resid.iter().map(|v| num_cell(*v, 2)).chain(std::iter::once(Cell::Empty)).collect(),
+                    resid
+                        .iter()
+                        .map(|v| num_cell(*v, 2))
+                        .chain(std::iter::once(Cell::Empty))
+                        .collect(),
                 );
             }
             if opts.sresid {
@@ -591,11 +610,7 @@ fn crosstab(
     total_row.extend(total_values);
     table.push_row(total_row);
     if opts.expected {
-        let mut expected_row = vec![
-            Cell::Empty,
-            Cell::Empty,
-            Cell::Text("Expected".into()),
-        ];
+        let mut expected_row = vec![Cell::Empty, Cell::Empty, Cell::Text("Expected".into())];
         expected_row.extend(col_totals.iter().map(|v| num_cell(*v, 2)));
         expected_row.push(num_cell(valid_n, 2));
         table.push_row(expected_row);
@@ -636,7 +651,12 @@ fn crosstab(
     }
     let is_2x2 = nr == 2 && nc == 2;
 
-    let mut columns = vec!["".to_string(), "Value".into(), "df".into(), "Asymptotic Sig. (2-tailed)".into()];
+    let mut columns = vec![
+        "".to_string(),
+        "Value".into(),
+        "df".into(),
+        "Asymptotic Sig. (2-tailed)".into(),
+    ];
     if is_2x2 {
         columns.push("Exact Sig. (2-tailed)".into());
         columns.push("Exact Sig. (1-tailed)".into());
@@ -644,7 +664,11 @@ fn crosstab(
     let pad = columns.len().saturating_sub(2);
     if opts.chisq || opts.phi {
         let mut chi = Table::new("Chi-Square Tests", columns);
-        let p = if df > 0 { dist::chi2_sf(pearson, df as f64) } else { f64::NAN };
+        let p = if df > 0 {
+            dist::chi2_sf(pearson, df as f64)
+        } else {
+            f64::NAN
+        };
         if df > 0 {
             chi.push_row(vec![
                 Cell::Text("Pearson Chi-Square".into()),
@@ -684,55 +708,48 @@ fn crosstab(
                     num_cell(one, 3),
                 ]);
                 // Linear-by-linear association on the 2x2 scores.
-                if let (Some(x0), Some(x1)) = (cat_score(&axis_rows, 0), cat_score(&axis_rows, 1)) {
-                    if let (Some(y0), Some(y1)) = (cat_score(&axis_cols, 0), cat_score(&axis_cols, 1))
-                    {
-                        let mut sx = 0.0;
-                        let mut sy = 0.0;
-                        let mut sxx = 0.0;
-                        let mut syy = 0.0;
-                        let mut sxy = 0.0;
-                        for i in 0..2 {
-                            for j in 0..2 {
-                                let o = cells[i][j];
-                                let x = if i == 0 { x0 } else { x1 };
-                                let y = if j == 0 { y0 } else { y1 };
-                                sx += o * x;
-                                sy += o * y;
-                                sxx += o * x * x;
-                                syy += o * y * y;
-                                sxy += o * x * y;
-                            }
+                if let (Some(x0), Some(x1)) = (cat_score(&axis_rows, 0), cat_score(&axis_rows, 1))
+                    && let (Some(y0), Some(y1)) =
+                        (cat_score(&axis_cols, 0), cat_score(&axis_cols, 1))
+                {
+                    let mut sx = 0.0;
+                    let mut sy = 0.0;
+                    let mut sxx = 0.0;
+                    let mut syy = 0.0;
+                    let mut sxy = 0.0;
+                    for (i, row) in cells.iter().take(2).enumerate() {
+                        for (j, &o) in row.iter().take(2).enumerate() {
+                            let x = if i == 0 { x0 } else { x1 };
+                            let y = if j == 0 { y0 } else { y1 };
+                            sx += o * x;
+                            sy += o * y;
+                            sxx += o * x * x;
+                            syy += o * y * y;
+                            sxy += o * x * y;
                         }
-                        let cov = sxy - sx * sy / valid_n.max(1e-300);
-                        let vx = sxx - sx * sx / valid_n.max(1e-300);
-                        let vy = syy - sy * sy / valid_n.max(1e-300);
-                        if vx > 0.0 && vy > 0.0 {
-                            let r = cov / (vx * vy).sqrt();
-                            let l2 = (valid_n - 1.0) * r * r;
-                            chi.push_row(vec![
-                                Cell::Text("Linear-by-Linear Association".into()),
-                                num_cell(l2, 2),
-                                count_cell(1.0),
-                                num_cell(dist::chi2_sf(l2, 1.0), 3),
-                            ]);
-                        }
+                    }
+                    let cov = sxy - sx * sy / valid_n.max(1e-300);
+                    let vx = sxx - sx * sx / valid_n.max(1e-300);
+                    let vy = syy - sy * sy / valid_n.max(1e-300);
+                    if vx > 0.0 && vy > 0.0 {
+                        let r = cov / (vx * vy).sqrt();
+                        let l2 = (valid_n - 1.0) * r * r;
+                        chi.push_row(vec![
+                            Cell::Text("Linear-by-Linear Association".into()),
+                            num_cell(l2, 2),
+                            count_cell(1.0),
+                            num_cell(dist::chi2_sf(l2, 1.0), 3),
+                        ]);
                     }
                 }
             }
-            let mut n_row = vec![
-                Cell::Text("N of Valid Cases".into()),
-                count_cell(valid_n),
-            ];
+            let mut n_row = vec![Cell::Text("N of Valid Cases".into()), count_cell(valid_n)];
             for _ in 0..pad {
                 n_row.push(Cell::Empty);
             }
             chi.push_row(n_row);
         } else {
-            let mut n_row = vec![
-                Cell::Text("N of Valid Cases".into()),
-                count_cell(valid_n),
-            ];
+            let mut n_row = vec![Cell::Text("N of Valid Cases".into()), count_cell(valid_n)];
             for _ in 0..pad {
                 n_row.push(Cell::Empty);
             }
@@ -794,37 +811,37 @@ fn crosstab(
     }
 
     // Cohen's kappa.
-    if opts.kappa {
-        if let Some((kappa, ase, z, p)) = kappa_stats(&cells, valid_n) {
-            let mut table = Table::new(
-                "Symmetric Measures",
-                vec![
-                    "".into(),
-                    "".into(),
-                    "Value".into(),
-                    "Asymp. Std. Error".into(),
-                    "Approx. T".into(),
-                    "Approx. Sig.".into(),
-                ],
-            );
-            table.push_row(vec![
-                Cell::Text("Measure of Agreement".into()),
-                Cell::Text("Kappa".into()),
-                num_cell(kappa, 3),
-                num_cell(ase, 3),
-                num_cell(z, 3),
-                num_cell(p, 3),
-            ]);
-            table.push_row(vec![
-                Cell::Text("N of Valid Cases".into()),
-                Cell::Empty,
-                count_cell(valid_n),
-                Cell::Empty,
-                Cell::Empty,
-                Cell::Empty,
-            ]);
-            out.push(table);
-        }
+    if opts.kappa
+        && let Some((kappa, ase, z, p)) = kappa_stats(&cells, valid_n)
+    {
+        let mut table = Table::new(
+            "Symmetric Measures",
+            vec![
+                "".into(),
+                "".into(),
+                "Value".into(),
+                "Asymp. Std. Error".into(),
+                "Approx. T".into(),
+                "Approx. Sig.".into(),
+            ],
+        );
+        table.push_row(vec![
+            Cell::Text("Measure of Agreement".into()),
+            Cell::Text("Kappa".into()),
+            num_cell(kappa, 3),
+            num_cell(ase, 3),
+            num_cell(z, 3),
+            num_cell(p, 3),
+        ]);
+        table.push_row(vec![
+            Cell::Text("N of Valid Cases".into()),
+            Cell::Empty,
+            count_cell(valid_n),
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Empty,
+        ]);
+        out.push(table);
     }
 
     // McNemar (2x2 only).

@@ -3,8 +3,8 @@
 use stubhead_core::{Cell, Command, OutputItem, Result, Session, Table, Token};
 
 use crate::data::{
-    self, count_cell, include_user_missing, moments_for, num_cell, parse_subcommands,
-    var_decimals, words, words_as_vars,
+    self, count_cell, include_user_missing, moments_for, num_cell, parse_subcommands, var_decimals,
+    words, words_as_vars,
 };
 
 /// Which statistics the user asked for.
@@ -218,9 +218,14 @@ fn build(
     }
 
     let valid = data::listwise_n(data, &vars, include_missing);
-    let total: f64 = (0..data.n_cases()).map(|c| data::case_weight(data, c)).sum();
+    let total: f64 = (0..data.n_cases())
+        .map(|c| data::case_weight(data, c))
+        .sum();
     let mut valid_row = vec![Cell::Text("Valid N (listwise)".into()), count_cell(valid)];
-    let mut missing_row = vec![Cell::Text("Missing N (listwise)".into()), count_cell(total - valid)];
+    let mut missing_row = vec![
+        Cell::Text("Missing N (listwise)".into()),
+        count_cell(total - valid),
+    ];
     for _ in 1..table.column_titles.len() - 1 {
         valid_row.push(Cell::Empty);
         missing_row.push(Cell::Empty);

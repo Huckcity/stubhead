@@ -24,7 +24,7 @@ mod por;
 mod write;
 
 pub use por::{write_por, write_por_path};
-pub use write::{write_bytes, write_bytes_with, write_path, Compression};
+pub use write::{Compression, write_bytes, write_bytes_with, write_path};
 
 /// Byte order of a system file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +149,7 @@ fn key_eq(a: &[u8], b: &[u8]) -> bool {
     };
     let a = trim(a);
     let b = trim(b);
-    a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|(x, y)| x.to_ascii_uppercase() == y.to_ascii_uppercase())
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 /// Encode a string in `enc`, replacing unmappable characters.
@@ -446,11 +443,14 @@ fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>>
     }
     let trailer_ofs = trailer_ofs as usize;
     let trailer_len = trailer_len as usize;
-    if trailer_ofs.checked_add(trailer_len).is_none_or(|end| end > data.len()) {
+    if trailer_ofs
+        .checked_add(trailer_len)
+        .is_none_or(|end| end > data.len())
+    {
         return Err(Error::format(start as u64, "zlib trailer out of range"));
     }
 
-    let n_blocks_hint = ((trailer_len - 24) / 24) as usize;
+    let n_blocks_hint = (trailer_len - 24) / 24;
     let n_blocks = read_i32(trailer_ofs + 20)?.max(0) as usize;
     let n_blocks = if n_blocks == n_blocks_hint {
         n_blocks
@@ -465,13 +465,19 @@ fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>>
     for block in 0..n_blocks {
         let desc = trailer_ofs + 24 + block * 24;
         if desc + 24 > data.len() {
-            return Err(Error::format(desc as u64, "zlib block descriptor out of range"));
+            return Err(Error::format(
+                desc as u64,
+                "zlib block descriptor out of range",
+            ));
         }
         let compressed_ofs = read_i64(desc + 8)?;
         let uncompressed_size = read_i32(desc + 16)?;
         let compressed_size = read_i32(desc + 20)?;
         if compressed_ofs < 0 || compressed_size < 0 || uncompressed_size < 0 {
-            return Err(Error::format(desc as u64, "zlib block descriptor is invalid"));
+            return Err(Error::format(
+                desc as u64,
+                "zlib block descriptor is invalid",
+            ));
         }
         let compressed_ofs = compressed_ofs as usize;
         let compressed_size = compressed_size as usize;
@@ -492,7 +498,10 @@ fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>>
             continue;
         }
         if out.len() + uncompressed_size > MAX_DECOMPRESSED {
-            return Err(Error::format(desc as u64, "zlib data exceeds supported size"));
+            return Err(Error::format(
+                desc as u64,
+                "zlib data exceeds supported size",
+            ));
         }
         let decoder = ZlibDecoder::new(&data[compressed_ofs..compressed_ofs + compressed_size]);
         let mut chunk = Vec::with_capacity(uncompressed_size.min(1 << 20));
@@ -577,6 +586,7 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
     let mut display: Vec<(i32, i32, i32)> = Vec::new();
     let mut labels: Vec<(Vec<u32>, RawLabels)> = Vec::new();
     // (name, [(value, label), ...])
+    #[allow(clippy::type_complexity)]
     let mut long_labels: Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
     let mut long_missing: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
     let mut pending_labels: Option<RawLabels> = None;
@@ -663,13 +673,7 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
                         let word = if size == 0 { 4 } else { size };
                         let ints: Vec<i32> = payload
                             .chunks_exact(word)
-                            .map(|c| {
-                                if c.len() == 4 {
-                                    endian.i32(c)
-                                } else {
-                                    0
-                                }
-                            })
+                            .map(|c| if c.len() == 4 { endian.i32(c) } else { 0 })
                             .collect();
                         if let Some(&cp) = ints.get(7) {
                             codepage = Some(cp);
@@ -685,16 +689,16 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
                         }
                     }
                     11 => {
-                        if count % 3 == 0 {
-                            for chunk in payload.chunks_exact(12) {
+                        if count.is_multiple_of(3) {
+                            for chunk in payload.as_chunks::<12>().0 {
                                 display.push((
                                     endian.i32(&chunk[0..4]),
                                     endian.i32(&chunk[4..8]),
                                     endian.i32(&chunk[8..12]),
                                 ));
                             }
-                        } else if count % 2 == 0 {
-                            for chunk in payload.chunks_exact(8) {
+                        } else if count.is_multiple_of(2) {
+                            for chunk in payload.as_chunks::<8>().0 {
                                 display.push((
                                     endian.i32(&chunk[0..4]),
                                     0,
@@ -816,10 +820,8 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
             declared = true;
         }
     }
-    if !declared {
-        if let Some(found) = codepage.and_then(codepage_encoding) {
-            enc = found;
-        }
+    if !declared && let Some(found) = codepage.and_then(codepage_encoding) {
+        enc = found;
     }
 
     let long_names = long_names_raw
@@ -846,13 +848,13 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
 
         if rv.var_type > 0 {
             let mut width = rv.var_type as u32;
-            if let Some(w) = vls_width {
-                if w > 0 {
-                    width = w;
-                }
+            if let Some(w) = vls_width
+                && w > 0
+            {
+                width = w;
             }
             let seg_count = if width > 255 {
-                ((width as usize) + 251) / 252
+                (width as usize).div_ceil(252)
             } else {
                 1
             };
@@ -1018,7 +1020,10 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
         let name = decode(name_bytes, enc);
         if let Some(lv) = logical.iter_mut().find(|l| {
             l.var.name.eq_ignore_ascii_case(&name)
-                || key_eq(&raw_vars[l.segments[0].raw_index].short_raw, name.as_bytes())
+                || key_eq(
+                    &raw_vars[l.segments[0].raw_index].short_raw,
+                    name.as_bytes(),
+                )
         }) {
             let mut set = ValueLabelSet::default();
             for (value, label) in entries {
@@ -1032,11 +1037,12 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
         let name = decode(name_bytes, enc);
         if let Some(lv) = logical.iter_mut().find(|l| {
             l.var.name.eq_ignore_ascii_case(&name)
-                || key_eq(&raw_vars[l.segments[0].raw_index].short_raw, name.as_bytes())
+                || key_eq(
+                    &raw_vars[l.segments[0].raw_index].short_raw,
+                    name.as_bytes(),
+                )
         }) {
-            lv.var.missing = MissingRules::Strings(
-                values.iter().map(|v| decode(v, enc)).collect(),
-            );
+            lv.var.missing = MissingRules::Strings(values.iter().map(|v| decode(v, enc)).collect());
         }
     }
 
@@ -1092,7 +1098,11 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
         Str(Option<String>),
     }
 
-    let limit = if ncases > 0 { ncases as usize } else { usize::MAX };
+    let limit = if ncases > 0 {
+        ncases as usize
+    } else {
+        usize::MAX
+    };
     let mut cases = 0usize;
     'cases: while cases < limit {
         let mut row: Vec<Temp> = Vec::with_capacity(logical.len());
@@ -1181,11 +1191,7 @@ fn missing_rules(
     endian: Endian,
     enc: &'static Encoding,
 ) -> MissingRules {
-    let values: Vec<f64> = rv
-        .missing
-        .iter()
-        .map(|raw| endian.f64(raw))
-        .collect();
+    let values: Vec<f64> = rv.missing.iter().map(|raw| endian.f64(raw)).collect();
     match rv.n_missing {
         0 => MissingRules::None,
         -2 if values.len() >= 2 => MissingRules::Range(values[0], values[1]),
@@ -1194,12 +1200,9 @@ fn missing_rules(
             hi: values[1],
             discrete: values[2],
         },
-        n if n > 0 && is_string => MissingRules::Strings(
-            rv.missing
-                .iter()
-                .map(|raw| decode(raw, enc))
-                .collect(),
-        ),
+        n if n > 0 && is_string => {
+            MissingRules::Strings(rv.missing.iter().map(|raw| decode(raw, enc)).collect())
+        }
         n if n > 0 => match values.len() {
             1 => MissingRules::One(values[0]),
             _ => MissingRules::Discrete(values),
@@ -1214,7 +1217,7 @@ pub fn data_elements(var: &Variable) -> usize {
         VarType::Numeric => 1,
         VarType::String(w) => {
             if w > 255 {
-                let segments = ((w as usize) + 251) / 252;
+                let segments = (w as usize).div_ceil(252);
                 let last = w as usize - (segments - 1) * 252;
                 (segments - 1) * 32 + last.div_ceil(8)
             } else {

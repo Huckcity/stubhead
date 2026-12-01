@@ -3,17 +3,11 @@
 use std::collections::HashMap;
 
 use stubhead_core::{
-    Cell, ColumnValues, Command, Dataset, Dictionary, Error, Format, FormatKind, Measure,
-    MissingRules, OutputItem, Result, Table, Token, TokenKind, Value, VarType, Variable,
+    Command, Dataset, Error, Format, FormatKind, OutputItem, Result, Token, TokenKind, VarType,
 };
 
-use crate::expr::{self, Eval, Expr, Val};
-use crate::format::{format_cell, format_num};
-use crate::{
-    add_variable, ensure_columns, recode_matches, remove_variables, retain_cases, set_case_value,
-    AutoCodeCmd, CountPat, Delimited, FileHandle, FileMode, FixedField, Instr, Reader, RecodeCmd,
-    RecodeFrom, RecodeSpec, RecodeTo, Runtime, Source,
-};
+use crate::expr::{self, Expr};
+use crate::{Instr, Runtime};
 
 /// Token cursor over a command's argument tokens.
 pub struct Cur<'t> {
@@ -34,6 +28,7 @@ impl<'t> Cur<'t> {
     pub fn peek_at(&self, n: usize) -> Option<&'t Token> {
         self.tokens.get(self.pos + n)
     }
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&'t Token> {
         let t = self.tokens.get(self.pos);
         if t.is_some() {
@@ -73,11 +68,10 @@ impl<'t> Cur<'t> {
             kind: TokenKind::Word(w),
             ..
         }) = self.peek()
+            && w.eq_ignore_ascii_case(word)
         {
-            if w.eq_ignore_ascii_case(word) {
-                self.pos += 1;
-                return true;
-            }
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -86,11 +80,10 @@ impl<'t> Cur<'t> {
             kind: TokenKind::Punct(p),
             ..
         }) = self.peek()
+            && *p == c
         {
-            if *p == c {
-                self.pos += 1;
-                return true;
-            }
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -204,7 +197,11 @@ pub fn parse_var_list(data: &Dataset, cur: &mut Cur, allow_duplicates: bool) -> 
                 .dict
                 .by_name(end_word)
                 .ok_or_else(|| Error::semantic(format!("unknown variable {end_word}")))?;
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             for idx in lo..=hi {
                 if allow_duplicates || !out.contains(&idx) {
                     out.push(idx);
@@ -225,10 +222,7 @@ pub fn parse_format_word(word: &str) -> Result<Format> {
         .unwrap_or(upper.len());
     let (name, rest) = upper.split_at(split);
     let (width, decimals) = match rest.split_once('.') {
-        Some((w, d)) => (
-            w.parse::<u8>().unwrap_or(0),
-            d.parse::<u8>().unwrap_or(0),
-        ),
+        Some((w, d)) => (w.parse::<u8>().unwrap_or(0), d.parse::<u8>().unwrap_or(0)),
         None => (rest.parse::<u8>().unwrap_or(0), 0),
     };
     let kind = match name {
@@ -288,7 +282,9 @@ pub fn range_names(start: &str, end: &str) -> Vec<String> {
         Ok(v) => v,
         Err(_) => return vec![start.to_string(), end.to_string()],
     };
-    let prefix: String = start.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+    let prefix: String = start
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .to_string();
     let pad = if digits.len() > 1 && digits.starts_with('0') {
         digits.len()
     } else {
@@ -339,9 +335,11 @@ pub fn input_format_for(kind: FormatKind, width: u8, decimals: u8) -> Format {
 /// Output format derived from an input format, following PSPP.
 pub fn output_format_from_input(input: Format) -> Format {
     match input.kind {
-        FormatKind::F | FormatKind::Comma | FormatKind::Dot | FormatKind::Dollar | FormatKind::Pct => {
-            Format::new(input.kind, input.width, input.decimals)
-        }
+        FormatKind::F
+        | FormatKind::Comma
+        | FormatKind::Dot
+        | FormatKind::Dollar
+        | FormatKind::Pct => Format::new(input.kind, input.width, input.decimals),
         FormatKind::A => Format::new(FormatKind::A, input.width.max(1), 0),
         other => Format::new(other, input.width, input.decimals),
     }
@@ -390,12 +388,7 @@ impl<'a> Runtime<'a> {
         self.exec_block(commands, &mut i, &[])
     }
 
-    pub fn exec_block(
-        &mut self,
-        commands: &[Command],
-        i: &mut usize,
-        stop: &[&str],
-    ) -> Result<()> {
+    pub fn exec_block(&mut self, commands: &[Command], i: &mut usize, stop: &[&str]) -> Result<()> {
         while *i < commands.len() {
             let name = commands[*i].name.clone();
             if stop.iter().any(|s| *s == name) {
@@ -404,14 +397,12 @@ impl<'a> Runtime<'a> {
             match name.as_str() {
                 "" => {
                     for tok in &commands[*i].tokens {
-                        if let TokenKind::Data(lines) = &tok.kind {
-                            if let Some(first) = lines.first() {
-                                if let Some(rest) = first.strip_prefix('\u{2}') {
-                                    if let Ok(idx) = rest.parse::<usize>() {
-                                        self.ready_blocks.push(idx);
-                                    }
-                                }
-                            }
+                        if let TokenKind::Data(lines) = &tok.kind
+                            && let Some(first) = lines.first()
+                            && let Some(rest) = first.strip_prefix('\u{2}')
+                            && let Ok(idx) = rest.parse::<usize>()
+                        {
+                            self.ready_blocks.push(idx);
                         }
                     }
                     *i += 1;
@@ -472,13 +463,11 @@ impl<'a> Runtime<'a> {
             };
             if starts {
                 depth += 1;
-            } else if name == "END" {
-                if sub.as_deref() == Some(kind) {
-                    if depth == 0 {
-                        return i;
-                    }
-                    depth -= 1;
+            } else if name == "END" && sub.as_deref() == Some(kind) {
+                if depth == 0 {
+                    return i;
                 }
+                depth -= 1;
             }
             i += 1;
         }
@@ -497,11 +486,12 @@ impl<'a> Runtime<'a> {
         let mut mode = 0; // 0 then, 1 elif, 2 else
         let mut j = *i + 1;
         let mut branch_start = j;
-        let mut flush_branch = |cmd_list: &[Command], mode: &mut i32,
-                                then_cmds: &mut Vec<Command>,
-                                elifs: &mut Vec<(Expr, Vec<Command>)>,
-                                els: &mut Vec<Command>,
-                                cond_opt: Option<Expr>|
+        let flush_branch = |cmd_list: &[Command],
+                            mode: &mut i32,
+                            then_cmds: &mut Vec<Command>,
+                            elifs: &mut Vec<(Expr, Vec<Command>)>,
+                            els: &mut Vec<Command>,
+                            cond_opt: Option<Expr>|
          -> Result<()> {
             let body: Vec<Command> = cmd_list.to_vec();
             match mode {
@@ -655,10 +645,10 @@ impl<'a> Runtime<'a> {
                 if let Some(value) = value {
                     for cmd in &mut substituted {
                         for tok in &mut cmd.tokens {
-                            if let TokenKind::Word(w) = &tok.kind {
-                                if w.eq_ignore_ascii_case(name) {
-                                    tok.kind = value.kind.clone();
-                                }
+                            if let TokenKind::Word(w) = &tok.kind
+                                && w.eq_ignore_ascii_case(name)
+                            {
+                                tok.kind = value.kind.clone();
                             }
                         }
                     }
@@ -798,11 +788,7 @@ impl<'a> Runtime<'a> {
                 j += 1;
                 break;
             }
-            if let Some(pos) = cmd
-                .tokens
-                .iter()
-                .position(|t| t.is_word("!ENDDEFINE"))
-            {
+            if let Some(pos) = cmd.tokens.iter().position(|t| t.is_word("!ENDDEFINE")) {
                 body.push(Token {
                     kind: TokenKind::Word(cmd.name.clone()),
                     line: cmd.line,
@@ -862,10 +848,10 @@ impl<'a> Runtime<'a> {
 
         // Parse arguments: `name=value` groups or positional values.
         let mut args = header.tokens.clone();
-        if matches!(args.first().map(|t| &t.kind), Some(TokenKind::Punct('('))) {
-            if matches!(args.last().map(|t| &t.kind), Some(TokenKind::Punct(')'))) {
-                args = args[1..args.len() - 1].to_vec();
-            }
+        if matches!(args.first().map(|t| &t.kind), Some(TokenKind::Punct('(')))
+            && matches!(args.last().map(|t| &t.kind), Some(TokenKind::Punct(')')))
+        {
+            args = args[1..args.len() - 1].to_vec();
         }
         let mut positional: Vec<Vec<Token>> = Vec::new();
         let mut named: HashMap<String, Vec<Token>> = HashMap::new();
@@ -914,17 +900,13 @@ impl<'a> Runtime<'a> {
                 .cloned()
                 .or_else(|| positional.get(pi).cloned())
                 .unwrap_or_default();
-            if value.is_empty() {
-                if let Some(Some(default)) = defaults.get(pi) {
-                    if let Ok(toks) = crate::tokenizer::tokenize(default) {
-                        value = toks;
-                    }
-                }
+            if value.is_empty()
+                && let Some(Some(default)) = defaults.get(pi)
+                && let Ok(toks) = crate::tokenizer::tokenize(default)
+            {
+                value = toks;
             }
-            env.insert(
-                format!("!{}", pkey.trim_start_matches('!')),
-                value,
-            );
+            env.insert(format!("!{}", pkey.trim_start_matches('!')), value);
         }
         for (idx, arg) in positional.iter().enumerate() {
             env.insert(format!("!{}", idx + 1), arg.clone());
@@ -1028,7 +1010,7 @@ impl<'a> Runtime<'a> {
             "STRING" => self.string(cmd),
             "VECTOR" => self.vector(cmd),
             "TEMPORARY" => {
-                self.temporary();
+                self.temporary()?;
                 Ok(())
             }
             "N" => self.n_of_cases(cmd),
@@ -1155,20 +1137,20 @@ fn macro_expand_tokens(
                     i += consumed;
                     continue;
                 }
-                if let TokenKind::Word(w) = &tokens[i].kind {
-                    if w.starts_with('!') {
-                        if let Some(value) = env.get(&w.to_ascii_uppercase()) {
-                            out.extend(value.iter().cloned());
-                            i += 1;
-                            continue;
-                        }
-                        if let Some(body) = macro_defs.get(&w.to_ascii_uppercase()) {
-                            let mut inner_env = env.clone();
-                            let expanded = macro_expand_tokens(body, &mut inner_env, macro_defs);
-                            out.extend(expanded);
-                            i += 1;
-                            continue;
-                        }
+                if let TokenKind::Word(w) = &tokens[i].kind
+                    && w.starts_with('!')
+                {
+                    if let Some(value) = env.get(&w.to_ascii_uppercase()) {
+                        out.extend(value.iter().cloned());
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(body) = macro_defs.get(&w.to_ascii_uppercase()) {
+                        let mut inner_env = env.clone();
+                        let expanded = macro_expand_tokens(body, &mut inner_env, macro_defs);
+                        out.extend(expanded);
+                        i += 1;
+                        continue;
                     }
                 }
                 out.push(tokens[i].clone());
@@ -1179,30 +1161,14 @@ fn macro_expand_tokens(
     out
 }
 
-fn substitute_env(tokens: &[Token], env: &HashMap<String, Vec<Token>>) -> Vec<Token> {
-    let mut out = Vec::new();
-    for tok in tokens {
-        if let TokenKind::Word(w) = &tok.kind {
-            if w.starts_with('!') {
-                if let Some(value) = env.get(&w.to_ascii_uppercase()) {
-                    out.extend(value.iter().cloned());
-                    continue;
-                }
-            }
-        }
-        out.push(tok.clone());
-    }
-    out
-}
-
 fn macro_function(
     tokens: &[Token],
     env: &HashMap<String, Vec<Token>>,
     macro_defs: &HashMap<String, Vec<Token>>,
 ) -> Option<(Vec<Token>, usize)> {
-    let word = match tokens.first().and_then(|t| t.word()) {
-        Some(w) => w.to_ascii_uppercase(),
-        None => return None,
+    let word = {
+        let w = tokens.first().and_then(|t| t.word())?;
+        w.to_ascii_uppercase()
     };
     if word != "!QUOTE" && word != "!EVAL" {
         return None;
@@ -1248,7 +1214,10 @@ fn evaluate_macro_value(tokens: &[Token]) -> Vec<Token> {
         inner = inner[1..inner.len() - 1].to_vec();
     }
     // String comparison: "a" = "b" -> 0/1.
-    if let Some(eq) = inner.iter().position(|t| matches!(t.kind, TokenKind::Punct('='))) {
+    if let Some(eq) = inner
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::Punct('=')))
+    {
         let left = tokens_text(&inner[..eq]);
         let right = tokens_text(&inner[eq + 1..]);
         let result = if left.trim_matches('\'').trim() == right.trim_matches('\'').trim() {
@@ -1280,59 +1249,6 @@ fn evaluate_macro_value(tokens: &[Token]) -> Vec<Token> {
         }
     }
     inner
-}
-
-fn cur_tokens_slice(tokens: &[Token], start: usize, end: usize) -> Vec<Token> {
-    tokens[start.min(tokens.len())..end.min(tokens.len())].to_vec()
-}
-
-fn push_macro_arg(
-    positional: &mut Vec<Vec<Token>>,
-    named: &mut HashMap<String, Vec<Token>>,
-    name: Option<String>,
-    tokens: Vec<Token>,
-) {
-    match name {
-        Some(n) => {
-            named.insert(n.to_ascii_uppercase(), tokens);
-        }
-        None => positional.push(tokens),
-    }
-}
-
-fn substitute_macro(commands: &mut [Command], name: &str, value: &[Token]) {
-    for cmd in commands {
-        let mut out = Vec::new();
-        for tok in &cmd.tokens {
-            if let TokenKind::Word(w) = &tok.kind {
-                if w.eq_ignore_ascii_case(name) {
-                    out.extend(value.iter().cloned());
-                    continue;
-                }
-            }
-            out.push(tok.clone());
-        }
-        cmd.tokens = out;
-    }
-}
-
-fn tokens_to_text(tokens: &[Token]) -> String {
-    let mut out = String::new();
-    for tok in tokens {
-        match &tok.kind {
-            TokenKind::Word(w) => out.push_str(w),
-            TokenKind::Number(n) => out.push_str(&format_number_literal(*n)),
-            TokenKind::Str(s) => {
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
-            TokenKind::Punct(c) => out.push(*c),
-            _ => {}
-        }
-        out.push(' ');
-    }
-    out.trim_end().to_string()
 }
 
 fn format_number_literal(n: f64) -> String {

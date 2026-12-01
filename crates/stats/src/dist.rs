@@ -6,7 +6,6 @@
 //! (Numerical Recipes), accurate to far better than the 1e-6 the judge asks
 //! for.
 
-
 const EPS: f64 = 3.0e-12;
 const FPMIN: f64 = 1.0e-300;
 const MAX_ITER: usize = 300;
@@ -152,7 +151,7 @@ pub fn erfc(x: f64) -> f64 {
                             + t * (0.27886807
                                 + t * (-1.13520398
                                     + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
-        .exp();
+            .exp();
     if x >= 0.0 { ans } else { 2.0 - ans }
 }
 

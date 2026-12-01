@@ -49,7 +49,7 @@ fn savdump(path: &str) -> anyhow::Result<()> {
 
 fn vars(path: &str) -> anyhow::Result<()> {
     let ds = read_path(PathBuf::from(path))?;
-    println!("{:<16} {:<8} {:<10} {}", "Name", "Type", "Format", "Label");
+    println!("{:<16} {:<8} {:<10} Label", "Name", "Type", "Format");
     for v in &ds.dict.vars {
         let ty = match v.var_type {
             stubhead_core::VarType::Numeric => "numeric".to_string(),
@@ -79,7 +79,10 @@ fn tokens_dump(path: &str) -> anyhow::Result<()> {
 fn licence_command(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("status") | None => match stubhead_licence::current() {
-            None => println!("Free tier: no licence installed. Buy at {}", stubhead_licence::BUY_URL),
+            None => println!(
+                "Free tier: no licence installed. Buy at {}",
+                stubhead_licence::BUY_URL
+            ),
             Some(Ok(l)) => println!(
                 "{} licence for {} ({} seat{}), expires {}",
                 l.tier.as_str().to_uppercase(),
@@ -91,14 +94,27 @@ fn licence_command(args: &[String]) -> anyhow::Result<()> {
             Some(Err(e)) => println!("Licence problem: {e}"),
         },
         Some("activate") => {
-            let key = args.get(1).ok_or_else(|| anyhow::anyhow!("activate needs a key"))?;
+            let key = args
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("activate needs a key"))?;
             let l = stubhead_licence::activate(key)?;
-            println!("Activated {} licence, expires {}", l.tier.as_str(), l.expiry_date());
+            println!(
+                "Activated {} licence, expires {}",
+                l.tier.as_str(),
+                l.expiry_date()
+            );
         }
         Some("verify") => {
-            let key = args.get(1).ok_or_else(|| anyhow::anyhow!("verify needs a key"))?;
+            let key = args
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("verify needs a key"))?;
             let l = stubhead_licence::verify(key)?;
-            println!("Valid {} licence for {}, expires {}", l.tier.as_str(), l.email, l.expiry_date());
+            println!(
+                "Valid {} licence for {}, expires {}",
+                l.tier.as_str(),
+                l.email,
+                l.expiry_date()
+            );
         }
         Some(other) => anyhow::bail!("unknown licence command {other}"),
     }
@@ -187,17 +203,21 @@ fn forbidden_verb(source: &str) -> Option<&'static str> {
 
 fn spv_dump(path: &str) -> anyhow::Result<()> {
     let doc = stubhead_output::read_spv_file(path)?;
-    let items: Vec<stubhead_core::OutputItem> = doc.items.iter().filter_map(|item| match item {
-        stubhead_output::DocItem::Table(t) => Some(stubhead_core::OutputItem::Table(t.clone())),
-        stubhead_output::DocItem::Text(s) => Some(stubhead_core::OutputItem::Text(s.clone())),
-        _ => None,
-    }).collect();
+    let items: Vec<stubhead_core::OutputItem> = doc
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            stubhead_output::DocItem::Table(t) => Some(stubhead_core::OutputItem::Table(t.clone())),
+            stubhead_output::DocItem::Text(s) => Some(stubhead_core::OutputItem::Text(s.clone())),
+            _ => None,
+        })
+        .collect();
     print!("{}", stubhead_output::items_to_csv(&items));
     Ok(())
 }
 
 fn dataset_json(ds: &Dataset) -> serde_json::Value {
-    use serde_json::{json, Map, Value as J};
+    use serde_json::{Map, Value as J, json};
     let mut variables = Vec::new();
     for (idx, v) in ds.dict.vars.iter().enumerate() {
         let mut obj = Map::new();
@@ -214,7 +234,10 @@ fn dataset_json(ds: &Dataset) -> serde_json::Value {
         }
         obj.insert("label".into(), json!(v.label));
         obj.insert("format".into(), json!(v.print_format.to_spec_string()));
-        obj.insert("write_format".into(), json!(v.write_format.to_spec_string()));
+        obj.insert(
+            "write_format".into(),
+            json!(v.write_format.to_spec_string()),
+        );
         obj.insert(
             "missing".into(),
             match &v.missing {
@@ -243,7 +266,10 @@ fn dataset_json(ds: &Dataset) -> serde_json::Value {
                 ),
             },
         );
-        obj.insert("measure".into(), json!(format!("{:?}", v.measure).to_lowercase()));
+        obj.insert(
+            "measure".into(),
+            json!(format!("{:?}", v.measure).to_lowercase()),
+        );
         obj.insert("display_width".into(), json!(v.display_width));
         variables.push(J::Object(obj));
     }

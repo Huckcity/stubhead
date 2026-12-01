@@ -54,7 +54,10 @@ fn big_endian_uncompressed_file() {
     assert!(matches!(ds.dict.vars[0].var_type, VarType::Numeric));
     let values = ds.num_column(0).unwrap();
     assert_eq!(values[0], 1.5);
-    assert!(values[1].is_nan(), "system-missing sentinel must become NaN");
+    assert!(
+        values[1].is_nan(),
+        "system-missing sentinel must become NaN"
+    );
     assert_eq!(values[2], 2.5);
 }
 

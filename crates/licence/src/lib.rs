@@ -122,9 +122,7 @@ pub fn verify_at(key: &str, now: i64) -> Result<Licence, LicenceError> {
     let payload = b64()
         .decode(payload_b64)
         .map_err(|_| LicenceError::Malformed)?;
-    let sig_bytes = b64()
-        .decode(sig_b64)
-        .map_err(|_| LicenceError::Malformed)?;
+    let sig_bytes = b64().decode(sig_b64).map_err(|_| LicenceError::Malformed)?;
     let sig_arr: [u8; 64] = sig_bytes
         .as_slice()
         .try_into()
@@ -159,13 +157,18 @@ pub fn licence_path() -> PathBuf {
         PathBuf::from(dir).join("stubhead").join("licence")
     } else {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".config").join("stubhead").join("licence")
+        PathBuf::from(home)
+            .join(".config")
+            .join("stubhead")
+            .join("licence")
     }
 }
 
 /// The active licence: `$STUBHEAD_LICENCE` first, then the config file.
 pub fn current() -> Option<Result<Licence, LicenceError>> {
-    let raw = std::env::var("STUBHEAD_LICENCE").ok().filter(|s| !s.trim().is_empty());
+    let raw = std::env::var("STUBHEAD_LICENCE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let raw = raw.or_else(|| std::fs::read_to_string(licence_path()).ok())?;
     Some(verify(&raw))
 }
@@ -173,7 +176,10 @@ pub fn current() -> Option<Result<Licence, LicenceError>> {
 /// True when a valid licence is active (or the build is a development build that
 /// has `$STUBHEAD_DEV=1` set).
 pub fn is_licensed() -> bool {
-    if std::env::var("STUBHEAD_DEV").map(|v| v == "1").unwrap_or(false) {
+    if std::env::var("STUBHEAD_DEV")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
         return true;
     }
     matches!(current(), Some(Ok(_)))
@@ -197,7 +203,10 @@ mod tests {
     fn rejects_garbage() {
         assert!(matches!(verify("nope"), Err(LicenceError::Prefix)));
         assert!(matches!(verify("SBH1.abc"), Err(LicenceError::Malformed)));
-        assert!(matches!(verify("SBH1.!!!.!!!"), Err(LicenceError::Malformed)));
+        assert!(matches!(
+            verify("SBH1.!!!.!!!"),
+            Err(LicenceError::Malformed)
+        ));
     }
 
     #[test]

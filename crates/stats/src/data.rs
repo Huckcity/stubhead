@@ -62,12 +62,11 @@ pub fn parse_subcommands(tokens: &[Token]) -> Subcommands {
 pub fn words_as_vars(ds: &Dataset, tokens: &[Token]) -> Vec<usize> {
     let mut out = Vec::new();
     for token in tokens {
-        if let TokenKind::Word(word) = &token.kind {
-            if let Some(idx) = ds.dict.by_name(word) {
-                if !out.contains(&idx) {
-                    out.push(idx);
-                }
-            }
+        if let TokenKind::Word(word) = &token.kind
+            && let Some(idx) = ds.dict.by_name(word)
+            && !out.contains(&idx)
+        {
+            out.push(idx);
         }
     }
     out
@@ -136,11 +135,7 @@ pub fn case_weight(ds: &Dataset, case: usize) -> f64 {
         Some(idx) => match &ds.columns.get(idx).map(|c| &c.values) {
             Some(ColumnValues::Num(v)) => {
                 let w = v.get(case).copied().unwrap_or(0.0);
-                if is_sysmiss(w) || w < 0.0 {
-                    0.0
-                } else {
-                    w
-                }
+                if is_sysmiss(w) || w < 0.0 { 0.0 } else { w }
             }
             _ => 1.0,
         },
@@ -274,8 +269,7 @@ impl WMoments {
         if n < 4.0 {
             return f64::NAN;
         }
-        (24.0 * n * (n - 1.0) * (n - 1.0) / ((n - 3.0) * (n - 2.0) * (n + 3.0) * (n + 5.0)))
-            .sqrt()
+        (24.0 * n * (n - 1.0) * (n - 1.0) / ((n - 3.0) * (n - 2.0) * (n + 3.0) * (n + 5.0))).sqrt()
     }
 }
 
@@ -357,10 +351,10 @@ pub fn var_decimals(ds: &Dataset, idx: usize) -> u8 {
 /// Display label for a numeric category: value label, else the print format.
 pub fn numeric_label(ds: &Dataset, idx: usize, value: f64) -> String {
     let var = &ds.dict.vars[idx];
-    if let Some(vl) = &var.value_labels {
-        if let Some(label) = vl.get_num(value) {
-            return label.to_string();
-        }
+    if let Some(vl) = &var.value_labels
+        && let Some(label) = vl.get_num(value)
+    {
+        return label.to_string();
     }
     let text = var
         .print_format
@@ -381,11 +375,10 @@ pub fn numeric_label(ds: &Dataset, idx: usize, value: f64) -> String {
 
 pub fn string_label(ds: &Dataset, idx: usize, value: &str) -> String {
     let var = &ds.dict.vars[idx];
-    if let Some(vl) = &var.value_labels {
-        if let Some(label) = vl.get_str(value) {
-            return label.to_string();
-        }
+    if let Some(vl) = &var.value_labels
+        && let Some(label) = vl.get_str(value)
+    {
+        return label.to_string();
     }
     value.to_string()
 }
-

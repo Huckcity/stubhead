@@ -168,9 +168,8 @@ fn regression(
         weights.push(w);
         ys.push(y);
     }
-    let inv = invert(xtx).ok_or_else(|| {
-        Error::semantic("REGRESSION: predictors are collinear or constant")
-    })?;
+    let inv = invert(xtx)
+        .ok_or_else(|| Error::semantic("REGRESSION: predictors are collinear or constant"))?;
     let beta: Vec<f64> = (0..p)
         .map(|i| (0..p).map(|j| inv[i][j] * xty[j]).sum())
         .collect();
@@ -184,16 +183,8 @@ fn regression(
         .iter()
         .map(|x| x.iter().zip(&beta).map(|(a, b)| a * b).sum())
         .collect();
-    let residuals: Vec<f64> = ys
-        .iter()
-        .zip(&fitted)
-        .map(|(y, f)| y - f)
-        .collect();
-    let sse: f64 = residuals
-        .iter()
-        .zip(&weights)
-        .map(|(r, w)| w * r * r)
-        .sum();
+    let residuals: Vec<f64> = ys.iter().zip(&fitted).map(|(y, f)| y - f).collect();
+    let sse: f64 = residuals.iter().zip(&weights).map(|(r, w)| w * r * r).sum();
     let ybar = if origin {
         0.0
     } else {
@@ -205,7 +196,11 @@ fn regression(
         .map(|(y, w)| w * (y - ybar) * (y - ybar))
         .sum();
     let ssr = (sst - sse).max(0.0);
-    let mse = if df_resid > 0.0 { sse / df_resid } else { f64::NAN };
+    let mse = if df_resid > 0.0 {
+        sse / df_resid
+    } else {
+        f64::NAN
+    };
     let r2 = if sst > 0.0 { 1.0 - sse / sst } else { f64::NAN };
     let adj = if df_resid > 0.0 {
         1.0 - (1.0 - r2) * df_total / df_resid
@@ -263,7 +258,14 @@ fn regression(
         Cell::Text("Regression".into()),
         num_cell(ssr, 3),
         count_cell(df_model),
-        num_cell(if df_model > 0.0 { ssr / df_model } else { f64::NAN }, 3),
+        num_cell(
+            if df_model > 0.0 {
+                ssr / df_model
+            } else {
+                f64::NAN
+            },
+            3,
+        ),
         num_cell(f, 3),
         num_cell(dist::f_sf(f, df_model, df_resid), 3),
     ]);

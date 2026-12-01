@@ -281,13 +281,14 @@ impl Dataset {
 
     pub fn value(&self, idx: VarIdx, case: usize) -> Option<Value> {
         match &self.columns.get(idx)?.values {
-            ColumnValues::Num(v) => v
-                .get(case)
-                .map(|x| if x.is_nan() { Value::Num(f64::NAN) } else { Value::Num(*x) }),
-            ColumnValues::Str(v) => v
-                .get(case)?
-                .as_ref()
-                .map(|s| Value::Str(s.clone())),
+            ColumnValues::Num(v) => v.get(case).map(|x| {
+                if x.is_nan() {
+                    Value::Num(f64::NAN)
+                } else {
+                    Value::Num(*x)
+                }
+            }),
+            ColumnValues::Str(v) => v.get(case)?.as_ref().map(|s| Value::Str(s.clone())),
         }
     }
 

@@ -8,26 +8,16 @@ use stubhead_core::{
 };
 
 use crate::commands::{
-    default_input_width, input_format_for, output_format_from_input, parse_format_word,
-    parse_var_list, spec_string, Cur,
+    Cur, default_input_width, output_format_from_input, parse_format_word, parse_var_list,
+    spec_string,
 };
 use crate::expr::{self, Eval, Expr, Val};
 use crate::format::{format_cell, format_num};
 use crate::{
-    add_variable, ensure_columns, remove_variables, retain_cases, set_case_value, AutoCodeCmd,
-    CountPat, Delimited, FileHandle, FileMode, FixedField, Instr, PrintPart, Reader, RecodeCmd,
-    RecodeFrom, RecodeSpec, RecodeTo, Runtime, Source,
+    AutoCodeCmd, CountPat, Delimited, FileHandle, FileMode, FixedField, Instr, PrintPart, Reader,
+    RecodeCmd, RecodeFrom, RecodeSpec, RecodeTo, Runtime, Source, add_variable, ensure_columns,
+    remove_variables, retain_cases, set_case_value,
 };
-
-fn col_num(data: &mut Dataset, idx: usize) -> &mut Vec<f64> {
-    if idx >= data.columns.len() {
-        ensure_columns(data);
-    }
-    match &mut data.columns[idx].values {
-        ColumnValues::Num(v) => v,
-        _ => panic!("numeric column expected"),
-    }
-}
 
 impl<'a> Runtime<'a> {
     pub fn ensure_variable(
@@ -79,7 +69,11 @@ impl<'a> Runtime<'a> {
         let mut file_ref: Option<String> = None;
         let mut delim_cfg = Delimited {
             soft: " \t".to_string(),
-            hard: if self.decimal == ',' { String::new() } else { ",".to_string() },
+            hard: if self.decimal == ',' {
+                String::new()
+            } else {
+                ",".to_string()
+            },
             quotes: "'\"".to_string(),
             skip: 0,
             span: false,
@@ -197,7 +191,11 @@ impl<'a> Runtime<'a> {
             delim_cfg.nvars = fields.len();
             let show_table = table_opt.unwrap_or(!free) && !notable;
             if fields.is_empty() {
-                return Err(Error::syntax(cmd.line, 1, "DATA LIST has no variables".to_string()));
+                return Err(Error::syntax(
+                    cmd.line,
+                    1,
+                    "DATA LIST has no variables".to_string(),
+                ));
             }
             let mut dict = Dictionary::default();
             let mut columns = Vec::new();
@@ -227,10 +225,7 @@ impl<'a> Runtime<'a> {
             self.last_reader = Some(Reader::Delimited(delim_cfg));
             self.set_source(file_ref);
             if show_table {
-                let title = format!(
-                    "Reading free-form data from {}.",
-                    self.active_file_name()
-                );
+                let title = format!("Reading free-form data from {}.", self.active_file_name());
                 let mut table = Table::new(title, vec!["Variable".into(), "Format".into()]);
                 for (name, input) in &reader_pairs {
                     table.push_row(vec![
@@ -244,7 +239,11 @@ impl<'a> Runtime<'a> {
         } else {
             let fixed = self.parse_fixed_vars(&mut cur)?;
             if fixed.is_empty() {
-                return Err(Error::syntax(cmd.line, 1, "DATA LIST has no variables".to_string()));
+                return Err(Error::syntax(
+                    cmd.line,
+                    1,
+                    "DATA LIST has no variables".to_string(),
+                ));
             }
             let records = fixed.iter().map(|f| f.record).max().unwrap_or(1).max(1);
             let mut dict = Dictionary::default();
@@ -286,7 +285,12 @@ impl<'a> Runtime<'a> {
                 );
                 let mut table = Table::new(
                     title,
-                    vec!["Variable".into(), "Record".into(), "Columns".into(), "Format".into()],
+                    vec![
+                        "Variable".into(),
+                        "Record".into(),
+                        "Columns".into(),
+                        "Format".into(),
+                    ],
                 );
                 for field in &fixed {
                     let first = field.column;
@@ -304,10 +308,7 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn parse_free_vars(
-        &mut self,
-        cur: &mut Cur,
-    ) -> Result<Vec<(String, Format, Format)>> {
+    fn parse_free_vars(&mut self, cur: &mut Cur) -> Result<Vec<(String, Format, Format)>> {
         let mut fields: Vec<(String, Format, Format)> = Vec::new();
         let mut pending: Vec<String> = Vec::new();
         while !cur.at_end() {
@@ -374,13 +375,13 @@ impl<'a> Runtime<'a> {
                     let prefix: String = parts[0]
                         .trim_end_matches(|c: char| c.is_ascii_digit())
                         .to_string();
-                    if let (Some(a), Some(b)) = (start, end) {
-                        if a <= b {
-                            for i in a..=b {
-                                expanded.push((format!("{prefix}{i}"), input, output));
-                            }
-                            continue;
+                    if let (Some(a), Some(b)) = (start, end)
+                        && a <= b
+                    {
+                        for i in a..=b {
+                            expanded.push((format!("{prefix}{i}"), input, output));
                         }
+                        continue;
                     }
                 }
             }
@@ -406,21 +407,15 @@ impl<'a> Runtime<'a> {
                 }
                 continue;
             }
-            if at_section_start {
-                if let Some(n) = cur.number() {
-                    record = n as usize;
-                    at_section_start = false;
-                    continue;
-                }
+            if at_section_start && let Some(n) = cur.number() {
+                record = n as usize;
+                at_section_start = false;
+                continue;
             }
             at_section_start = false;
             // Collect a name group.
             let mut names: Vec<String> = Vec::new();
-            loop {
-                let w = match cur.peek_word() {
-                    Some(w) => w.to_string(),
-                    None => break,
-                };
+            while let Some(w) = cur.peek_word().map(str::to_string) {
                 if w.eq_ignore_ascii_case("TO") {
                     break;
                 }
@@ -429,9 +424,8 @@ impl<'a> Runtime<'a> {
                     let end = cur.word().unwrap_or("");
                     let a = trailing_number(&w).unwrap_or(1);
                     let b = trailing_number(end).unwrap_or(a);
-                    let prefix: String = w
-                        .trim_end_matches(|c: char| c.is_ascii_digit())
-                        .to_string();
+                    let prefix: String =
+                        w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
                     if a <= b && b - a < 10000 {
                         for i in a..=b {
                             names.push(format!("{prefix}{i}"));
@@ -443,7 +437,9 @@ impl<'a> Runtime<'a> {
                 } else {
                     names.push(w);
                 }
-                if cur.peek_punct('(') || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Number(_))) {
+                if cur.peek_punct('(')
+                    || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Number(_)))
+                {
                     break;
                 }
                 if cur.at_end() || cur.peek_punct('/') {
@@ -490,7 +486,11 @@ impl<'a> Runtime<'a> {
                     Some(total) if base_format.width <= 1 => total.max(1),
                     _ => base_format.width.max(1) as usize,
                 };
-                let fmt_width = if base_format.width == 0 { width } else { base_format.width as usize };
+                let fmt_width = if base_format.width == 0 {
+                    width
+                } else {
+                    base_format.width as usize
+                };
                 let use_width = if format.is_some() && base_format.width > 1 {
                     fmt_width
                 } else {
@@ -498,11 +498,7 @@ impl<'a> Runtime<'a> {
                 };
                 let mut field_format = base_format;
                 field_format.width = use_width.min(255) as u8;
-                let col = if explicit.is_some() {
-                    start_col + i * use_width
-                } else {
-                    start_col + i * use_width
-                };
+                let col = start_col + i * use_width;
                 fields.push(FixedField {
                     name: name.clone(),
                     record: record.max(1),
@@ -692,23 +688,17 @@ impl<'a> Runtime<'a> {
                 }
             } else if cur.match_id("MODE") {
                 cur.match_assign();
-                if let Some(w) = cur.word() {
-                    if w.eq_ignore_ascii_case("BINARY") {
-                        mode = FileMode::Binary;
-                    }
+                if let Some(w) = cur.word()
+                    && w.eq_ignore_ascii_case("BINARY")
+                {
+                    mode = FileMode::Binary;
                 }
             } else {
                 cur.next();
             }
         }
-        self.handles.insert(
-            name.to_ascii_uppercase(),
-            FileHandle {
-                name,
-                path,
-                mode,
-            },
-        );
+        self.handles
+            .insert(name.to_ascii_uppercase(), FileHandle { name, path, mode });
         Ok(())
     }
 
@@ -799,8 +789,8 @@ impl<'a> Runtime<'a> {
         }
         let mut table = Table::new("Data List", columns);
         let mut case_no = 0usize;
-        for case in 0..data.n_cases() {
-            if !keep.get(case).copied().unwrap_or(true) {
+        for (case, &kept) in keep.iter().take(data.n_cases()).enumerate() {
+            if !kept {
                 continue;
             }
             case_no += 1;
@@ -941,10 +931,7 @@ impl<'a> Runtime<'a> {
                     };
                     rows.push(vec![Cell::Text("N".to_string()), Cell::Text(value)]);
                 } else if let Some(value) = self.settings.get(&upper) {
-                    rows.push(vec![
-                        Cell::Text(upper.clone()),
-                        Cell::Text(value.clone()),
-                    ]);
+                    rows.push(vec![Cell::Text(upper.clone()), Cell::Text(value.clone())]);
                 }
             } else {
                 cur.next();
@@ -971,7 +958,12 @@ impl<'a> Runtime<'a> {
             cur.match_punct('/');
             if let Some(name) = cur.peek_word() {
                 let upper = name.to_ascii_uppercase();
-                if self.settings.contains_key(&upper) && cur.peek_at(1).map(|t| matches!(t.kind, TokenKind::Punct('='))).unwrap_or(false) {
+                if self.settings.contains_key(&upper)
+                    && cur
+                        .peek_at(1)
+                        .map(|t| matches!(t.kind, TokenKind::Punct('=')))
+                        .unwrap_or(false)
+                {
                     cur.next();
                     cur.next();
                     let value = match cur.peek().map(|t| t.kind.clone()) {
@@ -1067,8 +1059,10 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             "LABELS" => {
-                let mut table =
-                    Table::new("Variables", vec!["Name".into(), "Position".into(), "Label".into()]);
+                let mut table = Table::new(
+                    "Variables",
+                    vec!["Name".into(), "Position".into(), "Label".into()],
+                );
                 let data = self.data();
                 for (idx, var) in data.dict.vars.iter().enumerate() {
                     table.push_row(vec![
@@ -1158,7 +1152,11 @@ impl<'a> Runtime<'a> {
                     Value::Str(s) => s.trim_end().trim_start().to_string(),
                 };
                 label_rows.push(vec![
-                    Cell::Text(if i == 0 { var_text.clone() } else { String::new() }),
+                    Cell::Text(if i == 0 {
+                        var_text.clone()
+                    } else {
+                        String::new()
+                    }),
                     Cell::Text(value_text),
                     Cell::Text(label.clone()),
                 ]);
@@ -1262,22 +1260,21 @@ impl<'a> Runtime<'a> {
         };
         // Optional target assignment.
         let mut then = Vec::new();
-        if !cur.at_end() {
-            if let Some(target) = cur.word() {
-                if cur.match_assign() {
-                    let expr = expr::parse(cur.rest())?;
-                    if self.data().dict.by_name(&target).is_none() {
-                        let mut var = Variable::new(target.clone(), VarType::Numeric);
-                        var.print_format = Format::f8_2();
-                        var.write_format = var.print_format;
-                        add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
-                    }
-                    then.push(Instr::Compute {
-                        target: target.to_string(),
-                        expr,
-                    });
-                }
+        if !cur.at_end()
+            && let Some(target) = cur.word()
+            && cur.match_assign()
+        {
+            let expr = expr::parse(cur.rest())?;
+            if self.data().dict.by_name(target).is_none() {
+                let mut var = Variable::new(target, VarType::Numeric);
+                var.print_format = Format::f8_2();
+                var.write_format = var.print_format;
+                add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
             }
+            then.push(Instr::Compute {
+                target: target.to_string(),
+                expr,
+            });
         }
         self.instrs.push(Instr::If {
             cond,
@@ -1314,7 +1311,7 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut specs: Vec<RecodeSpec> = Vec::new();
-        let mut convert = false;
+        let convert = false;
         while cur.match_punct('(') {
             if cur.match_id("CONVERT") {
                 cur.match_punct(')');
@@ -1389,10 +1386,11 @@ impl<'a> Runtime<'a> {
             targets = Some(list);
         }
         if let Some(list) = &targets {
-            for (i, name) in list.iter().enumerate() {
-                let src = sources.get(i).cloned().unwrap_or_default();
+            for name in list.iter() {
                 if self.data().dict.by_name(name).is_none() {
-                    let spec_value_is_str = specs.iter().any(|s| matches!(s.to, RecodeTo::Value(Value::Str(_))));
+                    let spec_value_is_str = specs
+                        .iter()
+                        .any(|s| matches!(s.to, RecodeTo::Value(Value::Str(_))));
                     if spec_value_is_str {
                         let mut var = Variable::new(name.clone(), VarType::String(8));
                         var.print_format = Format::a(8);
@@ -1601,7 +1599,11 @@ impl<'a> Runtime<'a> {
     pub fn filter(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("BY");
-        if cur.at_end() || cur.peek_word().map(|w| w.eq_ignore_ascii_case("OFF")).unwrap_or(false)
+        if cur.at_end()
+            || cur
+                .peek_word()
+                .map(|w| w.eq_ignore_ascii_case("OFF"))
+                .unwrap_or(false)
         {
             self.data_mut().dict.filter = None;
             return Ok(());
@@ -1693,11 +1695,7 @@ impl<'a> Runtime<'a> {
 
     pub fn value_labels(&mut self, cmd: &Command) -> Result<()> {
         let mut rest = cmd.tokens.clone();
-        if rest
-            .first()
-            .map(|t| t.is_word("LABELS"))
-            .unwrap_or(false)
-        {
+        if rest.first().map(|t| t.is_word("LABELS")).unwrap_or(false) {
             rest.remove(0);
         }
         loop {
@@ -1953,9 +1951,8 @@ impl<'a> Runtime<'a> {
                     let end = cur.word().unwrap_or("");
                     let a = trailing_number(&w).unwrap_or(1);
                     let b = trailing_number(end).unwrap_or(a);
-                    let prefix: String = w
-                        .trim_end_matches(|c: char| c.is_ascii_digit())
-                        .to_string();
+                    let prefix: String =
+                        w.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
                     for i in a..=b {
                         names.push(format!("{prefix}{i}"));
                     }
@@ -1963,11 +1960,7 @@ impl<'a> Runtime<'a> {
                     names.push(w);
                 }
             }
-            let mut format = if string {
-                Format::a(8)
-            } else {
-                Format::f8_2()
-            };
+            let mut format = if string { Format::a(8) } else { Format::f8_2() };
             if cur.match_punct('(') {
                 if let Some(w) = cur.word() {
                     format = parse_format_word(w)?;
@@ -2005,12 +1998,12 @@ impl<'a> Runtime<'a> {
             if cur.match_punct('(') {
                 if let Some(n) = cur.number() {
                     count = n as usize;
-                } else if let Some(w) = cur.word() {
-                    if w.eq_ignore_ascii_case("A") {
-                        string = true;
-                        if let Some(n) = cur.number() {
-                            width = n as u32;
-                        }
+                } else if let Some(w) = cur.word()
+                    && w.eq_ignore_ascii_case("A")
+                {
+                    string = true;
+                    if let Some(n) = cur.number() {
+                        width = n as u32;
                     }
                 }
                 while !cur.at_end() && !cur.match_punct(')') {
@@ -2020,7 +2013,11 @@ impl<'a> Runtime<'a> {
             for i in 1..=count {
                 let var_name = format!("{name}{i}");
                 if string {
-                    self.ensure_variable(&var_name, VarType::String(width), Some(Format::a(width as u8)));
+                    self.ensure_variable(
+                        &var_name,
+                        VarType::String(width),
+                        Some(Format::a(width as u8)),
+                    );
                 } else {
                     self.ensure_variable(&var_name, VarType::Numeric, Some(Format::f8_2()));
                 }
@@ -2381,9 +2378,7 @@ impl<'a> Runtime<'a> {
         }
         let data = self.data().clone();
         let n_cases = data.n_cases();
-        let excluded = newnames
-            .as_ref()
-            .and_then(|n| data.dict.by_name(n));
+        let excluded = newnames.as_ref().and_then(|n| data.dict.by_name(n));
         // New variables: one per old case.
         let mut out_dict = Dictionary::default();
         let mut columns: Vec<stubhead_core::Column> = Vec::new();
@@ -2431,7 +2426,12 @@ impl<'a> Runtime<'a> {
             }
             let row = out.dict.n_cases;
             out.dict.n_cases += 1;
-            set_case_value(&mut out, 0, row, Val::Str(data.dict.vars[var_idx].name.clone()));
+            set_case_value(
+                &mut out,
+                0,
+                row,
+                Val::Str(data.dict.vars[var_idx].name.clone()),
+            );
             for case in 0..n_cases {
                 let value = value_at(&data, var_idx, case);
                 set_case_value(&mut out, case + 1, row, value);
@@ -2485,7 +2485,8 @@ impl<'a> Runtime<'a> {
             columns: Vec::new(),
             deleted: Vec::new(),
         };
-        let mut columns: Vec<stubhead_core::Column> = out.dict.vars.iter().map(column_for).collect();
+        let mut columns: Vec<stubhead_core::Column> =
+            out.dict.vars.iter().map(column_for).collect();
         out.dict.n_cases = n;
         let _ = &mut columns;
         // Rebuild columns directly from the case rows.
@@ -2615,7 +2616,11 @@ impl<'a> Runtime<'a> {
                     let start = self.eval_prog(&from).as_num();
                     let stop = self.eval_prog(&to).as_num();
                     let step = self.eval_prog(&by).as_num();
-                    let step = if step == 0.0 || step.is_nan() { 1.0 } else { step };
+                    let step = if step == 0.0 || step.is_nan() {
+                        1.0
+                    } else {
+                        step
+                    };
                     let mut value = start;
                     let mut guard = 0;
                     while (step > 0.0 && value <= stop) || (step < 0.0 && value >= stop) {
@@ -2625,7 +2630,12 @@ impl<'a> Runtime<'a> {
                         } else {
                             self.ensure_variable(&var, VarType::Numeric, Some(Format::f8_2()));
                             if let Some(idx) = self.data().dict.by_name(&var) {
-                                set_case_value(self.data_mut(), idx, 0, crate::expr::Val::Num(value));
+                                set_case_value(
+                                    self.data_mut(),
+                                    idx,
+                                    0,
+                                    crate::expr::Val::Num(value),
+                                );
                             }
                         }
                         let mut j = 0usize;
@@ -2719,10 +2729,10 @@ impl<'a> Runtime<'a> {
                                 if let Some(value) = values.get(it) {
                                     for cmd in &mut substituted {
                                         for tok in &mut cmd.tokens {
-                                            if let TokenKind::Word(w) = &tok.kind {
-                                                if w.eq_ignore_ascii_case(name) {
-                                                    tok.kind = value.kind.clone();
-                                                }
+                                            if let TokenKind::Word(w) = &tok.kind
+                                                && w.eq_ignore_ascii_case(name)
+                                            {
+                                                tok.kind = value.kind.clone();
                                             }
                                         }
                                     }
@@ -2790,18 +2800,17 @@ impl<'a> Runtime<'a> {
                         }
                         expr::parse(&inner)?
                     } else {
-                        return Ok(())
+                        return Ok(());
                     };
-                    if expr::truthy(&self.eval_prog(&cond)) {
-                        if let Some(target) = cur.word() {
-                            if cur.match_assign() {
-                                let e = expr::parse(cur.rest())?;
-                                let value = self.eval_prog(&e);
-                                self.ensure_variable(&target, VarType::Numeric, Some(Format::f8_2()));
-                                if let Some(idx) = self.data().dict.by_name(target) {
-                                    set_case_value(self.data_mut(), idx, 0, value);
-                                }
-                            }
+                    if expr::truthy(&self.eval_prog(&cond))
+                        && let Some(target) = cur.word()
+                        && cur.match_assign()
+                    {
+                        let e = expr::parse(cur.rest())?;
+                        let value = self.eval_prog(&e);
+                        self.ensure_variable(target, VarType::Numeric, Some(Format::f8_2()));
+                        if let Some(idx) = self.data().dict.by_name(target) {
+                            set_case_value(self.data_mut(), idx, 0, value);
                         }
                     }
                     *i += 1;
@@ -2858,18 +2867,6 @@ pub fn trailing_number(name: &str) -> Option<u32> {
         .rev()
         .collect();
     digits.parse().ok()
-}
-
-fn expand_names(names: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in names {
-        if name.contains('\u{1}') {
-            out.push(name.clone());
-        } else {
-            out.push(name.clone());
-        }
-    }
-    out
 }
 
 fn norm_path(path: &str) -> String {
@@ -2939,9 +2936,30 @@ fn missing_text(var: &Variable) -> String {
 fn is_format_word(word: &str) -> bool {
     matches!(
         word,
-        "F" | "A" | "E" | "N" | "Z" | "COMMA" | "DOT" | "DOLLAR" | "PCT" | "DATE" | "ADATE"
-            | "EDATE" | "SDATE" | "JDATE" | "QYR" | "MOYR" | "WKYR" | "DATETIME" | "TIME"
-            | "DTIME" | "MTIME" | "WKDAY" | "MONTH" | "YMDHMS" | "AHEX"
+        "F" | "A"
+            | "E"
+            | "N"
+            | "Z"
+            | "COMMA"
+            | "DOT"
+            | "DOLLAR"
+            | "PCT"
+            | "DATE"
+            | "ADATE"
+            | "EDATE"
+            | "SDATE"
+            | "JDATE"
+            | "QYR"
+            | "MOYR"
+            | "WKYR"
+            | "DATETIME"
+            | "TIME"
+            | "DTIME"
+            | "MTIME"
+            | "WKDAY"
+            | "MONTH"
+            | "YMDHMS"
+            | "AHEX"
     )
 }
 
@@ -2967,8 +2985,8 @@ fn split_groups(data: &Dataset, splits: &[usize], keep: &[bool]) -> Vec<Vec<bool
     let mut groups = Vec::new();
     for key in keys {
         let mut group = vec![false; data.n_cases()];
-        for case in 0..data.n_cases() {
-            if !keep.get(case).copied().unwrap_or(true) {
+        for (case, &kept) in keep.iter().take(data.n_cases()).enumerate() {
+            if !kept {
                 continue;
             }
             let this: Vec<String> = splits
@@ -3022,11 +3040,15 @@ fn reorder_cases(data: &mut Dataset, order: &[usize]) {
     for col in &mut data.columns {
         match &mut col.values {
             ColumnValues::Num(v) => {
-                let new: Vec<f64> = order.iter().map(|&i| v.get(i).copied().unwrap_or(f64::NAN)).collect();
+                let new: Vec<f64> = order
+                    .iter()
+                    .map(|&i| v.get(i).copied().unwrap_or(f64::NAN))
+                    .collect();
                 *v = new;
             }
             ColumnValues::Str(v) => {
-                let new: Vec<Option<String>> = order.iter().map(|&i| v.get(i).cloned().flatten()).collect();
+                let new: Vec<Option<String>> =
+                    order.iter().map(|&i| v.get(i).cloned().flatten()).collect();
                 *v = new;
             }
         }
@@ -3052,7 +3074,13 @@ fn value_at(data: &Dataset, idx: usize, case: usize) -> Val {
     match data.columns.get(idx).map(|c| &c.values) {
         Some(ColumnValues::Num(v)) => v
             .get(case)
-            .map(|x| if x.is_nan() { Val::Sysmis } else { Val::Num(*x) })
+            .map(|x| {
+                if x.is_nan() {
+                    Val::Sysmis
+                } else {
+                    Val::Num(*x)
+                }
+            })
             .unwrap_or(Val::Sysmis),
         Some(ColumnValues::Str(v)) => v
             .get(case)
@@ -3117,17 +3145,14 @@ fn parse_recode_froms(tokens: &[Token]) -> Vec<RecodeFrom> {
                         i += 1;
                         if i < tokens.len() && tokens[i].is_word("THRU") {
                             i += 1;
-                            if let Some(t) = tokens.get(i) {
-                                if let TokenKind::Word(w) = &t.kind {
-                                    let upper = w.to_ascii_uppercase();
-                                    if matches!(upper.as_str(), "HIGHEST" | "HIGH" | "HI") {
-                                        out.push(RecodeFrom::Range(
-                                            f64::NEG_INFINITY,
-                                            f64::INFINITY,
-                                        ));
-                                        i += 1;
-                                        continue;
-                                    }
+                            if let Some(t) = tokens.get(i)
+                                && let TokenKind::Word(w) = &t.kind
+                            {
+                                let upper = w.to_ascii_uppercase();
+                                if matches!(upper.as_str(), "HIGHEST" | "HIGH" | "HI") {
+                                    out.push(RecodeFrom::Range(f64::NEG_INFINITY, f64::INFINITY));
+                                    i += 1;
+                                    continue;
                                 }
                             }
                             if let Some(n) = token_number(tokens.get(i)) {
@@ -3190,11 +3215,11 @@ fn parse_recode_froms(tokens: &[Token]) -> Vec<RecodeFrom> {
             }
             TokenKind::Punct('-') => {
                 i += 1;
-                if let Some(t) = tokens.get(i) {
-                    if let TokenKind::Number(n) = t.kind {
-                        out.push(RecodeFrom::Value(Value::Num(-n)));
-                        i += 1;
-                    }
+                if let Some(t) = tokens.get(i)
+                    && let TokenKind::Number(n) = t.kind
+                {
+                    out.push(RecodeFrom::Value(Value::Num(-n)));
+                    i += 1;
                 }
             }
             _ => {
@@ -3257,11 +3282,7 @@ fn parse_count_patterns(tokens: &[Token]) -> Vec<CountPat> {
                     if let Some(m) = token_number(tokens.get(i)) {
                         out.push(CountPat::Range(*n, m));
                         i += 1;
-                    } else if tokens
-                        .get(i)
-                        .map(|t| t.is_word("HIGHEST"))
-                        .unwrap_or(false)
-                    {
+                    } else if tokens.get(i).map(|t| t.is_word("HIGHEST")).unwrap_or(false) {
                         out.push(CountPat::Range(*n, f64::INFINITY));
                         i += 1;
                     }
@@ -3308,11 +3329,7 @@ fn parse_missing_spec(tokens: &[Token]) -> MissingRules {
                     if let Some(m) = token_number(tokens.get(i)) {
                         range = Some((start, m));
                         i += 1;
-                    } else if tokens
-                        .get(i)
-                        .map(|t| t.is_word("HIGHEST"))
-                        .unwrap_or(false)
-                    {
+                    } else if tokens.get(i).map(|t| t.is_word("HIGHEST")).unwrap_or(false) {
                         range = Some((start, f64::INFINITY));
                         i += 1;
                     }
@@ -3390,7 +3407,7 @@ fn aggregate_value(
                     })
                     .min()
                     .map(Val::Str)
-                    .unwrap_or(Val::Sysmis)
+                    .unwrap_or(Val::Sysmis);
             }
             "MAX" | "SMAX" => {
                 return values
@@ -3401,7 +3418,7 @@ fn aggregate_value(
                     })
                     .max()
                     .map(Val::Str)
-                    .unwrap_or(Val::Sysmis)
+                    .unwrap_or(Val::Sysmis);
             }
             _ => return Val::Sysmis,
         }
@@ -3435,13 +3452,17 @@ fn aggregate_value(
         "MIN" => nums
             .iter()
             .cloned()
-            .fold(None, |acc: Option<f64>, x| Some(acc.map(|a| a.min(x)).unwrap_or(x)))
+            .fold(None, |acc: Option<f64>, x| {
+                Some(acc.map(|a| a.min(x)).unwrap_or(x))
+            })
             .map(Val::Num)
             .unwrap_or(Val::Sysmis),
         "MAX" => nums
             .iter()
             .cloned()
-            .fold(None, |acc: Option<f64>, x| Some(acc.map(|a| a.max(x)).unwrap_or(x)))
+            .fold(None, |acc: Option<f64>, x| {
+                Some(acc.map(|a| a.max(x)).unwrap_or(x))
+            })
             .map(Val::Num)
             .unwrap_or(Val::Sysmis),
         "MEDIAN" => {
@@ -3450,7 +3471,7 @@ fn aggregate_value(
             } else {
                 nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let mid = nums.len() / 2;
-                if nums.len() % 2 == 0 {
+                if nums.len().is_multiple_of(2) {
                     Val::Num((nums[mid - 1] + nums[mid]) / 2.0)
                 } else {
                     Val::Num(nums[mid])
@@ -3478,7 +3499,8 @@ fn aggregate_value(
         }
         _ => {
             // Functions with a value argument: FGT(x, v), FIN(x, lo, hi).
-            let mut arg_nums: Vec<f64> = args.iter().filter_map(|t| token_number(Some(t))).collect();
+            let mut arg_nums: Vec<f64> =
+                args.iter().filter_map(|t| token_number(Some(t))).collect();
             if func.starts_with("P") && func.ends_with('T') {
                 // Percentiles: PGT(v), PIN(lo, hi), PLT(v).
                 arg_nums.extend(nums.iter().cloned());

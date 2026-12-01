@@ -14,7 +14,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/Huckcity/stubhead"
 
 [workspace.dependencies]
 stubhead-core = { path = "crates/core" }
@@ -28,7 +27,6 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
-libm = "0.2"
 
 [profile.release]
 lto = "thin"

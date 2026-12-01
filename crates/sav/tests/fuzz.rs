@@ -19,8 +19,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn arbitrary_files_and_truncations_do_not_panic() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../bench/tools/pspp/tests/data");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/tools/pspp/tests/data");
     let mut files = Vec::new();
     collect_files(&dir, &mut files);
     assert!(

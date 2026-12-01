@@ -38,11 +38,7 @@ pub enum Val {
 
 impl Val {
     pub fn num(x: f64) -> Val {
-        if x.is_nan() {
-            Val::Sysmis
-        } else {
-            Val::Num(x)
-        }
+        if x.is_nan() { Val::Sysmis } else { Val::Num(x) }
     }
     pub fn as_num(&self) -> f64 {
         match self {
@@ -278,16 +274,18 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Var(w))
                 }
             }
-            other => Err(Error::semantic(format!("unexpected token in expression: {other:?}"))),
+            other => Err(Error::semantic(format!(
+                "unexpected token in expression: {other:?}"
+            ))),
         }
     }
 
     fn match_word(&mut self, word: &str) -> bool {
-        if let Some(t) = self.tokens.get(self.pos) {
-            if t.is_word(word) {
-                self.pos += 1;
-                return true;
-            }
+        if let Some(t) = self.tokens.get(self.pos)
+            && t.is_word(word)
+        {
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -297,11 +295,10 @@ impl<'a> Parser<'a> {
             kind: TokenKind::Punct(p),
             ..
         }) = self.tokens.get(self.pos)
+            && *p == c
         {
-            if *p == c {
-                self.pos += 1;
-                return true;
-            }
+            self.pos += 1;
+            return true;
         }
         false
     }
@@ -336,7 +333,11 @@ pub struct Eval<'a> {
 }
 
 impl<'a> Eval<'a> {
-    pub fn new(data: &'a Dataset, case: usize, scratch: &'a std::collections::HashMap<String, Val>) -> Self {
+    pub fn new(
+        data: &'a Dataset,
+        case: usize,
+        scratch: &'a std::collections::HashMap<String, Val>,
+    ) -> Self {
         Eval {
             data,
             case,
@@ -439,12 +440,11 @@ impl<'a> Eval<'a> {
                     }
                     stubhead_core::ColumnValues::Str(v) => {
                         let s = v.get(self.case).and_then(|s| s.clone());
-                        if self.filter_missing {
-                            if let Some(text) = &s {
-                                if self.data.dict.vars[idx].missing.is_missing_str(text) {
-                                    return Val::Sysmis;
-                                }
-                            }
+                        if self.filter_missing
+                            && let Some(text) = &s
+                            && self.data.dict.vars[idx].missing.is_missing_str(text)
+                        {
+                            return Val::Sysmis;
                         }
                         s.map(Val::Str).unwrap_or(Val::Sysmis)
                     }
@@ -468,9 +468,10 @@ impl<'a> Eval<'a> {
                 return Val::Sysmis;
             }
             match &lag.columns[idx].values {
-                stubhead_core::ColumnValues::Num(v) => {
-                    v.get(self.case - offset).map(|x| Val::num(*x)).unwrap_or(Val::Sysmis)
-                }
+                stubhead_core::ColumnValues::Num(v) => v
+                    .get(self.case - offset)
+                    .map(|x| Val::num(*x))
+                    .unwrap_or(Val::Sysmis),
                 stubhead_core::ColumnValues::Str(v) => v
                     .get(self.case - offset)
                     .and_then(|s| s.clone())
@@ -486,22 +487,21 @@ impl<'a> Eval<'a> {
         let arg = |i: usize| args.get(i).map(|e| self.eval(e)).unwrap_or(Val::Sysmis);
         match name {
             "VALUE" => {
-                if let Some(Expr::Var(name)) = args.first() {
-                    if let Some(idx) = self.data.dict.by_name(name) {
-                        if idx < self.data.columns.len() {
-                            return match &self.data.columns[idx].values {
-                                stubhead_core::ColumnValues::Num(v) => v
-                                    .get(self.case)
-                                    .map(|x| Val::num(*x))
-                                    .unwrap_or(Val::Sysmis),
-                                stubhead_core::ColumnValues::Str(v) => v
-                                    .get(self.case)
-                                    .and_then(|s| s.clone())
-                                    .map(Val::Str)
-                                    .unwrap_or(Val::Sysmis),
-                            };
-                        }
-                    }
+                if let Some(Expr::Var(name)) = args.first()
+                    && let Some(idx) = self.data.dict.by_name(name)
+                    && idx < self.data.columns.len()
+                {
+                    return match &self.data.columns[idx].values {
+                        stubhead_core::ColumnValues::Num(v) => v
+                            .get(self.case)
+                            .map(|x| Val::num(*x))
+                            .unwrap_or(Val::Sysmis),
+                        stubhead_core::ColumnValues::Str(v) => v
+                            .get(self.case)
+                            .and_then(|s| s.clone())
+                            .map(Val::Str)
+                            .unwrap_or(Val::Sysmis),
+                    };
                 }
                 arg(0)
             }
@@ -558,7 +558,11 @@ impl<'a> Eval<'a> {
                         n += 1;
                     }
                 }
-                if n > 0 { Val::Num(total / n as f64) } else { Val::Sysmis }
+                if n > 0 {
+                    Val::Num(total / n as f64)
+                } else {
+                    Val::Sysmis
+                }
             }
             "MIN" | "MAX" => {
                 let mut best: Option<f64> = None;
@@ -605,7 +609,11 @@ impl<'a> Eval<'a> {
                 }
             }
             "LAG" => {
-                let offset = if args.len() > 1 { arg(1).as_num() as usize } else { 1 };
+                let offset = if args.len() > 1 {
+                    arg(1).as_num() as usize
+                } else {
+                    1
+                };
                 if let Some(Expr::Var(vname)) = args.first() {
                     self.lag_lookup(vname, offset.max(1))
                 } else {

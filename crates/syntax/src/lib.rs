@@ -5,11 +5,15 @@
 //! * Transformations mutate `session.active_mut()`.
 //! * Statistical procedures are delegated to `stubhead_stats::dispatch`.
 
+// Index loops and Default-then-assign are used deliberately where the SPSS
+// command tables mirror the specification; keep the correctness lints strict.
+#![allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
+
 use std::collections::HashMap;
 
 use stubhead_core::{
-    Column, ColumnValues, Command, Dataset, Error, Format, FormatKind, Measure, MissingRules,
-    OutputItem, Result, Session, Table, Token, TokenKind, Value, VarType, Variable,
+    Column, ColumnValues, Command, Dataset, Error, Format, FormatKind, MissingRules, OutputItem,
+    Result, Session, Table, Token, TokenKind, Value, VarType, Variable,
 };
 
 pub mod commands;
@@ -31,7 +35,9 @@ pub fn run(session: &mut Session, source: &str) -> Result<()> {
     rt.exec_commands(&commands)?;
     rt.finish()?;
     if rt.emit_dnl {
-        session.output.insert(0, OutputItem::Text("dnl".to_string()));
+        session
+            .output
+            .insert(0, OutputItem::Text("dnl".to_string()));
     }
     Ok(())
 }
@@ -99,10 +105,7 @@ pub enum Source {
     /// Inline data: take the next `BEGIN DATA` block when materializing.
     InlineNext,
     /// A text file on disk (or a file handle).
-    TextFile {
-        path: String,
-        display: String,
-    },
+    TextFile { path: String, display: String },
     /// Cases are already in the dataset.
     Loaded,
 }
@@ -401,29 +404,26 @@ impl<'a> Runtime<'a> {
                     .get(idx)
                     .map(|b| b.lines.clone())
                     .unwrap_or_default();
-                let reader = self
-                    .last_reader
-                    .clone()
-                    .ok_or_else(|| Error::semantic("DATA LIST has no field specification".to_string()))?;
+                let reader = self.last_reader.clone().ok_or_else(|| {
+                    Error::semantic("DATA LIST has no field specification".to_string())
+                })?;
                 let mut data = Dataset::default();
                 std::mem::swap(&mut data, self.data_mut());
                 read_records(&mut data, &reader, &lines, self.decimal)?;
                 *self.data_mut() = data;
             }
             Source::TextFile { path, .. } => {
-                let text = std::fs::read(&path)
-                    .map_err(|e| Error::Io {
-                        context: format!("reading {path}"),
-                        source: e,
-                    })?;
+                let text = std::fs::read(&path).map_err(|e| Error::Io {
+                    context: format!("reading {path}"),
+                    source: e,
+                })?;
                 let text = String::from_utf8_lossy(&text)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
                 let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
-                let reader = self
-                    .last_reader
-                    .clone()
-                    .ok_or_else(|| Error::semantic("DATA LIST has no field specification".to_string()))?;
+                let reader = self.last_reader.clone().ok_or_else(|| {
+                    Error::semantic("DATA LIST has no field specification".to_string())
+                })?;
                 let mut data = Dataset::default();
                 std::mem::swap(&mut data, self.data_mut());
                 read_records(&mut data, &reader, &lines, self.decimal)?;
@@ -546,20 +546,45 @@ impl<'a> Runtime<'a> {
             } => {
                 let from_v = {
                     let data: &Dataset = self.data();
-                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(from)
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: false,
+                    }
+                    .eval(from)
                 };
                 let to_v = {
                     let data: &Dataset = self.data();
-                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(to)
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: false,
+                    }
+                    .eval(to)
                 };
                 let by_v = {
                     let data: &Dataset = self.data();
-                    Eval { data, case, scratch, lag: Some(lag), filter_missing: false }.eval(by)
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: false,
+                    }
+                    .eval(by)
                 };
                 let start = from_v.as_num();
                 let end = to_v.as_num();
                 let step = by_v.as_num();
-                let step = if step == 0.0 || step.is_nan() { 1.0 } else { step };
+                let step = if step == 0.0 || step.is_nan() {
+                    1.0
+                } else {
+                    step
+                };
                 let mut value = start;
                 let mut guard = 0;
                 while (step > 0.0 && value <= end) || (step < 0.0 && value >= end) {
@@ -594,7 +619,9 @@ impl<'a> Runtime<'a> {
                         }
                         .eval(&Expr::Var(name.clone()))
                     };
-                    let matches = patterns.iter().any(|pat| count_matches(self.data(), name, &v, pat));
+                    let matches = patterns
+                        .iter()
+                        .any(|pat| count_matches(self.data(), name, &v, pat));
                     if matches {
                         count += 1.0;
                     }
@@ -620,10 +647,10 @@ impl<'a> Runtime<'a> {
                             {
                                 line.push(' ');
                             }
-                            if let Some(idx) = self.data().dict.by_name(name) {
-                                if idx < self.data().columns.len() {
-                                    line.push_str(&format_cell(self.data(), idx, case));
-                                }
+                            if let Some(idx) = self.data().dict.by_name(name)
+                                && idx < self.data().columns.len()
+                            {
+                                line.push_str(&format_cell(self.data(), idx, case));
                             }
                         }
                     }
@@ -707,10 +734,10 @@ impl<'a> Runtime<'a> {
                 Some(targets) => targets.get(si).cloned(),
                 None => Some(source.clone()),
             };
-            if let Some(target) = target {
-                if let Some(value) = result {
-                    self.assign_case(&target, case, value)?;
-                }
+            if let Some(target) = target
+                && let Some(value) = result
+            {
+                self.assign_case(&target, case, value)?;
             }
         }
         Ok(())
@@ -741,12 +768,11 @@ impl<'a> Runtime<'a> {
                 if matches!(&v, Value::Num(x) if x.is_nan()) {
                     continue;
                 }
-                if cmd.blank_missing {
-                    if let Value::Str(s) = &v {
-                        if s.trim().is_empty() {
-                            continue;
-                        }
-                    }
+                if cmd.blank_missing
+                    && let Value::Str(s) = &v
+                    && s.trim().is_empty()
+                {
+                    continue;
                 }
                 let is_missing = match (&var.var_type, &v) {
                     (stubhead_core::VarType::Numeric, Value::Num(x)) => {
@@ -844,10 +870,11 @@ impl<'a> Runtime<'a> {
                         }
                         MissingRules::Range(lo, hi) => {
                             for (old, code, _) in map.iter() {
-                                if let Value::Num(x) = old {
-                                    if *x >= lo && *x <= hi {
-                                        codes.push(*code);
-                                    }
+                                if let Value::Num(x) = old
+                                    && *x >= lo
+                                    && *x <= hi
+                                {
+                                    codes.push(*code);
                                 }
                             }
                         }
@@ -932,21 +959,23 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 MissingRules::Strings(list) => {
-                    let mapped: Vec<f64> =
-                        list.iter().filter_map(|s| map_value(&Value::Str(s.clone()))).collect();
+                    let mapped: Vec<f64> = list
+                        .iter()
+                        .filter_map(|s| map_value(&Value::Str(s.clone())))
+                        .collect();
                     match mapped.len() {
                         0 => MissingRules::None,
                         1 => MissingRules::One(mapped[0]),
-                        n if n == 2 => MissingRules::Range(mapped[0], mapped[1]),
+                        2 => MissingRules::Range(mapped[0], mapped[1]),
                         _ => MissingRules::One(mapped[0]),
                     }
                 }
             };
-            if cmd.group {
-                if let Some(pooled) = &pooled_missing {
-                    missing_new.push(pooled.clone());
-                    continue;
-                }
+            if cmd.group
+                && let Some(pooled) = &pooled_missing
+            {
+                missing_new.push(pooled.clone());
+                continue;
             }
             missing_new.push(rules_new);
         }
@@ -1132,25 +1161,16 @@ fn val_of_value(v: &Value) -> Val {
 fn sort_values(values: &mut [Value], descend: bool) {
     values.sort_by(|a, b| {
         let ord = match (a, b) {
-            (Value::Num(x), Value::Num(y)) => x
-                .partial_cmp(y)
-                .unwrap_or(std::cmp::Ordering::Equal),
+            (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
             (Value::Str(x), Value::Str(y)) => x.trim_end().cmp(y.trim_end()),
             _ => std::cmp::Ordering::Equal,
         };
-        if descend {
-            ord.reverse()
-        } else {
-            ord
-        }
+        if descend { ord.reverse() } else { ord }
     });
 }
 
 fn count_matches(data: &Dataset, name: &str, value: &Val, pat: &CountPat) -> bool {
-    let var_missing = data
-        .dict
-        .by_name(name)
-        .map(|i| &data.dict.vars[i].missing);
+    let var_missing = data.dict.by_name(name).map(|i| &data.dict.vars[i].missing);
     match pat {
         CountPat::Value(v) => match (value, v) {
             (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
@@ -1241,10 +1261,8 @@ pub fn ensure_columns(data: &mut Dataset) {
                 }
             }
         }
-        if is_str {
-            if let ColumnValues::Num(v) = &mut col.values {
-                v.resize(n, f64::NAN);
-            }
+        if is_str && let ColumnValues::Num(v) = &mut col.values {
+            v.resize(n, f64::NAN);
         }
     }
 }
@@ -1341,8 +1359,14 @@ pub fn remove_variables(data: &mut Dataset, names: &[usize]) {
         }
         map
     };
-    data.dict.weight = data.dict.weight.and_then(|i| remap.get(i).copied().flatten());
-    data.dict.filter = data.dict.filter.and_then(|i| remap.get(i).copied().flatten());
+    data.dict.weight = data
+        .dict
+        .weight
+        .and_then(|i| remap.get(i).copied().flatten());
+    data.dict.filter = data
+        .dict
+        .filter
+        .and_then(|i| remap.get(i).copied().flatten());
     data.dict.split = data
         .dict
         .split
@@ -1584,7 +1608,10 @@ pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
             }
             continue;
         }
-        while i < chars.len() && !is_hard(chars[i]) && !(is_soft(chars[i]) && !hard.is_empty() && false) {
+        while i < chars.len()
+            && !is_hard(chars[i])
+            && !(is_soft(chars[i]) && !hard.is_empty() && false)
+        {
             if is_soft(chars[i]) && hard.is_empty() {
                 break;
             }
@@ -1603,12 +1630,12 @@ pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
         fields.push(Some(field.trim().to_string()));
     }
     // Drop a trailing empty field produced by a trailing hard delimiter.
-    if !delim.hard.is_empty() {
-        if let Some(Some(last)) = fields.last() {
-            if last.is_empty() && chars.last().map(|c| is_hard(*c)).unwrap_or(false) {
-                fields.pop();
-            }
-        }
+    if !delim.hard.is_empty()
+        && let Some(Some(last)) = fields.last()
+        && last.is_empty()
+        && chars.last().map(|c| is_hard(*c)).unwrap_or(false)
+    {
+        fields.pop();
     }
     fields
 }

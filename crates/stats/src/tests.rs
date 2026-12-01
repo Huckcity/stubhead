@@ -91,13 +91,6 @@ fn col(table: &Table, title: &str) -> usize {
         .unwrap_or_else(|| panic!("column {title:?} not found in {:?}", table.column_titles))
 }
 
-fn cell_num(table: &Table, row: usize, column: usize) -> f64 {
-    match &table.rows[row][column] {
-        Cell::Num(v, _) => *v,
-        other => panic!("not numeric: {other:?}"),
-    }
-}
-
 fn row_index(table: &Table, first: &str, second: &str) -> usize {
     table
         .rows
@@ -112,10 +105,6 @@ fn row_index(table: &Table, first: &str, second: &str) -> usize {
             a && b
         })
         .unwrap_or_else(|| panic!("row {first}/{second} not found"))
-}
-
-fn close(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() < tol, "{a} vs {b}");
 }
 
 /// Compare a displayed cell with the oracle at the precision the table shows.
@@ -133,7 +122,9 @@ fn cell_close(table: &Table, row: usize, column: usize, expected: f64) {
         }
         Cell::Empty => panic!("empty cell"),
     };
-    let got: f64 = text.parse().unwrap_or_else(|_| panic!("not numeric: {text:?}"));
+    let got: f64 = text
+        .parse()
+        .unwrap_or_else(|_| panic!("not numeric: {text:?}"));
     let tolerance = 0.5 * 10f64.powi(-decimals) + 1e-9;
     assert!(
         (got - expected).abs() <= tolerance,
@@ -148,7 +139,13 @@ fn descriptives_textbook() {
         VarType::Numeric,
         nums(&[1.0, 2.0, 3.0, 4.0, 5.0]),
     )]);
-    let mut tokens = vec![word("x"), punct('/'), word("STATISTICS"), punct('='), word("ALL")];
+    let mut tokens = vec![
+        word("x"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("ALL"),
+    ];
     tokens.push(Token {
         kind: TokenKind::End,
         line: 1,
@@ -163,7 +160,12 @@ fn descriptives_textbook() {
     cell_close(table, row, col(table, "Kurtosis"), -1.3);
     cell_close(table, row, col(table, "S.E. Kurt"), 2.0);
     cell_close(table, row, col(table, "Skewness"), 0.0);
-    cell_close(table, row, col(table, "S.E. Skew"), (120.0f64 / 144.0).sqrt());
+    cell_close(
+        table,
+        row,
+        col(table, "S.E. Skew"),
+        (120.0f64 / 144.0).sqrt(),
+    );
     cell_close(table, row, col(table, "Range"), 4.0);
     cell_close(table, row, col(table, "Sum"), 15.0);
     let listwise = row_index(table, "Valid N (listwise)", "");
@@ -210,7 +212,12 @@ fn frequencies_counts_and_percentages() {
 fn crosstabs_chi_square_textbook() {
     let mut r = Vec::new();
     let mut c = Vec::new();
-    for (i, j, n) in [(1.0, 1.0, 20), (1.0, 2.0, 10), (2.0, 1.0, 5), (2.0, 2.0, 15)] {
+    for (i, j, n) in [
+        (1.0, 1.0, 20),
+        (1.0, 2.0, 10),
+        (2.0, 1.0, 5),
+        (2.0, 2.0, 15),
+    ] {
         for _ in 0..n {
             r.push(i);
             c.push(j);
@@ -239,7 +246,12 @@ fn crosstabs_chi_square_textbook() {
     let chi = find(&out, "Chi-Square Tests");
     let pearson = 0;
     cell_close(chi, pearson, col(chi, "Value"), 8.3333333333);
-    cell_close(chi, pearson, col(chi, "Asymptotic Sig. (2-tailed)"), 0.0038924171);
+    cell_close(
+        chi,
+        pearson,
+        col(chi, "Asymptotic Sig. (2-tailed)"),
+        0.0038924171,
+    );
     let yates = chi
         .rows
         .iter()
@@ -252,7 +264,12 @@ fn crosstabs_chi_square_textbook() {
         .iter()
         .position(|r| matches!(&r[1], Cell::Text(t) if t == "Phi"))
         .unwrap();
-    cell_close(measures, phi_row, col(measures, "Value"), (8.3333333333f64 / 50.0).sqrt());
+    cell_close(
+        measures,
+        phi_row,
+        col(measures, "Value"),
+        (8.3333333333f64 / 50.0).sqrt(),
+    );
 }
 
 #[test]
@@ -319,7 +336,12 @@ fn crosstabs_fisher_exact_textbook() {
         .iter()
         .position(|r| matches!(&r[0], Cell::Text(t) if t == "Fisher's Exact Test"))
         .unwrap();
-    cell_close(table, row, col(table, "Exact Sig. (2-tailed)"), 0.034965034965034965);
+    cell_close(
+        table,
+        row,
+        col(table, "Exact Sig. (2-tailed)"),
+        0.034_965_034_965_034_97,
+    );
 }
 
 #[test]
@@ -477,7 +499,12 @@ fn regression_textbook() {
     let out = run_on(ds, "REGRESSION", tokens);
     let summary = find(&out, "Model Summary (y)");
     cell_close(summary, 0, col(summary, "R Square"), 0.6);
-    cell_close(summary, 0, col(summary, "Adjusted R Square"), 1.0 - 0.4 * 4.0 / 3.0);
+    cell_close(
+        summary,
+        0,
+        col(summary, "Adjusted R Square"),
+        1.0 - 0.4 * 4.0 / 3.0,
+    );
     cell_close(summary, 0, col(summary, "Durbin-Watson"), 4.84 / 2.4);
     let anova = find(&out, "ANOVA (y)");
     cell_close(anova, 0, col(anova, "Sum of Squares"), 3.6);
@@ -519,11 +546,25 @@ fn user_missing_listwise_count() {
 #[test]
 fn weighted_descriptives_weight_zero() {
     let mut ds = dataset(vec![
-        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0])),
-        ("w", VarType::Numeric, nums(&[1.0, 2.0, 1.0, 3.0, 1.0, 0.0, 0.0])),
+        (
+            "x",
+            VarType::Numeric,
+            nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0]),
+        ),
+        (
+            "w",
+            VarType::Numeric,
+            nums(&[1.0, 2.0, 1.0, 3.0, 1.0, 0.0, 0.0]),
+        ),
     ]);
     ds.dict.weight = Some(1);
-    let tokens = vec![word("x"), punct('/'), word("STATISTICS"), punct('='), word("ALL")];
+    let tokens = vec![
+        word("x"),
+        punct('/'),
+        word("STATISTICS"),
+        punct('='),
+        word("ALL"),
+    ];
     let out = run_on(ds, "DESCRIPTIVES", tokens);
     let table = find(&out, "Descriptive Statistics");
     cell_close(table, 0, col(table, "N"), 8.0);
@@ -561,7 +602,11 @@ fn split_ttest_command_name_is_accepted() {
 fn weighted_variance_of_constant_is_zero() {
     let mut ds = dataset(vec![
         ("w", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 1.0])),
-        ("x", VarType::Numeric, nums(&[3420.0, 3420.0, 3420.0, 3420.0])),
+        (
+            "x",
+            VarType::Numeric,
+            nums(&[3420.0, 3420.0, 3420.0, 3420.0]),
+        ),
     ]);
     ds.dict.weight = Some(0);
     let tokens = vec![
@@ -594,11 +639,7 @@ fn descriptive_decimals_follow_format() {
         nums(&[1.0, 2.0, 3.0, 4.0, 5.0]),
     )]);
     // F1.0: mean carries 2 decimals, S.E./Std Dev 3, minimum as the format.
-    ds.dict.vars[0].print_format = stubhead_core::Format::new(
-        stubhead_core::FormatKind::F,
-        1,
-        0,
-    );
+    ds.dict.vars[0].print_format = stubhead_core::Format::new(stubhead_core::FormatKind::F, 1, 0);
     let tokens = vec![
         word("x"),
         punct('/'),

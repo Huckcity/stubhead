@@ -265,7 +265,11 @@ fn build(
             for (i, (label, count)) in counts.iter().enumerate() {
                 cumulative += count;
                 table.push_row(vec![
-                    Cell::Text(if i == 0 { "Valid".into() } else { String::new() }),
+                    Cell::Text(if i == 0 {
+                        "Valid".into()
+                    } else {
+                        String::new()
+                    }),
                     Cell::Text(label.clone()),
                     count_cell(*count),
                     pct_cell(100.0 * count / total.max(1e-300)),

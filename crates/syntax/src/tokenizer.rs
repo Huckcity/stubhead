@@ -34,7 +34,10 @@ pub fn lex(source: &str) -> Result<Lexed> {
     let tokens = lex_text(&cleaned)?;
     Ok(Lexed {
         tokens,
-        blocks: blocks.into_iter().map(|lines| DataBlock { lines }).collect(),
+        blocks: blocks
+            .into_iter()
+            .map(|lines| DataBlock { lines })
+            .collect(),
         dnl_preamble: dnl,
     })
 }
@@ -129,7 +132,11 @@ fn lex_text(cleaned: &str) -> Result<Vec<Token>> {
             let mut value = String::new();
             loop {
                 if i >= bytes.len() {
-                    return Err(Error::syntax(start_line, 1, "unterminated string".to_string()));
+                    return Err(Error::syntax(
+                        start_line,
+                        1,
+                        "unterminated string".to_string(),
+                    ));
                 }
                 let ch = bytes[i];
                 if ch == quote {
@@ -262,8 +269,8 @@ fn find_begin_data(upper: &str) -> Option<usize> {
     while let Some(rel) = upper[search_from..].find("BEGIN DATA") {
         let pos = search_from + rel;
         let before = &upper[..pos];
-        let quote_open = before.matches('\'').count() % 2 == 1
-            || before.matches('"').count() % 2 == 1;
+        let quote_open =
+            before.matches('\'').count() % 2 == 1 || before.matches('"').count() % 2 == 1;
         if !quote_open {
             return Some(pos);
         }
@@ -273,11 +280,7 @@ fn find_begin_data(upper: &str) -> Option<usize> {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric()
-        || matches!(
-            c,
-            '@' | '#' | '$' | '_' | '.' | '!' | '\u{a3}' | '\u{20ac}'
-        )
+    c.is_alphanumeric() || matches!(c, '@' | '#' | '$' | '_' | '.' | '!' | '\u{a3}' | '\u{20ac}')
 }
 
 /// Replace `BEGIN DATA ... END DATA.` blocks with placeholders and return the
@@ -297,7 +300,10 @@ fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
             pending = Some(first.to_string());
         }
     }
-    let all: Vec<String> = pending.into_iter().chain(lines.map(|l| l.to_string())).collect();
+    let all: Vec<String> = pending
+        .into_iter()
+        .chain(lines.map(|l| l.to_string()))
+        .collect();
     let mut it = all.into_iter();
     while let Some(line) = it.next() {
         let upper = line.to_ascii_uppercase();
@@ -310,7 +316,11 @@ fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
             out.push('\n');
             let mut block = Vec::new();
             for data_line in it.by_ref() {
-                if data_line.trim_start().to_ascii_uppercase().starts_with("END DATA") {
+                if data_line
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("END DATA")
+                {
                     break;
                 }
                 block.push(data_line);

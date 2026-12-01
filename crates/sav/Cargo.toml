@@ -9,3 +9,6 @@ stubhead-core = { workspace = true }
 thiserror.workspace = true
 flate2.workspace = true
 encoding_rs = "0.8"
+
+[dev-dependencies]
+serde_json.workspace = true

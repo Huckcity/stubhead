@@ -3,8 +3,8 @@
 use stubhead_core::{Cell, Command, Error, OutputItem, Result, Session, Table, Token, TokenKind};
 
 use crate::data::{
-    self, case_usable, case_weight, count_cell, include_user_missing, moments_for, num_cell,
-    numeric_label, numbers, parse_subcommands, words_as_vars, WMoments,
+    self, WMoments, case_usable, case_weight, count_cell, include_user_missing, moments_for,
+    num_cell, numbers, numeric_label, parse_subcommands, words_as_vars,
 };
 use crate::dist;
 
@@ -16,10 +16,10 @@ fn subset_moments(
 ) -> WMoments {
     let mut m = WMoments::new();
     for &case in cases {
-        if case_usable(ds, idx, case, include_missing) {
-            if let Some(values) = data::num_column(ds, idx) {
-                m.add(values[case], case_weight(ds, case));
-            }
+        if case_usable(ds, idx, case, include_missing)
+            && let Some(values) = data::num_column(ds, idx)
+        {
+            m.add(values[case], case_weight(ds, case));
         }
     }
     m
@@ -161,10 +161,10 @@ impl GroupStats {
     ) -> Self {
         let mut values = Vec::new();
         for &case in cases {
-            if case_usable(ds, idx, case, include_missing) {
-                if let Some(col) = data::num_column(ds, idx) {
-                    values.push((col[case], case_weight(ds, case)));
-                }
+            if case_usable(ds, idx, case, include_missing)
+                && let Some(col) = data::num_column(ds, idx)
+            {
+                values.push((col[case], case_weight(ds, case)));
             }
         }
         let mut m = WMoments::new();
@@ -210,9 +210,8 @@ fn independent(
     }
     let g1 = group_values[0];
     let g2 = group_values[1];
-    let group_col = data::num_column(ds, group_idx).ok_or_else(|| {
-        Error::semantic("T-TEST: grouping variable must be numeric")
-    })?;
+    let group_col = data::num_column(ds, group_idx)
+        .ok_or_else(|| Error::semantic("T-TEST: grouping variable must be numeric"))?;
     let mut vars = Vec::new();
     for key in ["VAR", "VARIABLES"] {
         if let Some(t) = subs.get(key) {
@@ -350,14 +349,12 @@ fn independent(
         }
         let total_n = zm.n();
         let grand_z = zm.mean();
-        let between = s1.n * (z1m.mean() - grand_z).powi(2)
-            + s2.n * (z2m.mean() - grand_z).powi(2);
+        let between = s1.n * (z1m.mean() - grand_z).powi(2) + s2.n * (z2m.mean() - grand_z).powi(2);
         let within: f64 = z1
             .iter()
             .map(|(v, w)| w * (v - z1m.mean()).powi(2))
             .sum::<f64>()
-            + z2
-                .iter()
+            + z2.iter()
                 .map(|(v, w)| w * (v - z2m.mean()).powi(2))
                 .sum::<f64>();
         let levene_f = if within > 0.0 && total_n > 2.0 {
@@ -442,8 +439,10 @@ fn paired(
     let right = words_as_vars(ds, &right_tokens);
     let pairs: Vec<(usize, usize)> = if right.is_empty() {
         // `PAIRS=a b c d` pairs consecutive variables.
-        if left.len() % 2 != 0 {
-            return Err(Error::semantic("T-TEST: /PAIRS needs an even variable list"));
+        if !left.len().is_multiple_of(2) {
+            return Err(Error::semantic(
+                "T-TEST: /PAIRS needs an even variable list",
+            ));
         }
         left.chunks(2).map(|pair| (pair[0], pair[1])).collect()
     } else if left.len() == right.len() {
@@ -461,9 +460,9 @@ fn paired(
 
     let listwise_usable: Vec<bool> = (0..ds.n_cases())
         .map(|c| {
-            pairs
-                .iter()
-                .all(|&(a, b)| case_usable(ds, a, c, include_missing) && case_usable(ds, b, c, include_missing))
+            pairs.iter().all(|&(a, b)| {
+                case_usable(ds, a, c, include_missing) && case_usable(ds, b, c, include_missing)
+            })
         })
         .collect();
 
@@ -480,7 +479,13 @@ fn paired(
     );
     let mut corr = Table::new(
         "Paired Samples Correlations",
-        vec!["".into(), "".into(), "N".into(), "Correlation".into(), "Sig.".into()],
+        vec![
+            "".into(),
+            "".into(),
+            "N".into(),
+            "Correlation".into(),
+            "Sig.".into(),
+        ],
     );
     let mut test = Table::new(
         "Paired Samples Test",
@@ -556,7 +561,14 @@ fn paired(
             Cell::Text(format!("{va} & {vb}")),
             count_cell(n),
             num_cell(r, 3),
-            num_cell(if t_r.is_nan() && r.is_finite() { 0.0 } else { dist::t_two_tail(t_r, n - 2.0) }, 3),
+            num_cell(
+                if t_r.is_nan() && r.is_finite() {
+                    0.0
+                } else {
+                    dist::t_two_tail(t_r, n - 2.0)
+                },
+                3,
+            ),
         ]);
 
         let df = n - 1.0;

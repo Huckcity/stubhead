@@ -16,6 +16,8 @@ use crate::write::short_names;
 
 const MAX_POR_WIDTH: usize = 255;
 
+type LabelGroups = Vec<(Vec<String>, Vec<(Value, String)>)>;
+
 /// Read a portable file from memory.
 pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
     let stream = reconstruct_lines(data);
@@ -28,7 +30,10 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
             "portable file is not ASCII-encoded (unsupported character set)",
         ));
     }
-    let mut r = PorReader { data: &stream, pos: 464 };
+    let mut r = PorReader {
+        data: &stream,
+        pos: 464,
+    };
 
     let _version = r.peek().unwrap_or(b'A');
     r.pos += 1;
@@ -37,12 +42,15 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
 
     let mut weight_name: Option<String> = None;
     let mut variables: Vec<Variable> = Vec::new();
-    let mut value_labels: Vec<(Vec<String>, Vec<(Value, String)>)> = Vec::new();
+    let mut value_labels: LabelGroups = Vec::new();
     let mut documents: Vec<String> = Vec::new();
 
     loop {
         let Some(tag) = r.peek() else {
-            return Err(Error::format(r.pos as u64, "portable file ends in the dictionary"));
+            return Err(Error::format(
+                r.pos as u64,
+                "portable file ends in the dictionary",
+            ));
         };
         match tag {
             b'1' | b'2' | b'3' => {
@@ -153,11 +161,7 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
                 }
                 let is_string = names
                     .iter()
-                    .find_map(|name| {
-                        variables
-                            .iter()
-                            .find(|v| v.name.eq_ignore_ascii_case(name))
-                    })
+                    .find_map(|name| variables.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
                     .map(|v| !v.is_numeric())
                     .unwrap_or(false);
                 let n_labels = r.read_int()?.max(0) as usize;
@@ -297,7 +301,10 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
 fn read_variable(r: &mut PorReader<'_>) -> Result<Variable> {
     let width = r.read_int()?;
     if !(0..=MAX_POR_WIDTH as i64).contains(&width) {
-        return Err(Error::format(r.pos as u64, "portable variable width out of range"));
+        return Err(Error::format(
+            r.pos as u64,
+            "portable variable width out of range",
+        ));
     }
     let name = decode_bytes(&r.read_string()?);
     let print = read_format(r)?;
@@ -321,7 +328,7 @@ fn read_variable(r: &mut PorReader<'_>) -> Result<Variable> {
         var.alignment = Alignment::Right;
     } else {
         var.measure = Measure::Nominal;
-        var.print_format = Format::a((width as u8).min(255));
+        var.print_format = Format::a(width as u8);
         var.write_format = var.print_format;
     }
     Ok(var)
@@ -385,7 +392,10 @@ impl PorReader<'_> {
     fn read_string(&mut self) -> Result<Vec<u8>> {
         let n = self.read_int()?;
         if n < 0 || n as usize > self.data.len().saturating_sub(self.pos) {
-            return Err(Error::format(self.pos as u64, "portable string length out of range"));
+            return Err(Error::format(
+                self.pos as u64,
+                "portable string length out of range",
+            ));
         }
         let n = n as usize;
         let bytes = self.data[self.pos..self.pos + n].to_vec();
@@ -396,10 +406,16 @@ impl PorReader<'_> {
     fn read_int(&mut self) -> Result<i64> {
         let value = self.read_number()?;
         if value.is_nan() || !value.is_finite() {
-            return Err(Error::format(self.pos as u64, "portable integer is missing or invalid"));
+            return Err(Error::format(
+                self.pos as u64,
+                "portable integer is missing or invalid",
+            ));
         }
         if value.fract() != 0.0 || value.abs() > 9.0e15 {
-            return Err(Error::format(self.pos as u64, "portable integer is out of range"));
+            return Err(Error::format(
+                self.pos as u64,
+                "portable integer is out of range",
+            ));
         }
         Ok(value as i64)
     }
@@ -582,7 +598,9 @@ pub fn write_por_path(path: impl AsRef<Path>, ds: &Dataset) -> Result<()> {
 
 fn validate(ds: &Dataset) -> Result<()> {
     if ds.columns.len() != ds.dict.vars.len() {
-        return Err(Error::semantic("dataset columns do not match its variables"));
+        return Err(Error::semantic(
+            "dataset columns do not match its variables",
+        ));
     }
     for (idx, var) in ds.dict.vars.iter().enumerate() {
         if ds.columns[idx].values.len() != ds.dict.n_cases {
@@ -644,7 +662,7 @@ fn write_missing(w: &mut PorWriter, var: &Variable, width: usize) {
         MissingRules::Strings(values) => {
             for value in values.iter().take(3) {
                 w.tag(b'8');
-                w.value_string(&por_bytes(value), width.min(8).max(1));
+                w.value_string(&por_bytes(value), width.clamp(1, 8));
             }
         }
     }
@@ -920,7 +938,7 @@ mod tests {
             -123.456,
             1e-9,
             1e20,
-            3.141592653589793,
+            std::f64::consts::PI,
             f64::MAX / 2.0,
             1e-300,
         ] {

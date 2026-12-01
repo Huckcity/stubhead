@@ -33,7 +33,7 @@ fn main() -> ExitCode {
 }
 
 fn dataset_json(ds: &Dataset) -> serde_json::Value {
-    use serde_json::{json, Map, Value as J};
+    use serde_json::{Map, Value as J, json};
     let mut variables = Vec::new();
     for (idx, v) in ds.dict.vars.iter().enumerate() {
         let mut obj = Map::new();
@@ -99,13 +99,7 @@ fn dataset_json(ds: &Dataset) -> serde_json::Value {
             ColumnValues::Num(values) => J::Array(
                 values
                     .iter()
-                    .map(|x| {
-                        if x.is_nan() {
-                            J::Null
-                        } else {
-                            json!(x)
-                        }
-                    })
+                    .map(|x| if x.is_nan() { J::Null } else { json!(x) })
                     .collect(),
             ),
             ColumnValues::Str(values) => J::Array(

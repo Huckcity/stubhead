@@ -91,20 +91,20 @@ fn codepage_for(enc: &'static Encoding) -> i32 {
     if name.eq_ignore_ascii_case("utf-8") {
         return 65001;
     }
-    if let Some(rest) = name.strip_prefix("windows-") {
-        if let Ok(code) = rest.parse::<i32>() {
-            if (1250..=1258).contains(&code) || code == 874 {
-                return code;
-            }
-            if codepage_encoding(code).is_some() {
-                return code;
-            }
+    if let Some(rest) = name.strip_prefix("windows-")
+        && let Ok(code) = rest.parse::<i32>()
+    {
+        if (1250..=1258).contains(&code) || code == 874 {
+            return code;
+        }
+        if codepage_encoding(code).is_some() {
+            return code;
         }
     }
-    if let Some(rest) = name.strip_prefix("iso-8859-") {
-        if let Ok(code) = rest.parse::<i32>() {
-            return 28590 + code;
-        }
+    if let Some(rest) = name.strip_prefix("iso-8859-")
+        && let Ok(code) = rest.parse::<i32>()
+    {
+        return 28590 + code;
     }
     match name {
         "shift_jis" => 932,
@@ -222,11 +222,7 @@ impl Layout {
                     short_name: short_name.clone(),
                 });
             } else {
-                let n_segments = if width > 255 {
-                    (width + 251) / 252
-                } else {
-                    1
-                };
+                let n_segments = if width > 255 { width.div_ceil(252) } else { 1 };
                 for seg in 0..n_segments {
                     let seg_width = if n_segments == 1 {
                         width
@@ -272,7 +268,13 @@ impl Layout {
         None
     }
 
-    fn write_header(&self, out: &mut Vec<u8>, ds: &Dataset, comp: Compression, enc: &'static Encoding) {
+    fn write_header(
+        &self,
+        out: &mut Vec<u8>,
+        ds: &Dataset,
+        comp: Compression,
+        enc: &'static Encoding,
+    ) {
         let zlib = comp == Compression::Zlib;
         out.extend_from_slice(if zlib { b"$FL3" } else { b"$FL2" });
         let product = format!(
@@ -337,16 +339,10 @@ impl Layout {
         // source file carried no display record (measure and alignment both
         // unknown), omit the record so the "unspecified" state survives;
         // the format itself has no Unknown alignment value.
-        let omit_display = ds
-            .dict
-            .vars
-            .iter()
-            .all(|v| v.alignment == stubhead_core::Alignment::Unknown && v.measure == Measure::Unknown);
-        let n_segments: usize = self
-            .vars
-            .iter()
-            .map(|v| v.segments.len())
-            .sum();
+        let omit_display = ds.dict.vars.iter().all(|v| {
+            v.alignment == stubhead_core::Alignment::Unknown && v.measure == Measure::Unknown
+        });
+        let n_segments: usize = self.vars.iter().map(|v| v.segments.len()).sum();
         if !omit_display {
             record_header(out, 11, 4, n_segments * 3);
         }
@@ -474,7 +470,7 @@ impl Layout {
         } else {
             encode_fit(&var.label, enc, 1 << 20)
         };
-        let (n_missing, missing_values) = missing_for_record(var, &layout, enc);
+        let (n_missing, missing_values) = missing_for_record(var, layout, enc);
         for (seg, segment) in layout.segments.iter().enumerate() {
             push_i32(out, 2);
             let var_type = if layout.numeric {
@@ -486,10 +482,7 @@ impl Layout {
             push_i32(out, i32::from(seg == 0 && !label.is_empty()));
             push_i32(out, if seg == 0 { n_missing } else { 0 });
             let (print, write) = if seg == 0 {
-                (
-                    format_word(var.print_format),
-                    format_word(var.write_format),
-                )
+                (format_word(var.print_format), format_word(var.write_format))
             } else {
                 let fmt = Format::a(segment.width.min(255) as u8);
                 (format_word(fmt), format_word(fmt))
@@ -573,7 +566,9 @@ impl Layout {
                 let column = ds.columns.get(layout.index).map(|c| &c.values);
                 if layout.numeric {
                     let value = match column {
-                        Some(ColumnValues::Num(values)) => values.get(case).copied().unwrap_or(f64::NAN),
+                        Some(ColumnValues::Num(values)) => {
+                            values.get(case).copied().unwrap_or(f64::NAN)
+                        }
                         _ => f64::NAN,
                     };
                     let value = if value.is_nan() { -f64::MAX } else { value };
@@ -608,13 +603,14 @@ impl Layout {
                 let column = ds.columns.get(layout.index).map(|c| &c.values);
                 if layout.numeric {
                     let value = match column {
-                        Some(ColumnValues::Num(values)) => values.get(case).copied().unwrap_or(f64::NAN),
+                        Some(ColumnValues::Num(values)) => {
+                            values.get(case).copied().unwrap_or(f64::NAN)
+                        }
                         _ => f64::NAN,
                     };
                     if value.is_nan() {
                         cmp.op(255);
-                    } else if value >= 1.0 - COMPRESSION_BIAS
-                        && value <= 251.0 - COMPRESSION_BIAS
+                    } else if (1.0 - COMPRESSION_BIAS..=251.0 - COMPRESSION_BIAS).contains(&value)
                         && value == value.trunc()
                     {
                         cmp.op((value + COMPRESSION_BIAS) as u8);
@@ -659,7 +655,11 @@ fn segment_start(layout: &VarLayout, segment: &SegmentLayout) -> usize {
     segment_start_of(layout, segment, &layout.segments)
 }
 
-fn segment_start_of(layout: &VarLayout, segment: &SegmentLayout, segments: &[SegmentLayout]) -> usize {
+fn segment_start_of(
+    layout: &VarLayout,
+    segment: &SegmentLayout,
+    segments: &[SegmentLayout],
+) -> usize {
     if layout.width > 255 {
         let idx = segments
             .iter()
@@ -685,7 +685,7 @@ fn segment_used(layout: &VarLayout, segment: &SegmentLayout, segments: &[Segment
 
 fn format_word(fmt: Format) -> u32 {
     if fmt.is_string() {
-        let width = fmt.width.max(1).min(255) as u32;
+        let width = fmt.width.max(1) as u32;
         (1u32 << 16) | (width << 8)
     } else {
         (fmt.to_io() as u32) << 16 | (fmt.width as u32) << 8 | fmt.decimals as u32
@@ -786,7 +786,7 @@ fn validate_columns(ds: &Dataset, layout: &Layout) -> Result<()> {
                 return Err(Error::semantic(format!(
                     "column {} does not match its variable type",
                     var.name
-                )))
+                )));
             }
         }
     }
@@ -899,8 +899,7 @@ impl CmpWriter {
 }
 
 fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     let _ = encoder.write_all(data);
     encoder.finish().unwrap_or_default()
 }
@@ -986,18 +985,10 @@ mod tests {
                 values: ColumnValues::Num(vec![1.0, f64::NAN, 9.0]),
             },
             Column {
-                values: ColumnValues::Str(vec![
-                    Some("hello".into()),
-                    None,
-                    Some("world".into()),
-                ]),
+                values: ColumnValues::Str(vec![Some("hello".into()), None, Some("world".into())]),
             },
             Column {
-                values: ColumnValues::Str(vec![
-                    Some("y".repeat(2000)),
-                    None,
-                    Some("short".into()),
-                ]),
+                values: ColumnValues::Str(vec![Some("y".repeat(2000)), None, Some("short".into())]),
             },
         ];
         ds
@@ -1019,7 +1010,10 @@ mod tests {
             assert_eq!(back.dict.documents, vec!["A document line".to_string()]);
             assert!(back.num_column(0).unwrap()[1].is_nan());
             assert_eq!(back.str_column(1).unwrap()[0].as_deref(), Some("hello"));
-            assert_eq!(back.str_column(2).unwrap()[0].as_deref(), Some(&"y".repeat(2000)[..]));
+            assert_eq!(
+                back.str_column(2).unwrap()[0].as_deref(),
+                Some(&"y".repeat(2000)[..])
+            );
             assert_eq!(
                 back.dict.vars[0].missing,
                 MissingRules::Discrete(vec![9.0, 99.0])

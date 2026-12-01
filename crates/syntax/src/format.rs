@@ -79,20 +79,19 @@ fn fixed(
 }
 
 fn scientific(value: f64, width: usize, decimals: usize) -> String {
-    let mut out = String::new();
-    if value == 0.0 {
-        out = format!("{:.*}E+00", decimals, 0.0);
+    let out = if value == 0.0 {
+        format!("{:.*}E+00", decimals, 0.0)
     } else {
         let exp = value.abs().log10().floor() as i32;
         let mantissa = value / 10f64.powi(exp);
-        out = format!(
+        format!(
             "{:.*}E{}{:02}",
             decimals,
             mantissa,
             if exp < 0 { '-' } else { '+' },
             exp.abs()
-        );
-    }
+        )
+    };
     if out.chars().count() < width {
         format!("{}{}", " ".repeat(width - out.chars().count()), out)
     } else {
@@ -113,7 +112,11 @@ pub fn format_num(format: Format, value: f64) -> String {
         return buf.into_iter().collect::<String>().trim_start().to_string();
     }
     if !value.is_finite() {
-        let text = if value > 0.0 { "+Infinity" } else { "-Infinity" };
+        let text = if value > 0.0 {
+            "+Infinity"
+        } else {
+            "-Infinity"
+        };
         if w >= 3 {
             return format!("{text:>w$}").trim_start().to_string();
         }
@@ -129,7 +132,12 @@ pub fn format_num(format: Format, value: f64) -> String {
         FormatKind::Z => {
             let rounded = round_half_away(value, d);
             let negative = rounded < 0.0;
-            let mut body = format!("{:0w$.d$}", rounded.abs(), w = w.saturating_sub(usize::from(negative)), d = d);
+            let mut body = format!(
+                "{:0w$.d$}",
+                rounded.abs(),
+                w = w.saturating_sub(usize::from(negative)),
+                d = d
+            );
             if negative {
                 body.insert(0, '-');
             }

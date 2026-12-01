@@ -26,8 +26,7 @@ impl Token {
         }
     }
     pub fn is_word(&self, word: &str) -> bool {
-        self.word()
-            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+        self.word().is_some_and(|w| w.eq_ignore_ascii_case(word))
     }
 }
 
@@ -51,12 +50,13 @@ pub fn split_commands(tokens: Vec<Token>) -> Vec<Command> {
     let mut current: Vec<Token> = Vec::new();
     for token in tokens {
         if matches!(token.kind, TokenKind::End) {
-            if current.len() == 1 && matches!(current[0].kind, TokenKind::Data(_)) {
-                if let Some(prev) = out.last_mut() {
-                    let data = current.pop().unwrap();
-                    prev.tokens.push(data);
-                    continue;
-                }
+            if current.len() == 1
+                && matches!(current[0].kind, TokenKind::Data(_))
+                && !out.is_empty()
+            {
+                let data = current.pop().unwrap();
+                out.last_mut().unwrap().tokens.push(data);
+                continue;
             }
             if let Some(first) = current.first() {
                 let name = first.word().unwrap_or("").to_ascii_uppercase();

@@ -214,9 +214,7 @@ impl Format {
 
     /// SPSS text form, e.g. `F8.2`, `A20`, `DATE11`.
     pub fn to_spec_string(self) -> String {
-        if self.is_string() {
-            format!("{}{}", self.name(), self.width)
-        } else if self.decimals == 0 && !matches!(self.kind, FormatKind::F) {
+        if self.is_string() || (self.decimals == 0 && !matches!(self.kind, FormatKind::F)) {
             format!("{}{}", self.name(), self.width)
         } else {
             format!("{}{}.{}", self.name(), self.width, self.decimals)
@@ -232,14 +230,70 @@ impl Format {
             return Ok(".".to_string());
         }
         match self.kind {
-            FormatKind::F => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', None, None, None)),
-            FormatKind::Comma => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), None, None)),
-            FormatKind::Dot => Ok(format_fixed(value, self.width as usize, self.decimals as usize, ',', Some('.'), None, None)),
-            FormatKind::Dollar => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), Some('$'), None)),
-            FormatKind::Pct => Ok(format_fixed(value * 100.0, self.width as usize, self.decimals as usize, '.', Some(','), None, Some('%'))),
-            FormatKind::N => Ok(format_fixed(value, self.width as usize, self.decimals as usize, '.', Some(','), None, None)),
-            FormatKind::Z => Ok(format_zero_padded(value, self.width as usize, self.decimals as usize)),
-            FormatKind::E => Ok(format_scientific(value, self.width as usize, self.decimals as usize)),
+            FormatKind::F => Ok(format_fixed(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+                '.',
+                None,
+                None,
+                None,
+            )),
+            FormatKind::Comma => Ok(format_fixed(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+                '.',
+                Some(','),
+                None,
+                None,
+            )),
+            FormatKind::Dot => Ok(format_fixed(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+                ',',
+                Some('.'),
+                None,
+                None,
+            )),
+            FormatKind::Dollar => Ok(format_fixed(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+                '.',
+                Some(','),
+                Some('$'),
+                None,
+            )),
+            FormatKind::Pct => Ok(format_fixed(
+                value * 100.0,
+                self.width as usize,
+                self.decimals as usize,
+                '.',
+                Some(','),
+                None,
+                Some('%'),
+            )),
+            FormatKind::N => Ok(format_fixed(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+                '.',
+                Some(','),
+                None,
+                None,
+            )),
+            FormatKind::Z => Ok(format_zero_padded(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+            )),
+            FormatKind::E => Ok(format_scientific(
+                value,
+                self.width as usize,
+                self.decimals as usize,
+            )),
             _ => Err(Error::semantic(format!(
                 "format {} not implemented for numeric output",
                 self.name()
@@ -337,11 +391,7 @@ fn format_zero_padded(value: f64, width: usize, decimals: usize) -> String {
         let zeros = width.saturating_sub(digits + usize::from(negative));
         body = format!("{}{}", "0".repeat(zeros), body);
     }
-    if negative {
-        format!("-{body}")
-    } else {
-        body
-    }
+    if negative { format!("-{body}") } else { body }
 }
 
 fn format_scientific(value: f64, width: usize, decimals: usize) -> String {
@@ -351,7 +401,13 @@ fn format_scientific(value: f64, width: usize, decimals: usize) -> String {
     }
     let exp = value.abs().log10().floor() as i32;
     let mantissa = value / 10f64.powi(exp);
-    let s = format!("{:.*}E{}{:02}", decimals, mantissa, if exp < 0 { '-' } else { '+' }, exp.abs());
+    let s = format!(
+        "{:.*}E{}{:02}",
+        decimals,
+        mantissa,
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    );
     pad_left(&s, width)
 }
 
@@ -369,19 +425,40 @@ mod tests {
 
     #[test]
     fn f8_2_rounds_and_pads() {
-        assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(1.125).unwrap(), "    1.13");
-        assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(-2.5).unwrap(), "   -2.50");
-        assert_eq!(Format::new(FormatKind::F, 8, 2).format_num(f64::NAN).unwrap(), ".");
+        assert_eq!(
+            Format::new(FormatKind::F, 8, 2).format_num(1.125).unwrap(),
+            "    1.13"
+        );
+        assert_eq!(
+            Format::new(FormatKind::F, 8, 2).format_num(-2.5).unwrap(),
+            "   -2.50"
+        );
+        assert_eq!(
+            Format::new(FormatKind::F, 8, 2)
+                .format_num(f64::NAN)
+                .unwrap(),
+            "."
+        );
     }
 
     #[test]
     fn comma_groups() {
-        assert_eq!(Format::new(FormatKind::Comma, 10, 0).format_num(1234567.0).unwrap(), " 1,234,567");
+        assert_eq!(
+            Format::new(FormatKind::Comma, 10, 0)
+                .format_num(1234567.0)
+                .unwrap(),
+            " 1,234,567"
+        );
     }
 
     #[test]
     fn dot_swaps_separators() {
-        assert_eq!(Format::new(FormatKind::Dot, 10, 2).format_num(12345.5).unwrap(), " 12.345,50");
+        assert_eq!(
+            Format::new(FormatKind::Dot, 10, 2)
+                .format_num(12345.5)
+                .unwrap(),
+            " 12.345,50"
+        );
     }
 
     #[test]

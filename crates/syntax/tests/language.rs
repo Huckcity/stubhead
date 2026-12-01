@@ -14,7 +14,10 @@ fn tokenizer_splits_commands_and_data_blocks() {
     )
     .unwrap();
     assert_eq!(lexed.blocks.len(), 1);
-    assert_eq!(lexed.blocks[0].lines, vec!["1".to_string(), "2".to_string()]);
+    assert_eq!(
+        lexed.blocks[0].lines,
+        vec!["1".to_string(), "2".to_string()]
+    );
     let commands = stubhead_syntax::split_commands(lexed.tokens);
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["DATA", "", "COMPUTE", "LIST"]);
@@ -22,10 +25,7 @@ fn tokenizer_splits_commands_and_data_blocks() {
 
 #[test]
 fn tokenizer_handles_comments_and_continuation() {
-    let lexed = tokenizer::lex(
-        "* a comment.\nCOMPUTE x = 1 +\n 2.\n/* inline */ LIST.",
-    )
-    .unwrap();
+    let lexed = tokenizer::lex("* a comment.\nCOMPUTE x = 1 +\n 2.\n/* inline */ LIST.").unwrap();
     let commands = stubhead_syntax::split_commands(lexed.tokens);
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["COMPUTE", "LIST"]);
@@ -37,7 +37,10 @@ fn compute_builds_new_variables_and_expressions() {
         "DATA LIST LIST NOTABLE /a b.\nBEGIN DATA.\n1 2\n3 4\nEND DATA.\n\
          COMPUTE sum = a + b.\nCOMPUTE prod = a * b.\nCOMPUTE flag = a < b.\nLIST.",
     );
-    assert!(csv.contains("Table: Data List\na,b,sum,prod,flag\n"), "{csv}");
+    assert!(
+        csv.contains("Table: Data List\na,b,sum,prod,flag\n"),
+        "{csv}"
+    );
     assert!(csv.contains("1.00,2.00,3.00,2.00,1.00"), "{csv}");
     assert!(csv.contains("3.00,4.00,7.00,12.00,1.00"), "{csv}");
 }
@@ -104,9 +107,8 @@ fn count_and_missing_values() {
 
 #[test]
 fn fixed_data_list_reads_columns() {
-    let csv = execute(
-        "DATA LIST NOTABLE /a 1-2 b 3 (F1.0).\nBEGIN DATA.\n123\n456\nEND DATA.\nLIST.",
-    );
+    let csv =
+        execute("DATA LIST NOTABLE /a 1-2 b 3 (F1.0).\nBEGIN DATA.\n123\n456\nEND DATA.\nLIST.");
     assert!(csv.contains("Table: Data List\na,b\n"), "{csv}");
     assert!(csv.contains("12,3"), "{csv}");
     assert!(csv.contains("45,6"), "{csv}");

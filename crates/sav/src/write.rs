@@ -531,7 +531,7 @@ impl Layout {
                     Value::Num(n) => n.to_le_bytes(),
                     Value::Str(s) => {
                         let bytes = encode_fit(s, enc, 8);
-                        let mut arr = [0u8; 8];
+                        let mut arr = [b' '; 8];
                         arr[..bytes.len()].copy_from_slice(&bytes);
                         arr
                     }
@@ -708,11 +708,35 @@ fn missing_for_record(
                     values.into_iter().map(f64::to_le_bytes).collect(),
                 )
             }
-            MissingRules::Range(lo, hi) => (-2, vec![lo.to_le_bytes(), hi.to_le_bytes()]),
-            MissingRules::RangePlus { lo, hi, discrete } => (
-                -3,
-                vec![lo.to_le_bytes(), hi.to_le_bytes(), discrete.to_le_bytes()],
-            ),
+            MissingRules::Range(lo, hi) => {
+                let lo = if crate::is_lowest(*lo) {
+                    crate::SPSS_LOWEST
+                } else {
+                    *lo
+                };
+                let hi = if crate::is_highest(*hi) {
+                    crate::SPSS_HIGHEST
+                } else {
+                    *hi
+                };
+                (-2, vec![lo.to_le_bytes(), hi.to_le_bytes()])
+            }
+            MissingRules::RangePlus { lo, hi, discrete } => {
+                let lo = if crate::is_lowest(*lo) {
+                    crate::SPSS_LOWEST
+                } else {
+                    *lo
+                };
+                let hi = if crate::is_highest(*hi) {
+                    crate::SPSS_HIGHEST
+                } else {
+                    *hi
+                };
+                (
+                    -3,
+                    vec![lo.to_le_bytes(), hi.to_le_bytes(), discrete.to_le_bytes()],
+                )
+            }
             MissingRules::Discrete(_) | MissingRules::Strings(_) => (0, Vec::new()),
         }
     } else if layout.width <= 8 {
@@ -721,7 +745,7 @@ fn missing_for_record(
                 let mut out = Vec::new();
                 for value in values.iter().take(3) {
                     let bytes = encode_fit(value, enc, layout.width);
-                    let mut arr = [0u8; 8];
+                    let mut arr = [b' '; 8];
                     arr[..bytes.len()].copy_from_slice(&bytes);
                     out.push(arr);
                 }
@@ -1077,6 +1101,50 @@ mod tests {
             assert!(name.len() <= 8, "{name}");
             assert!(seen.insert(name.clone()), "duplicate {name}");
             assert!(name.chars().next().unwrap().is_ascii_uppercase());
+        }
+    }
+
+    #[test]
+    fn open_ended_missing_ranges_normalize_infinities_to_spss_sentinels() {
+        let mut ds = Dataset::default();
+        let mut lo_var = Variable::new("LO", VarType::Numeric);
+        lo_var.missing = MissingRules::Range(f64::NEG_INFINITY, -1.0);
+        let mut hi_var = Variable::new("HI", VarType::Numeric);
+        hi_var.missing = MissingRules::RangePlus {
+            lo: 90.0,
+            hi: f64::INFINITY,
+            discrete: -9.0,
+        };
+        ds.dict = Dictionary {
+            vars: vec![lo_var, hi_var],
+            n_cases: 1,
+            encoding: "UTF-8".into(),
+            ..Default::default()
+        };
+        ds.columns = vec![
+            Column {
+                values: ColumnValues::Num(vec![-5.0]),
+            },
+            Column {
+                values: ColumnValues::Num(vec![95.0]),
+            },
+        ];
+        let bytes = write_bytes_with(&ds, Compression::Bytecode).unwrap();
+        let back = crate::read_bytes(&bytes).unwrap();
+        match &back.dict.vars[0].missing {
+            MissingRules::Range(lo, hi) => {
+                assert!(crate::is_lowest(*lo));
+                assert_eq!(*hi, -1.0);
+            }
+            other => panic!("unexpected missing rule: {other:?}"),
+        }
+        match &back.dict.vars[1].missing {
+            MissingRules::RangePlus { lo, hi, discrete } => {
+                assert_eq!(*lo, 90.0);
+                assert!(crate::is_highest(*hi));
+                assert_eq!(*discrete, -9.0);
+            }
+            other => panic!("unexpected missing rule: {other:?}"),
         }
     }
 }

@@ -15,12 +15,13 @@ use stubhead_core::{
 use crate::write::short_names;
 
 const MAX_POR_WIDTH: usize = 255;
+const MAX_POR_STREAM: usize = 128 * 1024 * 1024;
 
 type LabelGroups = Vec<(Vec<String>, Vec<(Value, String)>)>;
 
 /// Read a portable file from memory.
 pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
-    let stream = reconstruct_lines(data);
+    let stream = reconstruct_lines(data)?;
     if stream.len() < 464 {
         return Err(Error::format(0, "portable file is too short"));
     }
@@ -30,6 +31,8 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
             "portable file is not ASCII-encoded (unsupported character set)",
         ));
     }
+    // Vanity block 1 bytes 20..40 (stream offsets 60..80) carry the file label.
+    let file_label = decode_bytes(&stream[60..80]);
     let mut r = PorReader {
         data: &stream,
         pos: 464,
@@ -92,12 +95,12 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
                         b'9' => {
                             r.pos += 1;
                             let hi = r.read_float()?;
-                            range = Some((f64::NEG_INFINITY, hi));
+                            range = Some((crate::SPSS_LOWEST, hi));
                         }
                         b'A' => {
                             r.pos += 1;
                             let lo = r.read_float()?;
-                            range = Some((lo, f64::INFINITY));
+                            range = Some((lo, crate::SPSS_HIGHEST));
                         }
                         b'B' => {
                             r.pos += 1;
@@ -232,47 +235,49 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
         })
         .collect();
     let mut cases = 0usize;
-    while let Some(next) = r.peek() {
-        if next == b'Z' {
-            break;
-        }
-        if next == b' ' || next == b'\0' {
-            r.pos += 1;
-            continue;
-        }
-        let mut row_present = true;
-        for (idx, var) in variables.iter().enumerate() {
-            if var.is_numeric() {
-                match r.peek() {
-                    Some(b'Z') | None => {
-                        row_present = false;
-                        break;
+    if !variables.is_empty() {
+        while let Some(next) = r.peek() {
+            if next == b'Z' {
+                break;
+            }
+            if next == b' ' || next == b'\0' {
+                r.pos += 1;
+                continue;
+            }
+            let mut row_present = true;
+            for (idx, var) in variables.iter().enumerate() {
+                if var.is_numeric() {
+                    match r.peek() {
+                        Some(b'Z') | None => {
+                            row_present = false;
+                            break;
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                let value = r.read_float()?;
-                if let ColumnValues::Num(col) = &mut columns[idx].values {
-                    col.push(value);
-                }
-            } else {
-                match r.peek() {
-                    Some(b'Z') | None => {
-                        row_present = false;
-                        break;
+                    let value = r.read_float()?;
+                    if let ColumnValues::Num(col) = &mut columns[idx].values {
+                        col.push(value);
                     }
-                    _ => {}
-                }
-                let raw = r.read_string()?;
-                let text = decode_bytes(&raw);
-                if let ColumnValues::Str(col) = &mut columns[idx].values {
-                    col.push(Some(text));
+                } else {
+                    match r.peek() {
+                        Some(b'Z') | None => {
+                            row_present = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    let raw = r.read_string()?;
+                    let text = decode_bytes(&raw);
+                    if let ColumnValues::Str(col) = &mut columns[idx].values {
+                        col.push(Some(text));
+                    }
                 }
             }
+            if !row_present {
+                break;
+            }
+            cases += 1;
         }
-        if !row_present {
-            break;
-        }
-        cases += 1;
     }
 
     let weight = weight_name.and_then(|name| {
@@ -287,7 +292,7 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
         filter: None,
         split: Vec::new(),
         encoding: "windows-1252".to_string(),
-        file_label: String::new(),
+        file_label,
         documents,
         created_seconds: None,
         mrsets: Vec::new(),
@@ -325,13 +330,14 @@ fn read_variable(r: &mut PorReader<'_>) -> Result<Variable> {
         if var.write_format.is_string() {
             var.write_format = var.print_format;
         }
-        var.measure = Measure::Scale;
-        var.alignment = Alignment::Right;
+        var.display_width = var.print_format.width.max(1) as u16;
     } else {
-        var.measure = Measure::Nominal;
         var.print_format = Format::a(width as u8);
         var.write_format = var.print_format;
+        var.display_width = width as u16;
     }
+    var.measure = Measure::Unknown;
+    var.alignment = Alignment::Unknown;
     Ok(var)
 }
 
@@ -353,25 +359,38 @@ fn decode_bytes(bytes: &[u8]) -> String {
 }
 
 /// Expands 80-column lines: drops CR, pads short lines with spaces.
-fn reconstruct_lines(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
+fn reconstruct_lines(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().min(1 << 20));
     let mut col = 0usize;
     for &b in data {
         match b {
             b'\r' => {}
             b'\n' => {
                 if col < 80 {
-                    out.extend(std::iter::repeat_n(b' ', 80 - col));
+                    let pad = 80 - col;
+                    if out.len() + pad > MAX_POR_STREAM {
+                        return Err(Error::format(
+                            out.len() as u64,
+                            "portable file exceeds supported size",
+                        ));
+                    }
+                    out.extend(std::iter::repeat_n(b' ', pad));
                 }
                 col = 0;
             }
             _ => {
+                if out.len() >= MAX_POR_STREAM {
+                    return Err(Error::format(
+                        out.len() as u64,
+                        "portable file exceeds supported size",
+                    ));
+                }
                 out.push(b);
                 col += 1;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 struct PorReader<'a> {
@@ -480,7 +499,9 @@ impl PorReader<'_> {
             if sign == b'-' {
                 exp = -exp;
             }
-            value *= 30f64.powi(exp.clamp(-400, 400));
+            let clamped = exp.clamp(-400, 400);
+            let half = clamped / 2;
+            value = value * 30f64.powi(half) * 30f64.powi(clamped - half);
         }
         if self.peek() == Some(b'/') {
             self.pos += 1;
@@ -503,7 +524,7 @@ pub fn write_por(ds: &Dataset) -> Result<Vec<u8>> {
     validate(ds)?;
     let names = short_names(ds);
     let mut w = PorWriter::new();
-    w.header();
+    w.header(&ds.dict.file_label);
     w.version();
     w.tag(b'3');
     w.string(concat!("stubhead-", env!("CARGO_PKG_VERSION")).as_bytes());
@@ -641,10 +662,10 @@ fn write_missing(w: &mut PorWriter, var: &Variable, width: usize) {
             }
         }
         MissingRules::Range(lo, hi) => {
-            if *lo == f64::NEG_INFINITY {
+            if crate::is_lowest(*lo) {
                 w.tag(b'9');
                 w.float(*hi);
-            } else if *hi == f64::INFINITY {
+            } else if crate::is_highest(*hi) {
                 w.tag(b'A');
                 w.float(*lo);
             } else {
@@ -654,9 +675,17 @@ fn write_missing(w: &mut PorWriter, var: &Variable, width: usize) {
             }
         }
         MissingRules::RangePlus { lo, hi, discrete } => {
-            w.tag(b'B');
-            w.float(*lo);
-            w.float(*hi);
+            if crate::is_lowest(*lo) {
+                w.tag(b'9');
+                w.float(*hi);
+            } else if crate::is_highest(*hi) {
+                w.tag(b'A');
+                w.float(*lo);
+            } else {
+                w.tag(b'B');
+                w.float(*lo);
+                w.float(*hi);
+            }
             w.tag(b'8');
             w.float(*discrete);
         }
@@ -721,8 +750,11 @@ impl PorWriter {
         self.raw(&pad_bytes(bytes, width));
     }
 
-    fn header(&mut self) {
-        for _ in 0..5 {
+    fn header(&mut self, file_label: &str) {
+        self.raw(b"ASCII SPSS PORT FILE                    ");
+        self.raw(b"ASCII SPSS PORT FILE");
+        self.raw(&pad_bytes(&por_bytes(file_label), 20));
+        for _ in 0..3 {
             self.raw(b"ASCII SPSS PORT FILE                    ");
         }
         self.raw(PORTABLE_TO_ASCII.as_bytes());
@@ -827,19 +859,29 @@ fn format_float(value: f64) -> String {
         return out;
     }
     // Scientific notation: one integer trig followed by fraction trigs and a
-    // signed base-30 exponent.
-    let exp = (abs.ln() / 30f64.ln()).floor() as i32;
-    let mantissa = abs / 30f64.powi(exp);
-    let int_part = mantissa.trunc() as u32;
-    let mut frac = mantissa - int_part as f64;
+    // signed base-30 exponent. Split large exponents to avoid intermediate
+    // underflow/overflow of 30^exp near subnormal/MAX boundaries.
+    let mut exp = (abs.ln() / 30f64.ln()).floor() as i32;
+    let half = exp / 2;
+    let mut mantissa = (abs / 30f64.powi(half)) / 30f64.powi(exp - half);
+    while mantissa >= 30.0 {
+        mantissa /= 30.0;
+        exp += 1;
+    }
+    while mantissa > 0.0 && mantissa < 1.0 {
+        mantissa *= 30.0;
+        exp -= 1;
+    }
+    let int_part = (mantissa.trunc() as u32).min(29);
+    let mut frac = (mantissa - int_part as f64).clamp(0.0, 1.0);
     let mut text = String::new();
     text.push(digit(int_part) as char);
     let mut frac_digits = String::new();
     for _ in 0..20 {
         frac *= 30.0;
-        let d = frac.floor();
-        frac -= d;
-        frac_digits.push(digit(d as u32) as char);
+        let d = (frac.floor() as u32).min(29);
+        frac = (frac - d as f64).max(0.0);
+        frac_digits.push(digit(d) as char);
         if frac == 0.0 {
             break;
         }
@@ -865,7 +907,7 @@ fn format_float(value: f64) -> String {
 const PORTABLE_TO_ASCII: &str = concat!(
     "0000000000000000000000000000000000000000000000000000000000000000",
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz .",
-    "<(+|&[]!$*);^-/|,%_>?`:$@'=\"000000~-0000123456789000-()0{}\\00000",
+    "<(+|&[]!$*);^-/|,%_>?`:#@'=\"000000~-0000123456789000-()0{}\\00000",
     "0000000000000000000000000000000000000000000000000000000000000000",
 );
 
@@ -910,16 +952,23 @@ mod tests {
     #[test]
     fn portable_table_has_256_bytes() {
         assert_eq!(PORTABLE_TO_ASCII.len(), 256);
+        // Position 151 must map '#' (not duplicate '$').
+        assert_eq!(PORTABLE_TO_ASCII.as_bytes()[151], b'#');
     }
 
     #[test]
     fn portable_roundtrip() {
-        let ds = sample();
+        let mut ds = sample();
+        ds.dict.file_label = "Portable Label #1".into();
         let bytes = write_por(&ds).unwrap();
         assert!(crate::looks_por(&bytes));
         let back = read_por(&bytes).unwrap();
+        assert_eq!(back.dict.file_label, "Portable Label #1");
         assert_eq!(back.dict.vars.len(), 2);
         assert_eq!(back.dict.vars[0].name, "ALPHA");
+        assert_eq!(back.dict.vars[0].measure, Measure::Unknown);
+        assert_eq!(back.dict.vars[0].alignment, Alignment::Unknown);
+        assert_eq!(back.dict.vars[1].display_width, 8);
         assert_eq!(back.dict.n_cases, 4);
         assert_eq!(back.num_column(0).unwrap()[1], -2.5);
         assert!(back.num_column(0).unwrap()[2].is_nan());
@@ -930,20 +979,81 @@ mod tests {
     }
 
     #[test]
+    fn portable_open_ended_range_plus_roundtrips() {
+        let mut ds = Dataset::default();
+        let mut a = Variable::new("LOPLUS", VarType::Numeric);
+        a.missing = MissingRules::RangePlus {
+            lo: crate::SPSS_LOWEST,
+            hi: -1.0,
+            discrete: 99.0,
+        };
+        let mut b = Variable::new("HIPLUS", VarType::Numeric);
+        b.missing = MissingRules::RangePlus {
+            lo: 90.0,
+            hi: crate::SPSS_HIGHEST,
+            discrete: -9.0,
+        };
+        ds.dict = Dictionary {
+            vars: vec![a, b],
+            n_cases: 2,
+            file_label: "Open RangePlus".into(),
+            ..Default::default()
+        };
+        ds.columns = vec![
+            Column {
+                values: ColumnValues::Num(vec![-5.0, 99.0]),
+            },
+            Column {
+                values: ColumnValues::Num(vec![95.0, -9.0]),
+            },
+        ];
+        let bytes = write_por(&ds).unwrap();
+        let back = read_por(&bytes).unwrap();
+        assert_eq!(back.dict.file_label, "Open RangePlus");
+        match &back.dict.vars[0].missing {
+            MissingRules::RangePlus { lo, hi, discrete } => {
+                assert!(crate::is_lowest(*lo));
+                assert_eq!(*hi, -1.0);
+                assert_eq!(*discrete, 99.0);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &back.dict.vars[1].missing {
+            MissingRules::RangePlus { lo, hi, discrete } => {
+                assert_eq!(*lo, 90.0);
+                assert!(crate::is_highest(*hi));
+                assert_eq!(*discrete, -9.0);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn float_formatting_roundtrips_typical_values() {
         for value in [
             0.0,
+            -0.0,
             1.0,
             -1.0,
             0.1,
             -123.456,
             1e-9,
             1e20,
+            30.0f64.powi(10),
+            30.0f64.powi(-10),
             std::f64::consts::PI,
             f64::MAX / 2.0,
             1e-300,
+            2.2250738585072014e-308,
         ] {
             let text = format!("{}/", format_float(value));
+            assert!(
+                text.bytes().all(|b| matches!(
+                    b,
+                    b'0'..=b'9' | b'A'..=b'T' | b'.' | b'+' | b'-' | b'/'
+                )),
+                "invalid base-30 char in {text} for {value}"
+            );
             let mut r = PorReader {
                 data: text.as_bytes(),
                 pos: 0,

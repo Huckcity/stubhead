@@ -138,10 +138,12 @@ pub fn run(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             }
             "MISSING" => {
                 while !cur.at_end() && !cur.peek_punct('/') {
-                    if let Some(w) = cur.word()
-                        && w.eq_ignore_ascii_case("INCLUDE")
-                    {
-                        include_missing = true;
+                    if let Some(w) = cur.word() {
+                        if w.eq_ignore_ascii_case("INCLUDE") {
+                            include_missing = true;
+                        }
+                    } else {
+                        cur.next();
                     }
                 }
             }

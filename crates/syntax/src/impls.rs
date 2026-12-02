@@ -1760,9 +1760,11 @@ impl<'a> Runtime<'a> {
         let mut targets: Option<Vec<String>> = None;
         if cur.match_id("INTO") {
             let mut list = Vec::new();
-            while !cur.at_end() {
+            while !cur.at_end() && !cur.peek_punct('/') {
                 if let Some(w) = cur.word() {
                     list.push(w.to_string());
+                } else {
+                    cur.next();
                 }
             }
             targets = Some(list);
@@ -2448,6 +2450,8 @@ impl<'a> Runtime<'a> {
                             continue;
                         }
                         new_names.push(w.to_string());
+                    } else {
+                        cur.next();
                     }
                 }
                 cur.match_punct(')');

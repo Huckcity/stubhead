@@ -287,6 +287,28 @@ def run_suite(json_out: str | None) -> int:
                 f"xlsx={st_xlsx}({len(raw_xlsx)}B) spv={st_spv}({len(raw_spv)}B)",
             )
 
+            st_pdf, hdrs_pdf, raw_pdf = http_req(
+                port,
+                "POST",
+                "/api/export",
+                body=json.dumps(
+                    {
+                        "datasetId": demo_id,
+                        "syntax": "DESCRIPTIVES VARIABLES=age.",
+                        "format": "pdf",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            judge.check(
+                "export_pdf",
+                st_pdf == 200
+                and raw_pdf.startswith(b"%PDF-1.4")
+                and "application/pdf" in hdrs_pdf.get("content-type", "")
+                and "attachment" in hdrs_pdf.get("content-disposition", ""),
+                f"pdf={st_pdf}({len(raw_pdf)}B)",
+            )
+
             # 2. Upload real .sav + /api/run without licence -> 402 LICENCE_REQUIRED
             mp_body, mp_ct = encode_multipart({}, {"file": ("uploaded-survey.sav", sav_bytes, "application/octet-stream")})
             st, _, uploaded = http_req(port, "POST", "/api/inspect", body=mp_body, headers={"Content-Type": mp_ct})
@@ -775,13 +797,14 @@ def run_suite(json_out: str | None) -> int:
             cmp_lower = cmp_html.lower()
             required_scoreboard_tokens = [
                 "186",
-                "188",
+                "216",
                 "373",
-                "50.4%",
-                "1,252",
-                "24",
+                "57.9%",
+                "1,657",
+                "35",
                 "62",
-                "90",
+                "117",
+                "37",
                 "65,172",
                 "bench/scoreboard.py",
                 "github.com/Huckcity/stubhead",

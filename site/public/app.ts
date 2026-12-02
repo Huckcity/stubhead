@@ -26,6 +26,7 @@ const downloadCsvButton = byId("download-csv");
 const downloadHtmlButton = byId("download-html");
 const downloadXlsxButton = byId("download-xlsx");
 const downloadSpvButton = byId("download-spv");
+const downloadPdfButton = byId("download-pdf");
 
 const accountSignedOut = byId("account-signed-out");
 const accountSignedIn = byId("account-signed-in");
@@ -135,6 +136,7 @@ function setOutputActionsEnabled(enabled) {
   downloadHtmlButton.disabled = !enabled;
   downloadXlsxButton.disabled = !enabled || !activeDataset;
   downloadSpvButton.disabled = !enabled || !activeDataset;
+  downloadPdfButton.disabled = !enabled || !activeDataset;
   tabFormatted.disabled = !enabled;
   tabCsv.disabled = !enabled || !outputCsv;
 }
@@ -985,5 +987,6 @@ downloadCsvButton.addEventListener("click", () => {
 downloadHtmlButton.addEventListener("click", downloadHtml);
 downloadXlsxButton.addEventListener("click", () => downloadBinaryExport("xlsx", downloadXlsxButton));
 downloadSpvButton.addEventListener("click", () => downloadBinaryExport("spv", downloadSpvButton));
+downloadPdfButton.addEventListener("click", () => downloadBinaryExport("pdf", downloadPdfButton));
 
 void refreshAccount();

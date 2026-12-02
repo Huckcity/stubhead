@@ -131,7 +131,7 @@
                 <li><strong>Legacy point-and-click GUI dialogs:</strong> analysts who never touch <code>.sps</code> syntax and rely on decades of desktop menu wizards and interactive chart editing will still prefer the IBM desktop client.</li>
                 <li><strong>Specialized add-on modules:</strong> Stubhead does not include IBM AMOS (structural equation modelling), Exact Tests, Neural Networks, Forecasting, or specialized niche add-ons.</li>
                 <li><strong>Long-tail legacy macros &amp; scripting:</strong> decades-old SPSS macro libraries, Sax Basic scripts, and GUI-embedded Python/R extensions that manipulate desktop Viewer windows remain IBM-only.</li>
-                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 188 / 373 tests (50.4%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
+                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 216 / 373 tests (57.9%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
               </ul>
             </article>
           </div>
@@ -168,22 +168,22 @@
                   <tr>
                     <th scope="row"><code>pspp-conformance</code></th>
                     <td>GNU PSPP Autotest suite</td>
-                    <td class="num">188</td>
+                    <td class="num">216</td>
                     <td class="num">373</td>
-                    <td class="num"><strong>50.4%</strong></td>
+                    <td class="num"><strong>57.9%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>stats-scipy</code></th>
-                    <td>Statistical procedures verified against <code>SciPy</code> &amp; <code>statsmodels</code></td>
-                    <td class="num">1,252</td>
-                    <td class="num">1,252</td>
+                    <td>18 statistical procedures verified against <code>SciPy</code>, <code>statsmodels</code> &amp; <code>lifelines</code></td>
+                    <td class="num">1,657</td>
+                    <td class="num">1,657</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>ctables-banner</code></th>
                     <td><code>CTABLES</code> &amp; <code>MRSETS</code> banner &amp; significance tests</td>
-                    <td class="num">24</td>
-                    <td class="num">24</td>
+                    <td class="num">35</td>
+                    <td class="num">35</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
@@ -195,9 +195,16 @@
                   </tr>
                   <tr>
                     <th scope="row"><code>charts-svg-spv</code></th>
-                    <td>SVG &amp; <code>.spv</code> chart rendering checks</td>
-                    <td class="num">90</td>
-                    <td class="num">90</td>
+                    <td>SVG, <code>.spv</code> &amp; <code>.xlsx</code> chart checks (Bar, Line, Histogram, Scatter, Boxplot, Q-Q)</td>
+                    <td class="num">117</td>
+                    <td class="num">117</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>pdf-report</code></th>
+                    <td>Pure-Rust PDF 1.4 reports &amp; vector charts validated with <code>pypdf</code></td>
+                    <td class="num">37</td>
+                    <td class="num">37</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>

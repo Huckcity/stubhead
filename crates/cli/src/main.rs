@@ -21,7 +21,7 @@ fn main() -> ExitCode {
         }
         Some("help") | Some("--help") | None => {
             println!(
-                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps> [--csv|--html|--xlsx out.xlsx|--spv out.spv]\n  stubhead spv <file.spv>       render an output file as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
+                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps> [--csv|--html|--xlsx out.xlsx|--spv out.spv|--pdf out.pdf]\n  stubhead spv <file.spv>       render an output file as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -134,6 +134,7 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
             "--html" => format = "html".into(),
             "--xlsx" => format = "xlsx".into(),
             "--spv" => format = "spv".into(),
+            "--pdf" => format = "pdf".into(),
             "--data" => {
                 data = Some(
                     args.get(i + 1)
@@ -142,7 +143,10 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
                 );
                 i += 1;
             }
-            other if (format == "xlsx" || format == "spv") && out_path.is_none() => {
+            other
+                if (format == "xlsx" || format == "spv" || format == "pdf")
+                    && out_path.is_none() =>
+            {
                 out_path = Some(other.to_string());
             }
             other => anyhow::bail!("unknown run option {other}"),
@@ -174,6 +178,10 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         "spv" => {
             let out = out_path.ok_or_else(|| anyhow::anyhow!("--spv needs a path"))?;
             stubhead_output::write_spv_file(out, &doc)?;
+        }
+        "pdf" => {
+            let out = out_path.ok_or_else(|| anyhow::anyhow!("--pdf needs a path"))?;
+            stubhead_output::write_pdf_file(out, &doc)?;
         }
         _ => unreachable!(),
     }

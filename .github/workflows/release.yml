@@ -122,7 +122,7 @@ jobs:
 
       - name: Sign Windows CLI binary (Azure Trusted Signing)
         if: runner.os == 'Windows' && steps.win-sign-check.outputs.enabled == 'true'
-        uses: azure/trusted-signing-action@v0.5.8
+        uses: azure/trusted-signing-action@v0.5.11
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -131,7 +131,7 @@ jobs:
           trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
           files-folder: target/${{ matrix.target }}/release
-          files-folder-filter: stubhead.exe
+          files-folder-filter: exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -281,7 +281,7 @@ jobs:
 
       - name: Sign Windows Desktop installers (Azure Trusted Signing)
         if: matrix.platform == 'windows' && steps.win-desktop-sign-check.outputs.enabled == 'true'
-        uses: azure/trusted-signing-action@v0.5.8
+        uses: azure/trusted-signing-action@v0.5.11
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}

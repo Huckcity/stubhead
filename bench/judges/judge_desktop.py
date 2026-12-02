@@ -285,7 +285,7 @@ def verify_release_workflow() -> None:
                 "vars.TRUSTED_SIGNING_ACCOUNT",
                 "vars.TRUSTED_SIGNING_ENDPOINT",
                 "vars.TRUSTED_SIGNING_PROFILE",
-                "azure/trusted-signing-action@v0.5.8",
+                "azure/trusted-signing-action@v0.5.11",
                 "Get-AuthenticodeSignature",
             )
         ),

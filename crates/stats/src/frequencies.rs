@@ -389,28 +389,52 @@ fn build(
             push_stat("Variance", &|i| all_moments[i].variance());
         }
         if stats.kurtosis {
-            push_stat("Kurtosis", &|i| all_moments[i].kurtosis());
+            push_stat("Kurtosis", &|i| all_moments[i].kurtosis_unbiased());
         }
         if stats.se_kurt {
             push_stat("S.E. Kurt", &|i| all_moments[i].se_kurtosis());
         }
         if stats.skewness {
-            push_stat("Skewness", &|i| all_moments[i].skewness());
+            push_stat("Skewness", &|i| all_moments[i].skewness_unbiased());
         }
         if stats.se_skew {
             push_stat("S.E. Skew", &|i| all_moments[i].se_skewness());
         }
         if stats.range {
-            push_stat("Range", &|i| all_moments[i].range());
+            push_stat("Range", &|i| {
+                if all_moments[i].n() > 0.0 {
+                    all_moments[i].range()
+                } else {
+                    f64::NAN
+                }
+            });
         }
         if stats.min {
-            push_stat("Minimum", &|i| all_moments[i].min);
+            push_stat("Minimum", &|i| {
+                if all_moments[i].n() > 0.0 {
+                    all_moments[i].min
+                } else {
+                    f64::NAN
+                }
+            });
         }
         if stats.max {
-            push_stat("Maximum", &|i| all_moments[i].max);
+            push_stat("Maximum", &|i| {
+                if all_moments[i].n() > 0.0 {
+                    all_moments[i].max
+                } else {
+                    f64::NAN
+                }
+            });
         }
         if stats.sum {
-            push_stat("Sum", &|i| all_moments[i].sum());
+            push_stat("Sum", &|i| {
+                if all_moments[i].n() > 0.0 {
+                    all_moments[i].sum()
+                } else {
+                    f64::NAN
+                }
+            });
         }
         for (pi, &p) in percentiles.iter().enumerate() {
             let mut row = vec![

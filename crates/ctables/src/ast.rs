@@ -77,6 +77,9 @@ impl StatSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatKind {
     Count,
+    UnweightedCount,
+    WeightedCount,
+    EffectiveBase,
     Responses,
     ColPct,
     RowPct,
@@ -132,6 +135,9 @@ impl StatKind {
     pub fn default_label(self) -> String {
         match self {
             StatKind::Count => "Count".to_string(),
+            StatKind::UnweightedCount => "Unweighted Count".to_string(),
+            StatKind::WeightedCount => "Weighted Count".to_string(),
+            StatKind::EffectiveBase => "Effective Base".to_string(),
             StatKind::Responses => "Responses".to_string(),
             StatKind::ColPct => "Column %".to_string(),
             StatKind::RowPct => "Row %".to_string(),
@@ -157,13 +163,17 @@ impl StatKind {
 
     pub fn default_format(self) -> CellFormat {
         match self {
-            StatKind::Count | StatKind::Responses | StatKind::ValidN | StatKind::TotalN => {
-                CellFormat {
-                    kind: FormatKind::F,
-                    width: 8,
-                    decimals: 0,
-                }
-            }
+            StatKind::Count
+            | StatKind::UnweightedCount
+            | StatKind::WeightedCount
+            | StatKind::EffectiveBase
+            | StatKind::Responses
+            | StatKind::ValidN
+            | StatKind::TotalN => CellFormat {
+                kind: FormatKind::F,
+                width: 8,
+                decimals: 0,
+            },
             StatKind::ColPct
             | StatKind::RowPct
             | StatKind::TablePct
@@ -410,6 +420,8 @@ pub struct CompareTestSpec {
     pub alpha: f64,
     pub adjust: CompareAdjust,
     pub merge: bool,
+    pub apa: bool,
+    pub min_base: f64,
 }
 
 impl Default for CompareTestSpec {
@@ -419,6 +431,8 @@ impl Default for CompareTestSpec {
             alpha: 0.05,
             adjust: CompareAdjust::Bonferroni,
             merge: false,
+            apa: false,
+            min_base: 0.0,
         }
     }
 }

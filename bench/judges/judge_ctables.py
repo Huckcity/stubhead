@@ -87,6 +87,21 @@ def run_sps(sps_text: str, tmp: Path):
     return parse_tables(proc.stdout), proc.stdout
 
 
+def run_sps_html(sps_text: str, tmp: Path) -> str:
+    sps_path = tmp / "run_html.sps"
+    sps_path.write_text(sps_text)
+    proc = subprocess.run(
+        [BIN, "run", str(sps_path), "--html"],
+        cwd=tmp,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"stubhead --html failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
 def write_sav(df: pd.DataFrame, path: Path, weight: str = None, **kwargs):
     pyreadstat.write_sav(df, str(path), **kwargs)
     if weight is not None:
@@ -1258,6 +1273,327 @@ def build_cases(df: pd.DataFrame, sav_path: Path, sav_wt_path: Path):
             assert approx_eq(r_reg[ci_ctot], base_n, 1e-6)
 
     add("35_mrset_string_mdgroup_and_columns", c35)
+
+    # 36. Stacked multi-banner COMPARETEST TYPE=PROP (region + gender, separate comparison table + footnotes)
+    def c36(tmp):
+        sps = (
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES /TABLE q_rec [COUNT F8.0, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE.\n"
+        )
+        tables, _ = run_sps(sps, tmp)
+        html = run_sps_html(sps, tmp)
+        assert len(tables) == 2, f"expected main + comparison table, got {len(tables)}"
+        comp = tables[1]
+        assert comp["title"] == "Comparisons of Column Proportions"
+
+        def sig_pair(c1, n1, c2, n2, alpha=0.05):
+            p1, p2 = c1 / n1, c2 / n2
+            pp = (c1 + c2) / (n1 + n2)
+            se = math.sqrt(pp * (1.0 - pp) * (1.0 / n1 + 1.0 / n2))
+            z = (p1 - p2) / se
+            pval = 2.0 * float(st.norm.sf(abs(z)))
+            return (p1 > p2) and (pval < alpha)
+
+        # Group 1: region (North=A, South=B)
+        ci_rn = col_idx_matching(comp["header"], "North", "(A)")
+        ci_rs = col_idx_matching(comp["header"], "South", "(B)")
+        # Group 2: gender (Male=A, Female=B)
+        ci_gm = col_idx_matching(comp["header"], "Male", "(A)")
+        ci_gf = col_idx_matching(comp["header"], "Female", "(B)")
+
+        ct_r = pd.crosstab(df["q_rec"], df["region"])
+        ct_g = pd.crosstab(df["q_rec"], df["gender"])
+        n_n, n_s = float(ct_r["North"].sum()), float(ct_r["South"].sum())
+        n_m, n_f = float(ct_g[1.0].sum()), float(ct_g[2.0].sum())
+
+        for code, lbl in [(1.0, "Yes"), (2.0, "No")]:
+            row = find_row_by_cat(comp["rows"], lbl)
+            cn, cs = float(ct_r.loc[code, "North"]), float(ct_r.loc[code, "South"])
+            cm, cf = float(ct_g.loc[code, 1.0]), float(ct_g.loc[code, 2.0])
+            assert row[ci_rn] == ("B" if sig_pair(cn, n_n, cs, n_s) else "")
+            assert row[ci_rs] == ("A" if sig_pair(cs, n_s, cn, n_n) else "")
+            assert row[ci_gm] == ("B" if sig_pair(cm, n_m, cf, n_f) else "")
+            assert row[ci_gf] == ("A" if sig_pair(cf, n_f, cm, n_m) else "")
+        assert "Comparison groups:" in html, "expected multi-banner Comparison groups footnote"
+        assert "Group 1:" in html and "Group 2:" in html, "expected Group 1 and Group 2 in footnote"
+
+    add("36_stacked_banner_comparetest_prop_separate", c36)
+
+    # 37. Stacked multi-banner COMPARETEST APA=YES (merged into Column % cells, headers (A)/(B), footnotes)
+    def c37(tmp):
+        sps = (
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES /TABLE q_rec [COUNT F8.0, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE APA=YES.\n"
+        )
+        tables, _ = run_sps(sps, tmp)
+        html = run_sps_html(sps, tmp)
+        assert len(tables) == 1, f"APA=YES should merge into main table, got {len(tables)}"
+        t = tables[0]
+        # Verify column letter headers (A), (B) on BOTH stacked banners
+        ci_rn_cnt = col_idx_matching(t["header"], "North", "(A)", "Count")
+        ci_rn_pct = col_idx_matching(t["header"], "North", "(A)", "Column %")
+        ci_rs_pct = col_idx_matching(t["header"], "South", "(B)", "Column %")
+        ci_gm_pct = col_idx_matching(t["header"], "Male", "(A)", "Column %")
+        ci_gf_pct = col_idx_matching(t["header"], "Female", "(B)", "Column %")
+
+        ct_r = pd.crosstab(df["q_rec"], df["region"])
+        ct_g = pd.crosstab(df["q_rec"], df["gender"])
+        n_n, n_s = float(ct_r["North"].sum()), float(ct_r["South"].sum())
+        n_m, n_f = float(ct_g[1.0].sum()), float(ct_g[2.0].sum())
+
+        def sig_pair(c1, n1, c2, n2):
+            p1, p2 = c1 / n1, c2 / n2
+            pp = (c1 + c2) / (n1 + n2)
+            se = math.sqrt(pp * (1.0 - pp) * (1.0 / n1 + 1.0 / n2))
+            z = (p1 - p2) / se
+            return (p1 > p2) and (2.0 * float(st.norm.sf(abs(z))) < 0.05)
+
+        row_yes = find_row_by_cat(t["rows"], "Yes")
+        # Count column must NOT carry significance letters; letters attach to Column %
+        assert "B" not in row_yes[ci_rn_cnt] and "A" not in row_yes[ci_rn_cnt]
+        cn, cs = float(ct_r.loc[1.0, "North"]), float(ct_r.loc[1.0, "South"])
+        cm, cf = float(ct_g.loc[1.0, 1.0]), float(ct_g.loc[1.0, 2.0])
+        assert ("B" in row_yes[ci_rn_pct]) == sig_pair(cn, n_n, cs, n_s)
+        assert ("A" in row_yes[ci_rs_pct]) == sig_pair(cs, n_s, cn, n_n)
+        assert ("B" in row_yes[ci_gm_pct]) == sig_pair(cm, n_m, cf, n_f)
+        assert ("A" in row_yes[ci_gf_pct]) == sig_pair(cf, n_f, cm, n_m)
+        assert "sh-footnotes" in html and "Comparison groups:" in html
+
+    add("37_stacked_banner_comparetest_prop_merged_apa", c37)
+
+    # 38. Stacked multi-banner COMPARETEST TYPE=MEAN ADJUST=BONFERRONI MERGE=YES
+    def c38(tmp):
+        sps = (
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES /TABLE spend [COUNT F8.0, MEAN F8.2] BY region + age\n"
+            "  /COMPARETEST TYPE=MEAN ALPHA=0.05 ADJUST=BONFERRONI MERGE=YES.\n"
+        )
+        tables, _ = run_sps(sps, tmp)
+        html = run_sps_html(sps, tmp)
+        assert len(tables) == 1
+        t = tables[0]
+        # region: North (A), South (B) -> 1 pair (alpha=0.05)
+        # age: 18-34 (A), 35-54 (B), 55+ (C) -> 3 pairs (alpha=0.05/3)
+        ci_age = [
+            col_idx_matching(t["header"], "18-34", "(A)", "Mean"),
+            col_idx_matching(t["header"], "35-54", "(B)", "Mean"),
+            col_idx_matching(t["header"], "55+", "(C)", "Mean"),
+        ]
+        ci_age_cnt = col_idx_matching(t["header"], "18-34", "(A)", "Count")
+        row = t["rows"][0]
+        # Count must not have sig letters; Mean gets sig letters
+        assert not any(ch in row[ci_age_cnt] for ch in "ABC")
+        age_vals = [df.loc[df["age"] == lv, "spend"].dropna().to_numpy() for lv in [1.0, 2.0, 3.0]]
+        letters = ["A", "B", "C"]
+        for i in range(3):
+            expected_beaten = []
+            for j in range(3):
+                if i == j:
+                    continue
+                if age_vals[i].mean() > age_vals[j].mean():
+                    _, pval = st.ttest_ind(age_vals[i], age_vals[j], equal_var=False)
+                    if float(pval) < 0.05 / 3.0:
+                        expected_beaten.append(letters[j])
+            got_cell = row[ci_age[i]]
+            exp_num = f"{age_vals[i].mean():.2f}"
+            assert got_cell.startswith(exp_num), f"age {i}: got {got_cell!r} exp prefix {exp_num!r}"
+            got_letters = got_cell[len(exp_num):].strip()
+            assert got_letters == " ".join(expected_beaten), (
+                f"age {i}: got letters {got_letters!r} exp {' '.join(expected_beaten)!r}"
+            )
+        assert "Bonferroni" in html and "Comparison groups:" in html
+
+    add("38_stacked_banner_comparetest_mean_bonferroni", c38)
+
+    # 39. Stacked banner COMPARETEST with TOTAL=YES (Total column gets NO letter)
+    def c39(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES /TABLE q_rec [COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /CATEGORIES VARIABLES=region TOTAL=YES\n"
+            "  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE MERGE=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        ci_tot = col_idx_matching(t["header"], "Region: Total")
+        assert "(" not in t["header"][ci_tot], f"Total column must not get letter: {t['header'][ci_tot]!r}"
+        # Region concrete cols still get (A), (B) and Gender gets (A), (B)
+        col_idx_matching(t["header"], "North", "(A)")
+        col_idx_matching(t["header"], "South", "(B)")
+        col_idx_matching(t["header"], "Male", "(A)")
+        col_idx_matching(t["header"], "Female", "(B)")
+
+    add("39_stacked_banner_comparetest_total_excluded", c39)
+
+    # 40. Weighted banner with UNWEIGHTED COUNT + WEIGHTED COUNT side-by-side + Total base row
+    def c40(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /TABLE q_sat [UNWEIGHTED COUNT F8.0, WEIGHTED COUNT F8.1, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /CATEGORIES VARIABLES=q_sat TOTAL=YES POSITION=BEFORE.\n",
+            tmp,
+        )
+        t = tables[0]
+        r_tot = find_row_by_cat(t["rows"], "Total")
+        pos_w = df["wt"] > 0
+        # Check North, South, Male, Female base rows and category rows
+        for label, mask in [
+            ("North", df["region"] == "North"),
+            ("South", df["region"] == "South"),
+            ("Male", df["gender"] == 1.0),
+            ("Female", df["gender"] == 2.0),
+        ]:
+            sub = df[pos_w & mask & df["q_sat"].notna()]
+            ci_u = col_idx_matching(t["header"], label, "Unweighted Count")
+            ci_w = col_idx_matching(t["header"], label, "Weighted Count")
+            ci_p = col_idx_matching(t["header"], label, "Column %")
+            unw_tot = float(len(sub))
+            wt_tot = float(sub["wt"].sum())
+            assert approx_eq(r_tot[ci_u], unw_tot, 1e-6), f"{label} unw total: {r_tot[ci_u]} vs {unw_tot}"
+            assert approx_eq(r_tot[ci_w], wt_tot, 0.15), f"{label} wt total: {r_tot[ci_w]} vs {wt_tot}"
+            assert approx_eq(r_tot[ci_p], 100.0, 0.15)
+            for code, cat_lbl in [(1.0, "Very Dissatisfied"), (5.0, "Very Satisfied")]:
+                r_cat = find_row_by_cat(t["rows"], cat_lbl)
+                sub_c = sub[sub["q_sat"] == code]
+                assert approx_eq(r_cat[ci_u], float(len(sub_c)), 1e-6)
+                assert approx_eq(r_cat[ci_w], float(sub_c["wt"].sum()), 0.15)
+                assert approx_eq(r_cat[ci_p], 100.0 * float(sub_c["wt"].sum()) / wt_tot, 0.15)
+
+    add("40_weighted_unweighted_count_side_by_side", c40)
+
+    # 41. Row-stats weighted banner with UNWEIGHTED COUNT, WEIGHTED COUNT, EFFECTIVE BASE base rows
+    def c41(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /SLABELS POSITION=ROW\n"
+            "  /TABLE q_rec [UNWEIGHTED COUNT F8.0, WEIGHTED COUNT F8.1, EFFECTIVE BASE F8.1, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /CATEGORIES VARIABLES=q_rec TOTAL=YES POSITION=BEFORE.\n",
+            tmp,
+        )
+        t = tables[0]
+        # First 4 rows belong to Total (Unweighted Count, Weighted Count, Effective Base, Column %)
+        assert t["rows"][0][1] == "Total"
+        assert t["rows"][0][2] == "Unweighted Count"
+        assert t["rows"][1][2] == "Weighted Count"
+        assert t["rows"][2][2] == "Effective Base"
+        assert t["rows"][3][2] == "Column %"
+        pos_w = df["wt"] > 0
+        for label, mask in [
+            ("North", df["region"] == "North"),
+            ("South", df["region"] == "South"),
+            ("Male", df["gender"] == 1.0),
+            ("Female", df["gender"] == 2.0),
+        ]:
+            sub = df[pos_w & mask & df["q_rec"].notna()]
+            ws = sub["wt"].to_numpy(dtype=float)
+            eff = (ws.sum() ** 2) / float(np.sum(ws**2))
+            ci = col_idx_matching(t["header"], label)
+            assert approx_eq(t["rows"][0][ci], float(len(sub)), 1e-6)
+            assert approx_eq(t["rows"][1][ci], float(ws.sum()), 0.15)
+            assert approx_eq(t["rows"][2][ci], eff, 0.15)
+            assert approx_eq(t["rows"][3][ci], 100.0, 0.15)
+
+    add("41_weighted_base_rows_unweighted_weighted_effbase", c41)
+
+    # 42. Scale variable UCOUNT, WCOUNT, EFFBASE + COMPARETEST MINBASE suppression
+    def c42(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /TABLE spend [UCOUNT F8.0, WCOUNT F8.1, EFFBASE F8.1, MEAN F8.2] BY region + gender\n"
+            "  /COMPARETEST TYPE=MEAN ALPHA=0.05 ADJUST=NONE MINBASE=5000 MERGE=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        row = t["rows"][0]
+        pos_w = df["wt"] > 0
+        for label, mask in [("North", df["region"] == "North"), ("Male", df["gender"] == 1.0)]:
+            sub = df[pos_w & mask & df["spend"].notna()]
+            ws = sub["wt"].to_numpy(dtype=float)
+            xs = sub["spend"].to_numpy(dtype=float)
+            eff = (ws.sum() ** 2) / float(np.sum(ws**2))
+            wmean = float(np.sum(ws * xs) / ws.sum())
+            ci_u = col_idx_matching(t["header"], label, "Unweighted Count")
+            ci_w = col_idx_matching(t["header"], label, "Weighted Count")
+            ci_e = col_idx_matching(t["header"], label, "Effective Base")
+            ci_m = col_idx_matching(t["header"], label, "Mean")
+            assert approx_eq(row[ci_u], float(len(sub)), 1e-6)
+            assert approx_eq(row[ci_w], float(ws.sum()), 0.15)
+            assert approx_eq(row[ci_e], eff, 0.15)
+            # MINBASE=5000 suppresses all sig letters since bases < 5000
+            assert not any(ch in row[ci_m] for ch in "AB"), f"MINBASE=5000 should suppress letters: {row[ci_m]!r}"
+            assert approx_eq(row[ci_m], wmean, 0.02)
+
+    add("42_scale_ucount_wcount_effbase_minbase", c42)
+
+    # 43. Weighted MRSET MDGROUP across stacked banner with UNWEIGHTED COUNT + WEIGHTED COUNT + COMPARETEST
+    def c43(tmp):
+        sps = (
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [UNWEIGHTED COUNT F8.0, WEIGHTED COUNT F8.1, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /CATEGORIES VARIABLES=$brands TOTAL=YES POSITION=BEFORE\n"
+            "  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE MERGE=YES.\n"
+        )
+        tables, _ = run_sps(sps, tmp)
+        html = run_sps_html(sps, tmp)
+        assert len(tables) == 1
+        t = tables[0]
+        r_tot = find_row_by_cat(t["rows"], "Total")
+        pos_w = df["wt"] > 0
+        for label, mask in [
+            ("North", df["region"] == "North"),
+            ("South", df["region"] == "South"),
+            ("Male", df["gender"] == 1.0),
+            ("Female", df["gender"] == 2.0),
+        ]:
+            sub = df[pos_w & mask]
+            any_aw = (sub[aw_vars].to_numpy() == 1.0).any(axis=1)
+            unw_base = float(any_aw.sum())
+            wt_base = float(sub.loc[any_aw, "wt"].sum())
+            ci_u = col_idx_matching(t["header"], label, "Unweighted Count")
+            ci_w = col_idx_matching(t["header"], label, "Weighted Count")
+            assert approx_eq(r_tot[ci_u], unw_base, 1e-6)
+            assert approx_eq(r_tot[ci_w], wt_base, 0.15)
+        assert "Comparison groups:" in html
+
+    add("43_weighted_mrset_stacked_banner_comparetest", c43)
+
+    # 44. Weighted PCOMPUTE Top-2-Box net row with UNWEIGHTED COUNT + WEIGHTED COUNT + COLPCT across stacked banner
+    def c44(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /PCOMPUTE &t2b = EXPR([4] + [5])\n"
+            "  /PPROPERTIES &t2b LABEL='Top 2 Box' FORMAT=COUNT F8.0 COLPCT.COUNT PCT40.1\n"
+            "  /TABLE q_sat [UNWEIGHTED COUNT F8.0, WEIGHTED COUNT F8.1, COLPCT.COUNT PCT40.1] BY region + gender\n"
+            "  /CATEGORIES VARIABLES=q_sat [1, 2, 3, 4, 5, &t2b] TOTAL=YES POSITION=BEFORE.\n",
+            tmp,
+        )
+        t = tables[0]
+        r_t2b = find_row_by_cat(t["rows"], "Top 2 Box")
+        pos_w = df["wt"] > 0
+        for label, mask in [
+            ("North", df["region"] == "North"),
+            ("South", df["region"] == "South"),
+            ("Male", df["gender"] == 1.0),
+            ("Female", df["gender"] == 2.0),
+        ]:
+            sub = df[pos_w & mask & df["q_sat"].notna()]
+            sub_t2b = sub[sub["q_sat"].isin([4.0, 5.0])]
+            ci_u = col_idx_matching(t["header"], label, "Unweighted Count")
+            ci_w = col_idx_matching(t["header"], label, "Weighted Count")
+            ci_p = col_idx_matching(t["header"], label, "Column %")
+            assert approx_eq(r_t2b[ci_u], float(len(sub_t2b)), 1e-6)
+            assert approx_eq(r_t2b[ci_w], float(sub_t2b["wt"].sum()), 0.15)
+            assert approx_eq(r_t2b[ci_p], 100.0 * float(sub_t2b["wt"].sum()) / float(sub["wt"].sum()), 0.15)
+
+    add("44_weighted_pcompute_t2b_unweighted_weighted_banner", c44)
 
     return cases
 

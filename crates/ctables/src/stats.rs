@@ -62,6 +62,8 @@ pub fn is_valid_case(
 #[derive(Clone, Debug, Default)]
 pub struct WeightedStats {
     pub sw: f64,
+    pub sw2: f64,
+    pub unweighted_n: f64,
     pub total_w: f64,
     swx: f64,
     min: f64,
@@ -73,6 +75,8 @@ impl WeightedStats {
     pub fn new() -> Self {
         WeightedStats {
             sw: 0.0,
+            sw2: 0.0,
+            unweighted_n: 0.0,
             total_w: 0.0,
             swx: 0.0,
             min: f64::INFINITY,
@@ -96,6 +100,8 @@ impl WeightedStats {
             return;
         }
         self.sw += weight;
+        self.sw2 += weight * weight;
+        self.unweighted_n += 1.0;
         self.swx += weight * value;
         if value < self.min {
             self.min = value;
@@ -108,6 +114,18 @@ impl WeightedStats {
 
     pub fn valid_n(&self) -> f64 {
         self.sw
+    }
+
+    pub fn unweighted_valid_n(&self) -> f64 {
+        self.unweighted_n
+    }
+
+    pub fn effective_base(&self) -> f64 {
+        if self.sw2 > 0.0 {
+            (self.sw * self.sw) / self.sw2
+        } else {
+            0.0
+        }
     }
 
     pub fn total_n(&self) -> f64 {

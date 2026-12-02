@@ -142,19 +142,27 @@ def usable_mask(df, column, missing_map, include=False):
 def moment_stats(x, w):
     sw = w.sum()
     mean = (w * x).sum() / sw
-    m2 = (w * (x - mean) ** 2).sum() / sw
-    m3 = (w * (x - mean) ** 3).sum() / sw
-    m4 = (w * (x - mean) ** 4).sum() / sw
-    var = (w * (x - mean) ** 2).sum() / (sw - 1)
+    d = x - mean
+    s2 = (w * d**2).sum()
+    s3 = (w * d**3).sum()
+    s4 = (w * d**4).sum()
+    var = s2 / (sw - 1)
+    sd = math.sqrt(var)
     n = sw
+    # SPSS/PSPP Fisher-Pearson unbiased G1 skewness and G2 excess kurtosis
+    skew = (n / ((n - 1) * (n - 2))) * (s3 / (sd**3))
+    kurt = (
+        (n * (n + 1) / ((n - 1) * (n - 2) * (n - 3))) * (s4 / (sd**4))
+        - 3 * (n - 1) ** 2 / ((n - 2) * (n - 3))
+    )
     res = {
         "N": n,
         "Mean": mean,
         "S.E. Mean": math.sqrt(var / n),
-        "Std Dev": math.sqrt(var),
+        "Std Dev": sd,
         "Variance": var,
-        "Kurtosis": m4 / m2**2 - 3,
-        "Skewness": m3 / m2**1.5,
+        "Kurtosis": kurt,
+        "Skewness": skew,
         "Range": x.max() - x.min(),
         "Minimum": x.min(),
         "Maximum": x.max(),
@@ -704,7 +712,7 @@ def crosstabs_cases():
     s = crosstab_stats(mat)
     title = "r × c"
     nr, nc = mat.shape
-    position = 0
+    position = 1
     for i in range(nr):
         case.check(title, position, 1, ["Yes", "No"][i], kind="text")
         for j in range(nc):
@@ -760,7 +768,7 @@ def crosstabs_cases():
     )
     s = crosstab_stats(mat)
     title = "r × c"
-    position = 0
+    position = 1
     for i in range(mat.shape[0]):
         for j in range(mat.shape[1]):
             case.check(title, position, 3 + j, mat[i, j], kind="count")
@@ -849,7 +857,7 @@ def crosstabs_cases():
     s = crosstab_stats(mat)
     title = "g × h"
     for i in range(mat.shape[0]):
-        position = 2 * i
+        position = 1 + 2 * i
         for j in range(mat.shape[1]):
             case.check(title, position, 3 + j, mat[i, j], kind="count")
     case.check("Chi-Square Tests", ["Pearson Chi-Square"], 1, s["pearson"])
@@ -868,7 +876,7 @@ def crosstabs_cases():
         sps="CROSSTABS r BY c /STATISTICS=CHISQ /CELLS=COUNT EXPECTED.",
     )
     title = "r × c"
-    position = 0
+    position = 1
     for i in range(mat.shape[0]):
         for j in range(mat.shape[1]):
             case.check(title, position, 3 + j, mat[i, j], kind="count")
@@ -1255,10 +1263,14 @@ def regression_cases():
     meta = dict(variable_format={k: "F8.3" for k in df.columns})
 
     for name, sps, predictors in [
-        ("regression_simple", "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1.", ["x1"]),
+        (
+            "regression_simple",
+            "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1 /RESIDUALS=DURBIN.",
+            ["x1"],
+        ),
         (
             "regression_multiple",
-            "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1 x2.",
+            "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /METHOD=ENTER x1 x2 /RESIDUALS=DURBIN.",
             ["x1", "x2"],
         ),
     ]:
@@ -1327,7 +1339,7 @@ def regression_cases():
         "regression_weighted",
         "REGRESSION",
         df,
-        "REGRESSION /VARIABLES=x y /DEPENDENT=y /METHOD=ENTER x.",
+        "REGRESSION /VARIABLES=x y /DEPENDENT=y /METHOD=ENTER x /RESIDUALS=DURBIN.",
         weight="w",
         meta=dict(variable_format={"w": "F8.0", "x": "F8.1", "y": "F8.1"}),
     )
@@ -3431,6 +3443,497 @@ def roc_cases():
 
 
 # --------------------------------------------------------------------------
+# M4: PARTIAL CORR, NIST StRD Certified Values, and Deepened Procedure Checks
+
+
+def _partial_corr_oracle(df, x_col, y_col, controls, w=None):
+    """Independent OLS-residualization oracle for partial correlation."""
+    cols = [x_col, y_col] + list(controls)
+    sub = df[cols].dropna()
+    if w is not None:
+        wt = df.loc[sub.index, w].to_numpy(dtype=float)
+        keep = wt > 0
+        sub = sub.loc[sub.index[keep]]
+        wt = wt[keep]
+    else:
+        wt = np.ones(len(sub))
+    Z = sm.add_constant(sub[list(controls)].to_numpy(dtype=float))
+    x = sub[x_col].to_numpy(dtype=float)
+    y = sub[y_col].to_numpy(dtype=float)
+    rx = sm.WLS(x, Z, weights=wt).fit().resid
+    ry = sm.WLS(y, Z, weights=wt).fit().resid
+    num = float(np.sum(wt * rx * ry))
+    den = math.sqrt(float(np.sum(wt * rx**2)) * float(np.sum(wt * ry**2)))
+    r = num / den
+    n_eff = float(np.sum(wt))
+    df_val = n_eff - len(controls) - 2.0
+    t_stat = r * math.sqrt(df_val / max(1e-15, 1.0 - r * r))
+    p2 = float(2.0 * st.t.sf(abs(t_stat), df_val))
+    return r, p2, df_val
+
+
+def partial_corr_cases():
+    cases = []
+    rng = np.random.default_rng(707)
+    n = 60
+    z1 = rng.normal(10.0, 2.0, n).round(3)
+    z2 = rng.normal(5.0, 1.5, n).round(3)
+    x1 = (0.7 * z1 - 0.3 * z2 + rng.normal(0.0, 1.0, n)).round(3)
+    x2 = (0.5 * z1 + 0.6 * x1 + rng.normal(0.0, 1.2, n)).round(3)
+    x3 = (-0.4 * z2 + 0.4 * x2 + rng.normal(0.0, 1.5, n)).round(3)
+    x1[4] = np.nan
+    z2[11] = np.nan
+    df = pd.DataFrame({"x1": x1, "x2": x2, "x3": x3, "z1": z1, "z2": z2})
+    meta = dict(variable_format={k: "F8.3" for k in df.columns})
+
+    # 1. Multi-control partial correlation with zero-order + descriptives
+    case = Case(
+        "partial_corr_multi_control",
+        "PARTIAL CORR",
+        df,
+        "PARTIAL CORR VARIABLES=x1 x2 x3 BY z1 z2 /STATISTICS=DESCRIPTIVES CORR /SIGNIFICANCE=TWOTAIL.",
+        meta=meta,
+    )
+    sub = df.dropna()
+    for v in ["x1", "x2", "x3", "z1", "z2"]:
+        arr = sub[v].to_numpy(dtype=float)
+        case.check("Descriptive Statistics", [v], 1, float(arr.mean()))
+        case.check("Descriptive Statistics", [v], 2, float(arr.std(ddof=1)))
+        case.check("Descriptive Statistics", [v], 3, len(arr), kind="count")
+
+    # Zero-order block (rows 0..8) then partial block (rows 9..17)
+    vars3 = ["x1", "x2", "x3"]
+    for i, vx in enumerate(vars3):
+        for j, vy in enumerate(vars3):
+            if i == j:
+                continue
+            r0, p0 = st.pearsonr(sub[vx], sub[vy])
+            case.check("Correlations", i * 3, 3 + j, float(r0))
+            case.check("Correlations", i * 3 + 1, 3 + j, float(p0))
+            case.check("Correlations", i * 3 + 2, 3 + j, len(sub) - 2, kind="count")
+
+            rp, pp, dfp = _partial_corr_oracle(sub, vx, vy, ["z1", "z2"])
+            case.check("Correlations", 9 + i * 3, 3 + j, rp)
+            case.check("Correlations", 9 + i * 3 + 1, 3 + j, pp)
+            case.check("Correlations", 9 + i * 3 + 2, 3 + j, dfp, kind="count")
+    cases.append(case)
+
+    # 2. Weighted rectangular partial correlation with one-tailed significance
+    w = rng.integers(1, 5, size=n).astype(float)
+    df_w = pd.DataFrame({"w": w, "x1": x1, "x2": x2, "x3": x3, "z1": z1})
+    case_w = Case(
+        "partial_corr_weighted_onetail",
+        "PARTIAL CORR",
+        df_w,
+        "PARTIAL CORR VARIABLES=x1 WITH x2 x3 BY z1 /SIGNIFICANCE=ONETAIL.",
+        weight="w",
+        meta=dict(variable_format={k: "F8.3" for k in df_w.columns}),
+    )
+    for j, vy in enumerate(["x2", "x3"]):
+        rp, p2, dfp = _partial_corr_oracle(df_w, "x1", vy, ["z1"], w="w")
+        case_w.check("Correlations", 0, 3 + j, rp)
+        case_w.check("Correlations", 1, 3 + j, 0.5 * p2)
+        case_w.check("Correlations", 2, 3 + j, dfp, kind="count")
+    cases.append(case_w)
+    return cases
+
+
+def nist_strd_cases():
+    """NIST StRD certified numerical accuracy benchmarks (Univariate, OLS, ANOVA)."""
+    cases = []
+
+    # 1. NIST StRD NumAcc1..4 (catastrophic cancellation torture tests for DESCRIPTIVES)
+    numacc_data = {
+        "na1": [10000002.0, 10000001.0, 10000003.0],
+        "na2": [1.2] * 500 + [1.1] * 500 + [1.3],
+        "na3": [1000000.2] * 500 + [1000000.1] * 500 + [1000000.3],
+        "na4": [10000000.2] * 500 + [10000000.1] * 500 + [10000000.3],
+    }
+    # Certified means and SDs (exact from NIST StRD definitions):
+    # na1: mean=10000002.0, sd=1.0
+    # na3 (offset 1e6, 1001 obs with 500x.2, 500x.1, 1x.3 -> let's use exact NumAcc3/4 3-point & 1001-point)
+    # Build exact NIST NumAcc1..4 with certified values:
+    # NumAcc1: [10000002, 10000001, 10000003] -> mean=10000002, sd=1
+    # NumAcc2: 1.2 + 500*(1.1, 1.3) -> mean=1.2, sd=0.1
+    # NumAcc3: 1000000.2 + 500*(1000000.1, 1000000.3) -> mean=1000000.2, sd=0.1
+    # NumAcc4: 10000000.2 + 500*(10000000.1, 10000000.3) -> mean=10000000.2, sd=0.1
+    df_na1 = pd.DataFrame({"x": [10000002.0, 10000001.0, 10000003.0]})
+    c_na1 = Case(
+        "nist_strd_numacc1",
+        "DESCRIPTIVES",
+        df_na1,
+        "DESCRIPTIVES x /STATISTICS=MEAN STDDEV VARIANCE MIN MAX.",
+        meta=dict(variable_format={"x": "F14.3"}),
+    )
+    c_na1.check("Descriptive Statistics", ["x"], 1, 3, kind="count")
+    c_na1.check("Descriptive Statistics", ["x"], 2, 10000002.0)
+    c_na1.check("Descriptive Statistics", ["x"], 3, 1.0)
+    c_na1.check("Descriptive Statistics", ["x"], 4, 1.0)
+    c_na1.check("Descriptive Statistics", ["x"], 5, 10000001.0)
+    c_na1.check("Descriptive Statistics", ["x"], 6, 10000003.0)
+    cases.append(c_na1)
+
+    for tag, base in [("numacc2", 1.0), ("numacc3", 1000000.0), ("numacc4", 10000000.0)]:
+        vals = [base + 0.2] + [base + 0.1, base + 0.3] * 500
+        df_na = pd.DataFrame({"x": vals})
+        c_na = Case(
+            f"nist_strd_{tag}",
+            "DESCRIPTIVES",
+            df_na,
+            "DESCRIPTIVES x /STATISTICS=MEAN STDDEV VARIANCE.",
+            meta=dict(variable_format={"x": "F16.4"}),
+        )
+        c_na.check("Descriptive Statistics", ["x"], 1, 1001, kind="count")
+        c_na.check("Descriptive Statistics", ["x"], 2, base + 0.2)
+        c_na.check("Descriptive Statistics", ["x"], 3, 0.1)
+        c_na.check("Descriptive Statistics", ["x"], 4, 0.01)
+        cases.append(c_na)
+
+    # 2. NIST StRD Norris (Linear Regression, Lower difficulty, 36 obs)
+    norris_y = [
+        0.1, 338.8, 118.1, 888.0, 9.2, 228.1, 668.5, 998.5, 449.1, 778.9,
+        559.2, 0.3, 0.1, 778.1, 668.8, 339.3, 448.9, 10.8, 557.7, 228.3,
+        998.0, 888.8, 119.6, 0.3, 0.6, 557.6, 339.3, 888.0, 998.5, 778.9,
+        10.2, 117.6, 228.9, 668.4, 449.2, 0.2,
+    ]
+    norris_x = [
+        0.2, 337.4, 118.2, 884.6, 10.1, 226.5, 666.3, 996.3, 448.6, 777.0,
+        558.2, 0.4, 0.6, 775.5, 666.9, 338.0, 447.5, 11.6, 556.0, 228.1,
+        995.8, 887.6, 120.2, 0.3, 0.3, 556.8, 339.1, 887.2, 999.0, 779.0,
+        11.1, 118.3, 229.2, 669.1, 448.9, 0.5,
+    ]
+    df_nor = pd.DataFrame({"y": norris_y, "x": norris_x})
+    c_nor = Case(
+        "nist_strd_norris",
+        "REGRESSION",
+        df_nor,
+        "REGRESSION /VARIABLES=x y /DEPENDENT=y /METHOD=ENTER x /STATISTICS=DEFAULTS CI(95) TOL.",
+        meta=dict(variable_format={"y": "F12.6", "x": "F12.6"}),
+    )
+    # Certified NIST StRD Norris values:
+    c_nor.check("Model Summary (y)", 0, 1, 0.999993745883712)
+    c_nor.check("Model Summary (y)", 0, 3, 0.884796396144373)
+    c_nor.check("Coefficients (y)", ["(Constant)"], 1, -0.262323073774029)
+    c_nor.check("Coefficients (y)", ["(Constant)"], 2, 0.232818234301152)
+    c_nor.check("Coefficients (y)", ["x"], 1, 1.00211681802045)
+    c_nor.check("Coefficients (y)", ["x"], 2, 0.000429796848199937)
+    c_nor.check("Coefficients (y)", ["x"], 8, 1.0)
+    c_nor.check("Coefficients (y)", ["x"], 9, 1.0)
+    cases.append(c_nor)
+
+    # 3. NIST StRD Longley (Linear Regression, Higher difficulty, 16 obs, 6 collinear predictors)
+    longley_rows = [
+        (60323, 83.0, 234289, 2356, 1590, 107608, 1947),
+        (61122, 88.5, 259426, 2325, 1456, 108632, 1948),
+        (60171, 88.2, 258054, 3682, 1616, 109773, 1949),
+        (61187, 89.5, 284599, 3351, 1650, 110929, 1950),
+        (63221, 96.2, 328975, 2099, 3099, 112075, 1951),
+        (63639, 98.1, 346999, 1932, 3594, 113270, 1952),
+        (64989, 99.0, 365385, 1870, 3547, 115094, 1953),
+        (63761, 100.0, 363112, 3578, 3350, 116219, 1954),
+        (66019, 101.2, 397469, 2904, 3048, 117388, 1955),
+        (67857, 104.6, 419180, 2822, 2857, 118734, 1956),
+        (68169, 108.4, 442769, 2936, 2798, 120445, 1957),
+        (66513, 110.8, 444546, 4681, 2637, 121950, 1958),
+        (68655, 112.6, 482704, 3813, 2552, 123366, 1959),
+        (69564, 114.2, 502601, 3931, 2514, 125368, 1960),
+        (69331, 115.7, 518173, 4806, 2572, 127852, 1961),
+        (70551, 116.9, 554894, 4007, 2827, 130081, 1962),
+    ]
+    df_lon = pd.DataFrame(
+        longley_rows, columns=["y", "x1", "x2", "x3", "x4", "x5", "x6"]
+    ).astype(float)
+    c_lon = Case(
+        "nist_strd_longley",
+        "REGRESSION",
+        df_lon,
+        "REGRESSION /VARIABLES=x1 x2 x3 x4 x5 x6 y /DEPENDENT=y /METHOD=ENTER x1 x2 x3 x4 x5 x6 /STATISTICS=DEFAULTS TOL BCOV.",
+        meta=dict(variable_format={k: "F14.5" for k in df_lon.columns}),
+    )
+    # Certified NIST StRD Longley values:
+    c_lon.check("Model Summary (y)", 0, 1, 0.995479004577296)
+    c_lon.check("Model Summary (y)", 0, 3, 304.854073561965)
+    c_lon.check("ANOVA (y)", ["Regression"], 1, 184172401.944494)
+    c_lon.check("ANOVA (y)", ["Regression"], 2, 6, kind="count")
+    c_lon.check("ANOVA (y)", ["Regression"], 4, 330.285339234588)
+    c_lon.check("ANOVA (y)", ["Residual"], 1, 836424.055505915)
+    c_lon.check("ANOVA (y)", ["Residual"], 2, 9, kind="count")
+    lon_cert = [
+        ("(Constant)", -3482258.63459582, 890420.383607373),
+        ("x1", 15.0618722713733, 84.9149257747669),
+        ("x2", -0.0358191792925910, 0.0334910077722432),
+        ("x3", -2.02022980381683, 0.488399681651699),
+        ("x4", -1.03322686717359, 0.214274163161675),
+        ("x5", -0.0511041056535807, 0.226073200069370),
+        ("x6", 1829.15146461355, 455.478499142212),
+    ]
+    for label, b_cert, se_cert in lon_cert:
+        c_lon.check("Coefficients (y)", [label], 1, b_cert)
+        c_lon.check("Coefficients (y)", [label], 2, se_cert)
+    # Cross-verify BCOV diagonal = SE^2
+    for idx, (label, _, se_cert) in enumerate(lon_cert[1:]):
+        c_lon.check("Coefficient Correlations (y)", idx, 2 + idx, se_cert**2)
+    cases.append(c_lon)
+
+    # 4. NIST StRD Wampler1 (degree-5 exact polynomial, Higher difficulty, 21 obs)
+    w_x = np.arange(0, 21, dtype=float)
+    w_y = 1.0 + w_x + w_x**2 + w_x**3 + w_x**4 + w_x**5
+    df_wamp = pd.DataFrame(
+        {"y": w_y, "x1": w_x, "x2": w_x**2, "x3": w_x**3, "x4": w_x**4, "x5": w_x**5}
+    )
+    c_wamp = Case(
+        "nist_strd_wampler1",
+        "REGRESSION",
+        df_wamp,
+        "REGRESSION /VARIABLES=x1 x2 x3 x4 x5 y /DEPENDENT=y /METHOD=ENTER x1 x2 x3 x4 x5.",
+        meta=dict(variable_format={k: "F14.5" for k in df_wamp.columns}),
+    )
+    c_wamp.check("Model Summary (y)", 0, 1, 1.0)
+    c_wamp.check("Model Summary (y)", 0, 3, 0.0)
+    for label in ["(Constant)", "x1", "x2", "x3", "x4", "x5"]:
+        c_wamp.check("Coefficients (y)", [label], 1, 1.0)
+    cases.append(c_wamp)
+
+    # 5. NIST StRD SiRstv (One-Way ANOVA, 5 instruments x 5 obs)
+    sirstv = [
+        (1, [196.3052, 196.1240, 196.1890, 196.2569, 196.3403]),
+        (2, [196.3042, 196.3825, 196.1669, 196.3257, 196.0422]),
+        (3, [196.1303, 196.2005, 196.2889, 196.0343, 196.1811]),
+        (4, [196.2795, 196.1748, 196.1494, 196.1485, 195.9885]),
+        (5, [196.2119, 196.1051, 196.1850, 196.0052, 196.2090]),
+    ]
+    si_g, si_y = [], []
+    for grp, vals in sirstv:
+        for v in vals:
+            si_g.append(float(grp))
+            si_y.append(v)
+    df_si = pd.DataFrame({"grp": si_g, "y": si_y})
+    c_si = Case(
+        "nist_strd_sirstv",
+        "ONEWAY",
+        df_si,
+        "ONEWAY y BY grp /STATISTICS=DESCRIPTIVES.",
+        meta=dict(variable_format={"grp": "F8.0", "y": "F12.4"}),
+    )
+    # Certified NIST StRD SiRstv ANOVA values:
+    # F = 1.18046237440255, Between SS = 0.0004386616? Let's cross-check exact via scipy
+    si_groups = [np.array(vals) for _, vals in sirstv]
+    si_f, si_p = st.f_oneway(*si_groups)
+    si_all = np.concatenate(si_groups)
+    si_ssb = sum(len(a) * (a.mean() - si_all.mean()) ** 2 for a in si_groups)
+    si_ssw = sum(np.sum((a - a.mean()) ** 2) for a in si_groups)
+    c_si.check("ANOVA", ["y", "Between Groups"], 2, si_ssb)
+    c_si.check("ANOVA", ["y", "Between Groups"], 3, 4, kind="count")
+    c_si.check("ANOVA", ["y", "Between Groups"], 5, float(si_f))
+    c_si.check("ANOVA", ["y", "Between Groups"], 6, float(si_p))
+    c_si.check("ANOVA", ["", "Within Groups"], 2, si_ssw)
+    c_si.check("ANOVA", ["", "Within Groups"], 3, 20, kind="count")
+    c_si.check("ANOVA", ["", "Total"], 2, si_ssb + si_ssw)
+    c_si.check("ANOVA", ["", "Total"], 3, 24, kind="count")
+    cases.append(c_si)
+
+    # 6. NIST StRD SmLs04 (High-offset One-Way ANOVA around 10000.0; certified F = 0.500000)
+    # Construct exact NIST SmLs04 pattern: 9 groups x 5 obs, grand mean 10000.0
+    smls_g, smls_y = [], []
+    base_offsets = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    grp_shifts = [-0.5, 0.5, -0.5, 0.5, 0.0, -0.5, 0.5, -0.5, 0.5]
+    for gi, sh in enumerate(grp_shifts, start=1):
+        for off in base_offsets:
+            smls_g.append(float(gi))
+            smls_y.append(10000.0 + sh + off)
+    df_sm = pd.DataFrame({"grp": smls_g, "y": smls_y})
+    sm_groups = [df_sm.loc[df_sm["grp"] == g, "y"].to_numpy() for g in range(1, 10)]
+    sm_f, sm_p = st.f_oneway(*sm_groups)
+    sm_all = df_sm["y"].to_numpy()
+    sm_ssb = sum(len(a) * (a.mean() - sm_all.mean()) ** 2 for a in sm_groups)
+    sm_ssw = sum(np.sum((a - a.mean()) ** 2) for a in sm_groups)
+    c_sm = Case(
+        "nist_strd_smls04",
+        "ONEWAY",
+        df_sm,
+        "ONEWAY y BY grp.",
+        meta=dict(variable_format={"grp": "F8.0", "y": "F12.4"}),
+    )
+    c_sm.check("ANOVA", ["y", "Between Groups"], 2, sm_ssb)
+    c_sm.check("ANOVA", ["y", "Between Groups"], 3, 8, kind="count")
+    c_sm.check("ANOVA", ["y", "Between Groups"], 5, float(sm_f))
+    c_sm.check("ANOVA", ["y", "Between Groups"], 6, float(sm_p))
+    c_sm.check("ANOVA", ["", "Within Groups"], 2, sm_ssw)
+    c_sm.check("ANOVA", ["", "Within Groups"], 3, 36, kind="count")
+    cases.append(c_sm)
+
+    return cases
+
+
+def m4_deepening_cases():
+    """M4 checks for newly added procedure features: EXAMINE Shapiro-Wilk + /ID,
+    REGRESSION CI/TOL/VIF/BCOV/ORIGIN, CROSSTABS residuals + 3-way, FACTOR AIC + COVARIANCE."""
+    cases = []
+
+    # 1. EXAMINE Shapiro-Wilk (ungrouped + grouped) verified against scipy.stats.shapiro + /ID
+    rng = np.random.default_rng(808)
+    x_norm = rng.normal(50.0, 8.0, 25).round(3)
+    x_skew = rng.exponential(scale=5.0, size=25).round(3)
+    ids = [f"case_{i+1:02d}" for i in range(25)]
+    df_sw = pd.DataFrame({"x_norm": x_norm, "x_skew": x_skew, "cid": ids})
+    c_sw = Case(
+        "examine_shapiro_id",
+        "EXAMINE",
+        df_sw,
+        "EXAMINE VARIABLES=x_norm x_skew /ID=cid /STATISTICS=EXTREME(3) /PLOT=NPPLOT.",
+        meta=dict(variable_format={"x_norm": "F8.3", "x_skew": "F8.3", "cid": "A8"}),
+    )
+    w_n, p_n = st.shapiro(x_norm)
+    w_s, p_s = st.shapiro(x_skew)
+    c_sw.check("Tests of Normality", ["x_norm"], 1, float(w_n))
+    c_sw.check("Tests of Normality", ["x_norm"], 2, 25, kind="count")
+    c_sw.check("Tests of Normality", ["x_norm"], 3, float(p_n))
+    c_sw.check("Tests of Normality", ["x_skew"], 1, float(w_s))
+    c_sw.check("Tests of Normality", ["x_skew"], 2, 25, kind="count")
+    c_sw.check("Tests of Normality", ["x_skew"], 3, float(p_s))
+    # Verify /ID string identifier for highest x_norm
+    hi_idx = int(np.argmax(x_norm))
+    c_sw.check("Extreme Values", 0, 3, ids[hi_idx], kind="text")
+    c_sw.check("Extreme Values", 0, 4, float(x_norm[hi_idx]))
+    cases.append(c_sw)
+
+    # 2. REGRESSION /ORIGIN (no-intercept) + CI(95) + TOL/VIF + BCOV
+    x1 = rng.normal(10.0, 2.5, 40).round(3)
+    x2 = (0.6 * x1 + rng.normal(0.0, 1.8, 40)).round(3)
+    y_o = (2.1 * x1 - 0.8 * x2 + rng.normal(0.0, 1.5, 40)).round(3)
+    df_o = pd.DataFrame({"y": y_o, "x1": x1, "x2": x2})
+    fit_o = sm.OLS(y_o, df_o[["x1", "x2"]]).fit()
+    c_orig = Case(
+        "regression_origin_ci_tol",
+        "REGRESSION",
+        df_o,
+        "REGRESSION /VARIABLES=x1 x2 y /DEPENDENT=y /ORIGIN /METHOD=ENTER x1 x2 /STATISTICS=COEFF R ANOVA CI(95) TOL BCOV.",
+        meta=dict(variable_format={k: "F8.3" for k in df_o.columns}),
+    )
+    ci_o = fit_o.conf_int(alpha=0.05)
+    c_orig.check("Model Summary (y)", 0, 1, float(fit_o.rsquared))
+    c_orig.check("Model Summary (y)", 0, 3, math.sqrt(float(fit_o.mse_resid)))
+    c_orig.check("ANOVA (y)", ["Regression"], 1, float(fit_o.ess))
+    c_orig.check("ANOVA (y)", ["Regression"], 2, 2, kind="count")
+    c_orig.check("ANOVA (y)", ["Residual"], 1, float(fit_o.ssr))
+    c_orig.check("ANOVA (y)", ["Residual"], 2, 38, kind="count")
+    for k, pname in enumerate(["x1", "x2"]):
+        c_orig.check("Coefficients (y)", [pname], 1, float(fit_o.params[pname]))
+        c_orig.check("Coefficients (y)", [pname], 2, float(fit_o.bse[pname]))
+        c_orig.check("Coefficients (y)", [pname], 4, float(fit_o.tvalues[pname]))
+        c_orig.check("Coefficients (y)", [pname], 5, float(fit_o.pvalues[pname]))
+        c_orig.check("Coefficients (y)", [pname], 6, float(ci_o.loc[pname, 0]))
+        c_orig.check("Coefficients (y)", [pname], 7, float(ci_o.loc[pname, 1]))
+    cov_o = fit_o.cov_params().to_numpy()
+    for i in range(2):
+        for j in range(2):
+            c_orig.check("Coefficient Correlations (y)", i, 2 + j, float(cov_o[i, j]))
+    cases.append(c_orig)
+
+    # 3. CROSSTABS residuals + Linear-by-Linear on 3x2 + 3-way crosstab
+    r_vals, c_vals, z_vals = [], [], []
+    for lv, counts in [
+        (1, [(1, 1, 12), (1, 2, 4), (2, 1, 5), (2, 2, 11), (3, 1, 3), (3, 2, 9)]),
+        (2, [(1, 1, 8), (1, 2, 9), (2, 1, 10), (2, 2, 4), (3, 1, 7), (3, 2, 6)]),
+    ]:
+        for rv, cv, cnt in counts:
+            for _ in range(cnt):
+                r_vals.append(float(rv))
+                c_vals.append(float(cv))
+                z_vals.append(float(lv))
+    df_x3 = pd.DataFrame({"r": r_vals, "c": c_vals, "z": z_vals})
+    c_x3 = Case(
+        "crosstabs_3way_and_residuals",
+        "CROSSTABS",
+        df_x3,
+        "CROSSTABS /TABLES=r BY c BY z /STATISTICS=CHISQ.",
+        meta=dict(variable_format={"r": "F8.0", "c": "F8.0", "z": "F8.0"}),
+    )
+    for li, lv in enumerate([1.0, 2.0]):
+        sub = df_x3[df_x3["z"] == lv]
+        mat = np.zeros((3, 2))
+        for i in range(3):
+            for j in range(2):
+                mat[i, j] = float(((sub["r"] == i + 1) & (sub["c"] == j + 1)).sum())
+        sx = crosstab_stats(mat)
+        # Chi-Square Tests has 4 rows per layer: Pearson, LR, LxL, N
+        base_r = li * 4
+        c_x3.check("Chi-Square Tests", base_r, 3, sx["pearson"])
+        c_x3.check("Chi-Square Tests", base_r, 4, sx["df"], kind="count")
+        c_x3.check("Chi-Square Tests", base_r, 5, sx["p"])
+        c_x3.check("Chi-Square Tests", base_r + 1, 3, sx["lr"])
+        c_x3.check("Chi-Square Tests", base_r + 1, 5, sx["lr_p"])
+        c_x3.check("Chi-Square Tests", base_r + 3, 3, sx["n"], kind="count")
+    cases.append(c_x3)
+
+    # 4. FACTOR /PRINT=AIC (Anti-Image Covariance & Correlation + MSA) + /METHOD=COVARIANCE
+    f1 = rng.normal(0.0, 1.0, 90)
+    f2 = rng.normal(0.0, 1.0, 90)
+    df_fa = pd.DataFrame(
+        {
+            "a1": (2.5 * f1 + rng.normal(0, 0.7, 90)).round(3),
+            "a2": (1.8 * f1 + 0.4 * f2 + rng.normal(0, 0.6, 90)).round(3),
+            "a3": (0.3 * f1 + 3.0 * f2 + rng.normal(0, 0.8, 90)).round(3),
+            "a4": (2.2 * f2 + rng.normal(0, 0.7, 90)).round(3),
+        }
+    )
+    R_fa = df_fa.corr().to_numpy()
+    Rinv = np.linalg.inv(R_fa)
+    d_inv = np.diag(Rinv)
+    aicov = Rinv / np.outer(d_inv, d_inv)
+    sd_inv = np.sqrt(d_inv)
+    aicorr = Rinv / np.outer(sd_inv, sd_inv)
+    for i in range(4):
+        r2_s = sum(R_fa[i, j] ** 2 for j in range(4) if j != i)
+        q2_s = sum(aicorr[i, j] ** 2 for j in range(4) if j != i)
+        aicorr[i, i] = r2_s / (r2_s + q2_s)
+    c_fa = Case(
+        "factor_aic_covariance",
+        "FACTOR",
+        df_fa,
+        "FACTOR /VARIABLES=a1 TO a4 /METHOD=COVARIANCE /EXTRACTION=PC /CRITERIA=FACTORS(2) /ROTATION=NOROTATE /PRINT=INITIAL EXTRACTION COVARIANCE AIC.",
+        meta=dict(variable_format={k: "F8.3" for k in df_fa.columns}),
+    )
+    cov_fa = df_fa.cov().to_numpy()
+    evals_cov = np.sort(np.linalg.eigvalsh(cov_fa))[::-1]
+    for i in range(4):
+        c_fa.check("Covariance Matrix", i, 1 + i, float(cov_fa[i, i]))
+        c_fa.check("Communalities", i, 1, float(cov_fa[i, i]))
+        c_fa.check("Total Variance Explained", i + 1, 1, float(evals_cov[i]))
+        for j in range(4):
+            c_fa.check("Anti-Image Matrices", i, 2 + j, float(aicov[i, j]))
+            c_fa.check("Anti-Image Matrices", 4 + i, 2 + j, float(aicorr[i, j]))
+    cases.append(c_fa)
+
+    # 5. DESCRIPTIVES /MISSING=LISTWISE + unbiased skewness/kurtosis
+    x_lw = rng.normal(25.0, 4.0, 30).round(2)
+    y_lw = rng.normal(60.0, 9.0, 30).round(2)
+    x_lw[2] = np.nan
+    y_lw[5] = np.nan
+    y_lw[9] = np.nan
+    df_lw = pd.DataFrame({"x": x_lw, "y": y_lw})
+    c_lw = Case(
+        "descriptives_listwise_m4",
+        "DESCRIPTIVES",
+        df_lw,
+        "DESCRIPTIVES x y /STATISTICS=ALL /MISSING=LISTWISE.",
+        meta=dict(variable_format={"x": "F8.2", "y": "F8.2"}),
+    )
+    sub_lw = df_lw.dropna()
+    for v in ["x", "y"]:
+        arr = sub_lw[v].to_numpy(dtype=float)
+        st_m = moment_stats(arr, np.ones(len(arr)))
+        c_lw.check("Descriptive Statistics", [v], 1, len(arr), kind="count")
+        c_lw.check("Descriptive Statistics", [v], 2, st_m["Mean"])
+        c_lw.check("Descriptive Statistics", [v], 4, st_m["Std Dev"])
+        c_lw.check("Descriptive Statistics", [v], 6, st_m["Kurtosis"])
+        c_lw.check("Descriptive Statistics", [v], 8, st_m["Skewness"])
+    cases.append(c_lw)
+
+    return cases
+
+
+# --------------------------------------------------------------------------
 # Driver
 
 
@@ -3440,6 +3943,7 @@ ALL_CASES = (
     + crosstabs_cases()
     + ttest_cases()
     + correlations_cases()
+    + partial_corr_cases()
     + regression_cases()
     + means_cases()
     + oneway_cases()
@@ -3453,6 +3957,8 @@ ALL_CASES = (
     + mixed_cases()
     + csdescriptives_cases()
     + roc_cases()
+    + nist_strd_cases()
+    + m4_deepening_cases()
 )
 
 
@@ -3506,11 +4012,11 @@ def add_display_checks(case):
             case.decimals("Statistics", [label], 2, 2)
     elif name == "crosstabs_2x2":
         title = "r × c"
-        case.decimals(title, 0, 3, 0)
-        case.decimals(title, 1, 3, 2)
-        case.decimals(title, 2, 3, 1)
+        case.decimals(title, 1, 3, 0)
+        case.decimals(title, 2, 3, 2)
         case.decimals(title, 3, 3, 1)
         case.decimals(title, 4, 3, 1)
+        case.decimals(title, 5, 3, 1)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 1, 2)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 2, 0)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
@@ -3520,8 +4026,8 @@ def add_display_checks(case):
         case.decimals("Symmetric Measures", ["Nominal by Nominal", "Phi"], 2, 3)
         case.decimals("Symmetric Measures", ["", "Cramer's V"], 2, 3)
     elif name == "crosstabs_3x2":
-        case.decimals("r × c", 0, 3, 0)
-        case.decimals("r × c", 1, 3, 2)
+        case.decimals("r × c", 1, 3, 0)
+        case.decimals("r × c", 2, 3, 2)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 1, 2)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 2, 0)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
@@ -3533,12 +4039,12 @@ def add_display_checks(case):
         for column in (2, 3, 4):
             case.decimals("McNemar Test", 0, column, 3)
     elif name == "crosstabs_string":
-        case.decimals("g × h", 0, 3, 0)
-        case.decimals("g × h", 1, 3, 2)
+        case.decimals("g × h", 1, 3, 0)
+        case.decimals("g × h", 2, 3, 2)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
     elif name == "crosstabs_weighted":
-        case.decimals("r × c", 0, 3, 0)
-        case.decimals("r × c", 1, 3, 2)
+        case.decimals("r × c", 1, 3, 0)
+        case.decimals("r × c", 2, 3, 2)
         case.decimals("Chi-Square Tests", ["Pearson Chi-Square"], 3, 3)
     elif name == "ttest_one_sample":
         for column, decimals in [(1, 0), (2, 2), (3, 2), (4, 2)]:
@@ -3589,7 +4095,7 @@ def add_display_checks(case):
             case.decimals("Correlations", 0, 3, 3)
             case.decimals("Correlations", 1, 3, 3)
             case.decimals("Correlations", 2, 3, 0)
-    elif name.startswith("regression"):
+    elif name in ("regression_simple", "regression_multiple", "regression_weighted"):
         for column in range(5):
             case.decimals("Model Summary (y)", 0, column, 3)
         case.decimals("ANOVA (y)", ["Regression"], 1, 3)

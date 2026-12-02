@@ -360,19 +360,17 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
         }
         // Expand Cartesian product of factor choices across layers.
         let factor_combos = cartesian_layers(&spec.layers);
-        for factors in &factor_combos {
-            emit_one_table(
-                &mut out,
-                ds,
-                &spec.deps,
-                factors,
-                &stats_list,
-                include_missing,
-                missing_mode,
-                want_anova,
-                want_linearity,
-            );
-        }
+        emit_spec_tables(
+            &mut out,
+            ds,
+            &spec.deps,
+            &factor_combos,
+            &stats_list,
+            include_missing,
+            missing_mode,
+            want_anova,
+            want_linearity,
+        );
     }
     Ok(out)
 }
@@ -418,11 +416,11 @@ fn key_label(ds: &Dataset, var: usize, key: &CatKey) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_one_table(
+fn emit_spec_tables(
     out: &mut Vec<Table>,
     ds: &Dataset,
     deps: &[usize],
-    factors: &[usize],
+    factor_combos: &[Vec<usize>],
     stats_list: &[CellStat],
     include_missing: bool,
     missing_mode: MissingMode,
@@ -431,7 +429,7 @@ fn emit_one_table(
 ) {
     let total_w: f64 = (0..ds.n_cases()).map(|c| case_weight(ds, c)).sum();
 
-    // Case Processing Summary
+    // Combined Case Processing Summary for all factor combinations in this TABLES spec.
     let mut cps = Table::new(
         "Case Processing Summary",
         vec![
@@ -463,50 +461,83 @@ fn emit_one_table(
         Cell::Text("Percent".into()),
     ]);
 
-    let mut per_dep_cases: Vec<Vec<usize>> = Vec::with_capacity(deps.len());
-    for &dep in deps {
-        let valid: Vec<usize> = (0..ds.n_cases())
-            .filter(|&c| {
-                if case_weight(ds, c) <= 0.0 || !case_usable(ds, dep, c, include_missing) {
-                    return false;
-                }
-                match missing_mode {
-                    MissingMode::Table => factors
-                        .iter()
-                        .all(|&f| case_usable(ds, f, c, include_missing)),
-                    MissingMode::Dependent => true,
-                }
-            })
-            .collect();
-        let inc_w: f64 = valid.iter().map(|&c| case_weight(ds, c)).sum();
-        let exc_w = (total_w - inc_w).max(0.0);
-        let inc_pct = if total_w > 0.0 {
-            100.0 * inc_w / total_w
-        } else {
-            0.0
-        };
-        let exc_pct = if total_w > 0.0 {
-            100.0 * exc_w / total_w
-        } else {
-            0.0
-        };
-        let mut label_parts = vec![var_display(ds, dep)];
-        for &f in factors {
-            label_parts.push(var_display(ds, f));
+    let mut all_per_dep_cases: Vec<Vec<Vec<usize>>> = Vec::with_capacity(factor_combos.len());
+    for factors in factor_combos {
+        let mut per_dep_cases: Vec<Vec<usize>> = Vec::with_capacity(deps.len());
+        for &dep in deps {
+            let valid: Vec<usize> = (0..ds.n_cases())
+                .filter(|&c| {
+                    if case_weight(ds, c) <= 0.0 || !case_usable(ds, dep, c, include_missing) {
+                        return false;
+                    }
+                    match missing_mode {
+                        MissingMode::Table => factors
+                            .iter()
+                            .all(|&f| case_usable(ds, f, c, include_missing)),
+                        MissingMode::Dependent => true,
+                    }
+                })
+                .collect();
+            let inc_w: f64 = valid.iter().map(|&c| case_weight(ds, c)).sum();
+            let exc_w = (total_w - inc_w).max(0.0);
+            let inc_pct = if total_w > 0.0 {
+                100.0 * inc_w / total_w
+            } else {
+                0.0
+            };
+            let exc_pct = if total_w > 0.0 {
+                100.0 * exc_w / total_w
+            } else {
+                0.0
+            };
+            let mut label_parts = vec![var_display(ds, dep)];
+            for &f in factors {
+                label_parts.push(var_display(ds, f));
+            }
+            cps.push_row(vec![
+                Cell::Text(label_parts.join(" * ")),
+                count_cell(inc_w),
+                spss_pct_cell(inc_pct),
+                count_cell(exc_w),
+                spss_pct_cell(exc_pct),
+                count_cell(total_w),
+                spss_pct_cell(if total_w > 0.0 { 100.0 } else { 0.0 }),
+            ]);
+            per_dep_cases.push(valid);
         }
-        cps.push_row(vec![
-            Cell::Text(label_parts.join(" * ")),
-            count_cell(inc_w),
-            spss_pct_cell(inc_pct),
-            count_cell(exc_w),
-            spss_pct_cell(exc_pct),
-            count_cell(total_w),
-            spss_pct_cell(if total_w > 0.0 { 100.0 } else { 0.0 }),
-        ]);
-        per_dep_cases.push(valid);
+        all_per_dep_cases.push(per_dep_cases);
     }
     out.push(cps);
 
+    for (factors, per_dep_cases) in factor_combos.iter().zip(all_per_dep_cases.iter()) {
+        emit_one_report(
+            out,
+            ds,
+            deps,
+            factors,
+            per_dep_cases,
+            stats_list,
+            include_missing,
+            missing_mode,
+            want_anova,
+            want_linearity,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_one_report(
+    out: &mut Vec<Table>,
+    ds: &Dataset,
+    deps: &[usize],
+    factors: &[usize],
+    per_dep_cases: &[Vec<usize>],
+    stats_list: &[CellStat],
+    include_missing: bool,
+    missing_mode: MissingMode,
+    want_anova: bool,
+    want_linearity: bool,
+) {
     // If all valid case sets are empty, skip Report (matches PSPP control-all-missing).
     if per_dep_cases.iter().all(|v| v.is_empty()) || stats_list.is_empty() {
         return;
@@ -784,7 +815,7 @@ fn compute_cells(ds: &Dataset, dep: usize, cases: &[usize], stats_list: &[CellSt
     }
     stats_list
         .iter()
-        .map(|&stat| stat_cell_from_moments(&m, first, last, stat))
+        .map(|&stat| stat_cell_from_moments(ds, dep, &m, first, last, stat))
         .collect()
 }
 
@@ -804,25 +835,79 @@ fn compute_one_stat(ds: &Dataset, dep: usize, cases: &[usize], stat: CellStat) -
             m.add(x, w);
         }
     }
-    stat_cell_from_moments(&m, first, last, stat)
+    stat_cell_from_moments(ds, dep, &m, first, last, stat)
 }
 
-fn stat_cell_from_moments(m: &WMoments, first: f64, last: f64, stat: CellStat) -> Cell {
+fn format_dep_stat(ds: &Dataset, dep: usize, value: f64) -> Cell {
+    if !value.is_finite() {
+        return Cell::Text(".".into());
+    }
+    let fmt = ds.dict.vars[dep].print_format;
+    match fmt.kind {
+        stubhead_core::FormatKind::Time => {
+            let neg = value < 0.0;
+            let abs = value.abs();
+            let sign = if neg { "-" } else { "" };
+            if fmt.decimals == 0 {
+                let total = (abs + 0.5).floor() as u64;
+                let h = total / 3600;
+                let m = (total % 3600) / 60;
+                let s = total % 60;
+                Cell::Text(format!("{sign}{h:02}:{m:02}:{s:02}"))
+            } else {
+                let scale = 10f64.powi(fmt.decimals as i32);
+                let total_scaled = (abs * scale + 0.5).floor() as u64;
+                let scale_u = scale as u64;
+                let total = total_scaled / scale_u;
+                let frac = total_scaled % scale_u;
+                let h = total / 3600;
+                let m = (total % 3600) / 60;
+                let s = total % 60;
+                let d = fmt.decimals as usize;
+                Cell::Text(format!("{sign}{h:02}:{m:02}:{s:02}.{frac:0d$}"))
+            }
+        }
+        stubhead_core::FormatKind::Dollar => {
+            if let Ok(text) = fmt.format_num(value) {
+                let trimmed = text.trim();
+                if !trimmed.contains('*') {
+                    return Cell::Text(trimmed.to_string());
+                }
+            }
+            let d = fmt.decimals as usize;
+            if value < 0.0 {
+                Cell::Text(format!("-${:.*}", d, value.abs()))
+            } else {
+                Cell::Text(format!("${:.*}", d, value))
+            }
+        }
+        _ => num_cell(value, fmt.decimals),
+    }
+}
+
+fn stat_cell_from_moments(
+    ds: &Dataset,
+    dep: usize,
+    m: &WMoments,
+    first: f64,
+    last: f64,
+    stat: CellStat,
+) -> Cell {
     match stat {
         CellStat::Count => count_cell(m.n()),
-        CellStat::Mean => num_cell(m.mean(), 2),
-        CellStat::StdDev => num_cell(m.stddev(), 2),
-        CellStat::Min => num_cell(if m.n() > 0.0 { m.min } else { f64::NAN }, 2),
-        CellStat::Max => num_cell(if m.n() > 0.0 { m.max } else { f64::NAN }, 2),
-        CellStat::Sum => num_cell(if m.n() > 0.0 { m.sum() } else { f64::NAN }, 2),
-        CellStat::Variance => num_cell(m.variance(), 2),
-        CellStat::Median => num_cell(weighted_median(m.values()), 2),
-        CellStat::Harmonic => num_cell(harmonic_mean(m.values()), 2),
-        CellStat::Geometric => num_cell(geometric_mean(m.values()), 2),
-        CellStat::First => num_cell(first, 2),
-        CellStat::Last => num_cell(last, 2),
-        CellStat::Range => num_cell(if m.n() > 0.0 { m.range() } else { f64::NAN }, 2),
-        CellStat::SeMean => num_cell(m.se_mean(), 2),
+        CellStat::Mean => format_dep_stat(ds, dep, m.mean()),
+        CellStat::StdDev => format_dep_stat(ds, dep, m.stddev()),
+        CellStat::Min => format_dep_stat(ds, dep, if m.n() > 0.0 { m.min } else { f64::NAN }),
+        CellStat::Max => format_dep_stat(ds, dep, if m.n() > 0.0 { m.max } else { f64::NAN }),
+        CellStat::Sum => format_dep_stat(ds, dep, if m.n() > 0.0 { m.sum() } else { f64::NAN }),
+        CellStat::Variance => format_dep_stat(ds, dep, m.variance()),
+        CellStat::Median => format_dep_stat(ds, dep, weighted_median(m.values())),
+        CellStat::Harmonic => format_dep_stat(ds, dep, harmonic_mean(m.values())),
+        CellStat::Geometric => format_dep_stat(ds, dep, geometric_mean(m.values())),
+        CellStat::First => format_dep_stat(ds, dep, first),
+        CellStat::Last => format_dep_stat(ds, dep, last),
+        CellStat::Range => format_dep_stat(ds, dep, if m.n() > 0.0 { m.range() } else { f64::NAN }),
+        CellStat::SeMean => format_dep_stat(ds, dep, m.se_mean()),
         CellStat::Skewness => num_cell(m.skewness_unbiased(), 3),
         CellStat::SeSkew => num_cell(m.se_skewness(), 3),
         CellStat::Kurtosis => num_cell(m.kurtosis_unbiased(), 3),

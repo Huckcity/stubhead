@@ -231,6 +231,10 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
         .get("MISSING")
         .is_some_and(|t| has_word(t, "PAIRWISE") || has_word(t, "REPORT"));
 
+    let id_var: Option<usize> = subs
+        .get("ID")
+        .and_then(|t| expand_var_list(ds, t).into_iter().next());
+
     let plot_words = subs.get("PLOT").map(words).unwrap_or_default();
     let plot_none = plot_words.iter().any(|w| w == "NONE");
     let plot_all = !plot_none && plot_words.iter().any(|w| w == "ALL");
@@ -240,6 +244,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
             || plot_words
                 .iter()
                 .any(|w| w == "NPPLOT" || w == "QQPLOT" || w == "NORMAL"));
+    let want_normality = want_qq || want_boxplot;
 
     let mut tables = Vec::new();
     let mut charts = Vec::new();
@@ -255,6 +260,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
                 want_desc,
                 want_extreme,
                 extreme_n,
+                id_var,
                 want_pct,
                 &pct_list,
                 pct_method,
@@ -262,6 +268,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
                 alpha,
                 want_boxplot,
                 want_qq,
+                want_normality,
             );
         }
         Some(fvar) => {
@@ -276,6 +283,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
                 want_desc,
                 want_extreme,
                 extreme_n,
+                id_var,
                 want_pct,
                 &pct_list,
                 pct_method,
@@ -283,6 +291,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<O
                 alpha,
                 want_boxplot,
                 want_qq,
+                want_normality,
             );
         }
     }
@@ -336,6 +345,7 @@ fn emit_ungrouped(
     want_desc: bool,
     want_extreme: bool,
     extreme_n: usize,
+    id_var: Option<usize>,
     want_pct: bool,
     pct_list: &[f64],
     pct_method: PercentileMethod,
@@ -343,6 +353,7 @@ fn emit_ungrouped(
     alpha: f64,
     want_boxplot: bool,
     want_qq: bool,
+    want_normality: bool,
 ) {
     let total_w: f64 = (0..ds.n_cases()).map(|c| case_weight(ds, c)).sum();
 
@@ -415,15 +426,12 @@ fn emit_ungrouped(
     out.push(cps);
 
     if want_extreme {
+        let id_hdr = id_var
+            .map(|v| var_display(ds, v))
+            .unwrap_or_else(|| "Case Number".into());
         let mut t = Table::new(
             "Extreme Values",
-            vec![
-                "".into(),
-                "".into(),
-                "".into(),
-                "Case Number".into(),
-                "Value".into(),
-            ],
+            vec!["".into(), "".into(), "".into(), id_hdr, "Value".into()],
         );
         for (i, &dep) in deps.iter().enumerate() {
             push_extreme_rows(
@@ -434,6 +442,7 @@ fn emit_ungrouped(
                 None,
                 &per_dep_cases[i],
                 extreme_n,
+                id_var,
             );
         }
         out.push(t);
@@ -496,6 +505,31 @@ fn emit_ungrouped(
         out.push(t);
     }
 
+    if want_normality {
+        let mut t = Table::new(
+            "Tests of Normality",
+            vec!["".into(), "Shapiro-Wilk".into(), "".into(), "".into()],
+        );
+        t.push_row(vec![
+            Cell::Empty,
+            Cell::Text("Statistic".into()),
+            Cell::Text("df".into()),
+            Cell::Text("Sig.".into()),
+        ]);
+        for (i, &dep) in deps.iter().enumerate() {
+            let dec = ds.dict.vars[dep].print_format.decimals;
+            let vals = collect_unweighted_values(ds, dep, &per_dep_cases[i]);
+            let (w, p) = shapiro_wilk(&vals);
+            t.push_row(vec![
+                Cell::Text(var_display(ds, dep)),
+                num_cell(w, dec),
+                count_cell(vals.len() as f64),
+                num_cell(p, dec),
+            ]);
+        }
+        out.push(t);
+    }
+
     if want_boxplot {
         for (i, &dep) in deps.iter().enumerate() {
             let (_, sorted) = collect_moments_and_sorted(ds, dep, &per_dep_cases[i]);
@@ -540,6 +574,7 @@ fn emit_grouped(
     want_desc: bool,
     want_extreme: bool,
     extreme_n: usize,
+    id_var: Option<usize>,
     want_pct: bool,
     pct_list: &[f64],
     pct_method: PercentileMethod,
@@ -547,6 +582,7 @@ fn emit_grouped(
     alpha: f64,
     want_boxplot: bool,
     want_qq: bool,
+    want_normality: bool,
 ) {
     let mut keys: Vec<CatKey> = Vec::new();
     for c in 0..ds.n_cases() {
@@ -726,6 +762,9 @@ fn emit_grouped(
     }
 
     if want_extreme {
+        let id_hdr = id_var
+            .map(|v| var_display(ds, v))
+            .unwrap_or_else(|| "Case Number".into());
         let mut t = Table::new(
             "Extreme Values",
             vec![
@@ -733,7 +772,7 @@ fn emit_grouped(
                 factor_lbl,
                 "".into(),
                 "".into(),
-                "Case Number".into(),
+                id_hdr,
                 "Value".into(),
             ],
         );
@@ -753,12 +792,57 @@ fn emit_grouped(
                 Some(glbl.clone()),
                 cases,
                 extreme_n,
+                id_var,
             );
         }
         out.push(t);
     }
 
     let factor_lbl_chart = var_display(ds, fvar);
+    if want_normality {
+        let mut t = Table::new(
+            "Tests of Normality",
+            vec![
+                "".into(),
+                factor_lbl_chart.clone(),
+                "Shapiro-Wilk".into(),
+                "".into(),
+                "".into(),
+            ],
+        );
+        t.push_row(vec![
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Text("Statistic".into()),
+            Cell::Text("df".into()),
+            Cell::Text("Sig.".into()),
+        ]);
+        let mut prev_dep: Option<usize> = None;
+        for (dep, glbl, cases) in &grouped_cases {
+            let dep_lbl = if prev_dep == Some(*dep) {
+                String::new()
+            } else {
+                prev_dep = Some(*dep);
+                var_display(ds, *dep)
+            };
+            let dec = ds.dict.vars[*dep].print_format.decimals;
+            let vals = collect_unweighted_values(ds, *dep, cases);
+            let (w, p) = shapiro_wilk(&vals);
+            t.push_row(vec![
+                if dep_lbl.is_empty() {
+                    Cell::Empty
+                } else {
+                    Cell::Text(dep_lbl)
+                },
+                Cell::Text(glbl.clone()),
+                num_cell(w, dec),
+                count_cell(vals.len() as f64),
+                num_cell(p, dec),
+            ]);
+        }
+        out.push(t);
+    }
+
     if want_boxplot {
         for &dep in deps {
             let dep_lbl = var_display(ds, dep);
@@ -1030,6 +1114,7 @@ fn push_percentile_rows(
     table.push_row(r2);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_extreme_rows(
     table: &mut Table,
     ds: &Dataset,
@@ -1038,6 +1123,7 @@ fn push_extreme_rows(
     group_lbl: Option<String>,
     cases: &[usize],
     extreme_n: usize,
+    id_var: Option<usize>,
 ) {
     let col = num_column(ds, dep).unwrap_or(&[]);
     let mut items: Vec<(usize, f64)> = cases
@@ -1050,8 +1136,27 @@ fn push_extreme_rows(
         return;
     }
 
-    // Highest: descending value, then descending case number (PSPP order) or ascending?
-    // Check examine.at: Highest for Aspeger: (6, 4.00), (5, 4.00), (1, 3.00).
+    let id_cell = |case_no: usize| -> Cell {
+        let Some(iv) = id_var else {
+            return count_cell(case_no as f64);
+        };
+        let c = case_no - 1;
+        match &ds.columns[iv].values {
+            ColumnValues::Num(v) => {
+                if is_sysmiss(v[c]) {
+                    Cell::Text(".".into())
+                } else {
+                    Cell::Text(numeric_label(ds, iv, v[c]))
+                }
+            }
+            ColumnValues::Str(v) => {
+                let s = v[c].as_deref().unwrap_or("").trim_end();
+                Cell::Text(string_label(ds, iv, s))
+            }
+        }
+    };
+
+    // Highest: descending value, then descending case number.
     let mut hi = items.clone();
     hi.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     hi.truncate(extreme_n);
@@ -1082,7 +1187,7 @@ fn push_extreme_rows(
             Cell::Empty
         });
         r.push(count_cell((idx + 1) as f64));
-        r.push(count_cell(case_no as f64));
+        r.push(id_cell(case_no));
         r.push(num_cell(val, dec));
         table.push_row(r);
     }
@@ -1098,10 +1203,145 @@ fn push_extreme_rows(
             Cell::Empty
         });
         r.push(count_cell((idx + 1) as f64));
-        r.push(count_cell(case_no as f64));
+        r.push(id_cell(case_no));
         r.push(num_cell(val, dec));
         table.push_row(r);
     }
+}
+
+fn collect_unweighted_values(ds: &Dataset, dep: usize, cases: &[usize]) -> Vec<f64> {
+    let col = num_column(ds, dep).unwrap_or(&[]);
+    let mut vals = Vec::new();
+    for &c in cases {
+        let w = case_weight(ds, c);
+        let x = col[c];
+        if w > 0.0 && !is_sysmiss(x) {
+            let reps = w.round().max(1.0) as usize;
+            for _ in 0..reps {
+                vals.push(x);
+            }
+        }
+    }
+    vals
+}
+
+/// Royston AS R94 Shapiro-Wilk test of normality (`3 <= n <= 5000`).
+/// Returns `(W, p_value)`.
+pub(crate) fn shapiro_wilk(values: &[f64]) -> (f64, f64) {
+    let n = values.len();
+    if !(3..=5000).contains(&n) {
+        return (f64::NAN, f64::NAN);
+    }
+    let mut x = values.to_vec();
+    x.sort_by(|a, b| a.total_cmp(b));
+    let range = x[n - 1] - x[0];
+    if range <= 0.0 || !range.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    // Scale to [0, 1] for numerical stability.
+    let x0 = x[0];
+    for v in &mut x {
+        *v = (*v - x0) / range;
+    }
+
+    let nf = n as f64;
+    let n2 = n / 2;
+    let poly = |c: &[f64], v: f64| -> f64 {
+        let mut acc = 0.0;
+        for &coeff in c.iter().rev() {
+            acc = acc * v + coeff;
+        }
+        acc
+    };
+
+    // Normal order statistic approximations m_i (Blom).
+    let mut m = vec![0.0; n2];
+    let mut summ2 = 0.0;
+    for (i, slot) in m.iter_mut().enumerate() {
+        let p = ((i + 1) as f64 - 0.375) / (nf + 0.25);
+        // Phi^{-1}(p) = -norm_quantile_two_tail(2*p) for p < 0.5
+        let q = -dist::norm_quantile_two_tail(2.0 * p);
+        *slot = q;
+        summ2 += q * q;
+    }
+    summ2 *= 2.0;
+    let ssumm2 = summ2.sqrt();
+    let rsn = 1.0 / nf.sqrt();
+
+    let mut a = vec![0.0; n2];
+    let mut a1_init = 0.0;
+    if n == 3 {
+        a[0] = std::f64::consts::FRAC_1_SQRT_2;
+    } else {
+        const C1: [f64; 6] = [0.0, 0.221157, -0.147981, -2.071190, 4.434685, -2.706056];
+        const C2: [f64; 6] = [0.0, 0.042981, -0.293762, -1.752461, 5.682633, -3.582633];
+        a[0] = -m[0] / ssumm2; // positive (m[0] < 0)
+        // Adjust a[0] (and a[1] for n >= 6) via Royston's polynomials.
+        // Recall a_n = -a_1; Royston's poly gives a_n > 0, so a_1 = -a_n.
+        let an = poly(&C1, rsn) - m[0] / ssumm2;
+        a[0] = an;
+        a1_init = an;
+        let phi = if n <= 5 {
+            (summ2 - 2.0 * m[0] * m[0]) / (1.0 - 2.0 * an * an)
+        } else {
+            let an1 = poly(&C2, rsn) - m[1] / ssumm2;
+            a[1] = an1;
+            (summ2 - 2.0 * m[0] * m[0] - 2.0 * m[1] * m[1])
+                / (1.0 - 2.0 * an * an - 2.0 * an1 * an1)
+        };
+        let fac = phi.max(1e-30).sqrt();
+        let start = if n <= 5 { 1 } else { 2 };
+        for i in start..n2 {
+            a[i] = -m[i] / fac;
+        }
+    }
+    let _ = a1_init;
+
+    // W = (sum a_i (x_{n-1-i} - x_i))^2 / sum (x_i - mean)^2
+    let mean = x.iter().sum::<f64>() / nf;
+    let ss: f64 = x.iter().map(|&v| (v - mean).powi(2)).sum();
+    if ss <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let mut num = 0.0;
+    for i in 0..n2 {
+        num += a[i] * (x[n - 1 - i] - x[i]);
+    }
+    let w = (num * num / ss).clamp(0.0, 1.0);
+
+    // P-value (Royston 1992 / 1995 AS R94).
+    let p = if n == 3 {
+        let sqrth = std::f64::consts::FRAC_1_SQRT_2;
+        let th = 0.75_f64.max(w);
+        let pw = (6.0 / std::f64::consts::PI) * ((th.sqrt()).asin() - (0.75_f64.sqrt()).asin());
+        let _ = sqrth;
+        (1.0 - pw).clamp(0.0, 1.0)
+    } else {
+        let w1 = (1.0 - w).max(1e-30);
+        let y = w1.ln();
+        let z = if n <= 11 {
+            const C3: [f64; 4] = [0.5440, -0.39978, 0.025054, -0.0006714];
+            const C4: [f64; 4] = [1.3822, -0.77857, 0.062767, -0.0020322];
+            const G: [f64; 2] = [-2.273, 0.459];
+            let gamma = poly(&G, nf);
+            if y >= gamma {
+                return (w, 1e-16);
+            }
+            let y_t = -(gamma - y).ln();
+            let mu = poly(&C3, nf);
+            let sigma = poly(&C4, nf).exp();
+            (y_t - mu) / sigma
+        } else {
+            const C5: [f64; 4] = [-1.5861, -0.31082, -0.083751, 0.0038915];
+            const C6: [f64; 3] = [-0.4803, -0.082676, 0.0030302];
+            let lnf = nf.ln();
+            let mu = poly(&C5, lnf);
+            let sigma = poly(&C6, lnf).exp();
+            (y - mu) / sigma
+        };
+        dist::norm_sf(z).clamp(0.0, 1.0)
+    };
+    (w, p)
 }
 
 /// Exact SPSS 5% trimmed mean for weighted/unweighted distinct sorted `(value, weight)` pairs.

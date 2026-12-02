@@ -157,7 +157,7 @@ fn descriptives_textbook() {
     cell_close(table, row, col(table, "Mean"), 3.0);
     cell_close(table, row, col(table, "Std Dev"), 2.5f64.sqrt());
     cell_close(table, row, col(table, "Variance"), 2.5);
-    cell_close(table, row, col(table, "Kurtosis"), -1.3);
+    cell_close(table, row, col(table, "Kurtosis"), -1.2);
     cell_close(table, row, col(table, "S.E. Kurt"), 2.0);
     cell_close(table, row, col(table, "Skewness"), 0.0);
     cell_close(
@@ -495,6 +495,10 @@ fn regression_textbook() {
         punct('='),
         word("ENTER"),
         word("x"),
+        punct('/'),
+        word("RESIDUALS"),
+        punct('='),
+        word("DURBIN"),
     ];
     let out = run_on(ds, "REGRESSION", tokens);
     let summary = find(&out, "Model Summary (y)");
@@ -521,9 +525,45 @@ fn regression_textbook() {
         .iter()
         .position(|r| matches!(&r[0], Cell::Text(t) if t == "x"))
         .unwrap();
-    cell_close(coef, constant, col(coef, "B"), 2.2);
-    cell_close(coef, slope, col(coef, "B"), 0.6);
-    cell_close(coef, slope, col(coef, "Std. Error"), (0.8f64 / 10.0).sqrt());
+    cell_close(coef, constant, 1, 2.2);
+    cell_close(coef, slope, 1, 0.6);
+    cell_close(coef, slope, 2, (0.8f64 / 10.0).sqrt());
+}
+
+#[test]
+fn partial_corr_and_shapiro_wilk_unit() {
+    let ds = dataset(vec![
+        ("z", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+        (
+            "x",
+            VarType::Numeric,
+            nums(&[2.0, 4.5, 5.8, 8.2, 9.7, 12.1]),
+        ),
+        (
+            "y",
+            VarType::Numeric,
+            nums(&[1.5, 3.9, 6.1, 7.6, 10.2, 11.9]),
+        ),
+    ]);
+    let tokens = vec![
+        word("CORR"),
+        word("VARIABLES"),
+        punct('='),
+        word("x"),
+        word("y"),
+        word("BY"),
+        word("z"),
+    ];
+    let out = run_on(ds, "PARTIAL", tokens);
+    let t = find(&out, "Correlations");
+    // df = N - k - 2 = 6 - 1 - 2 = 3
+    cell_close(t, 2, 4, 3.0);
+
+    let (w, p) = crate::examine::shapiro_wilk(&[
+        65.0, 61.0, 63.0, 86.0, 70.0, 55.0, 74.0, 35.0, 72.0, 68.0, 45.0, 58.0,
+    ]);
+    assert!((w - 0.971).abs() < 0.002, "w={w}");
+    assert!((p - 0.922).abs() < 0.01, "p={p}");
 }
 
 #[test]

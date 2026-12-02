@@ -369,7 +369,11 @@ fn eval_cell(
     if let Some((svar_idx, s_inc_missing)) = scale_var {
         let ws = accumulate_scale(ctx, layer, row, col, svar_idx, s_inc_missing);
         let val = match stat {
-            StatKind::Count | StatKind::Responses | StatKind::ValidN => ws.valid_n(),
+            StatKind::Count | StatKind::WeightedCount | StatKind::Responses | StatKind::ValidN => {
+                ws.valid_n()
+            }
+            StatKind::UnweightedCount => ws.unweighted_valid_n(),
+            StatKind::EffectiveBase => ws.effective_base(),
             StatKind::TotalN => ws.total_n(),
             StatKind::Mean => ws.mean(),
             StatKind::StdDev => ws.stddev(),
@@ -416,7 +420,9 @@ fn eval_cell(
     // Pure categorical / multiple response cell.
     let count = weighted_count_exact(ctx, layer, row, col);
     let val = match stat {
-        StatKind::Count => count,
+        StatKind::Count | StatKind::WeightedCount => count,
+        StatKind::UnweightedCount => unweighted_count_exact(ctx, layer, row, col),
+        StatKind::EffectiveBase => effective_base_exact(ctx, layer, row, col),
         StatKind::Responses => weighted_responses_exact(ctx, layer, row, col),
         StatKind::ValidN | StatKind::TotalN => weighted_cases_unique(ctx, layer, row, col),
         StatKind::ColPct => {
@@ -825,6 +831,71 @@ fn leaf_resp_mult(
         prod *= m;
     }
     prod
+}
+
+fn unweighted_count_exact(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    col: Option<&AxisLeaf>,
+) -> f64 {
+    let mut sum = 0.0;
+    for (case, &w) in ctx.weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let ml = leaf_count_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
+            continue;
+        }
+        let mr = leaf_count_mult(ctx.ds, row, case, false, ctx.count_duplicates);
+        if mr == 0 {
+            continue;
+        }
+        let mc = match col {
+            Some(c) => leaf_count_mult(ctx.ds, c, case, false, ctx.count_duplicates),
+            None => 1,
+        };
+        if mc == 0 {
+            continue;
+        }
+        sum += (ml * mr * mc) as f64;
+    }
+    sum
+}
+
+fn effective_base_exact(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    col: Option<&AxisLeaf>,
+) -> f64 {
+    let mut sw = 0.0;
+    let mut sw2 = 0.0;
+    for (case, &w) in ctx.weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let ml = leaf_count_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
+            continue;
+        }
+        let mr = leaf_count_mult(ctx.ds, row, case, false, ctx.count_duplicates);
+        if mr == 0 {
+            continue;
+        }
+        let mc = match col {
+            Some(c) => leaf_count_mult(ctx.ds, c, case, false, ctx.count_duplicates),
+            None => 1,
+        };
+        if mc == 0 {
+            continue;
+        }
+        let mult = (ml * mr * mc) as f64;
+        sw += w * mult;
+        sw2 += w * w * mult;
+    }
+    if sw2 > 0.0 { (sw * sw) / sw2 } else { 0.0 }
 }
 
 fn weighted_count_exact(
@@ -1251,6 +1322,12 @@ fn render_table_column_stats(
 
     let mut table = Table::new(title, col_titles);
 
+    let sig_stat_idx = spec
+        .compare_test
+        .as_ref()
+        .map(|ct| compare_sig_stat_index(stats, ct))
+        .unwrap_or(0);
+
     let mut prev_stub: Option<Vec<String>> = None;
     for (li, ri, slots) in raw_stubs {
         let layer = &layers[li];
@@ -1267,7 +1344,7 @@ fn render_table_column_stats(
             for (ci, col) in cols.iter().enumerate() {
                 for (si, stat) in stats.iter().enumerate() {
                     let (val, base_c, pfmt) = eval_cell(ctx, layer, row, Some(col), stat.kind, 0);
-                    let sig = if merge_sig && si == 0 {
+                    let sig = if merge_sig && si == sig_stat_idx {
                         compare_res
                             .and_then(|cr| cr.beaten.get(&(li, ri, ci)))
                             .map(String::as_str)
@@ -1284,8 +1361,8 @@ fn render_table_column_stats(
     if let Some(cap) = &plan.caption {
         table.footnotes.push(cap.clone());
     }
-    if merge_sig && let Some(ct) = &spec.compare_test {
-        add_compare_footnotes(&mut table, ct);
+    if merge_sig && let (Some(ct), Some(cr)) = (&spec.compare_test, compare_res) {
+        add_compare_footnotes(&mut table, ct, cols, cr);
     }
 
     table
@@ -1355,6 +1432,11 @@ fn render_table_row_stats(
     }
 
     let mut table = Table::new(title, col_titles);
+    let sig_stat_idx = spec
+        .compare_test
+        .as_ref()
+        .map(|ct| compare_sig_stat_index(stats, ct))
+        .unwrap_or(0);
     let mut prev_stub: Option<Vec<String>> = None;
 
     for (li, ri, si, slots) in raw_stubs {
@@ -1370,7 +1452,7 @@ fn render_table_row_stats(
         } else {
             for (ci, col) in cols.iter().enumerate() {
                 let (val, base_c, pfmt) = eval_cell(ctx, layer, row, Some(col), stat.kind, 0);
-                let sig = if merge_sig && si == 0 {
+                let sig = if merge_sig && si == sig_stat_idx {
                     compare_res
                         .and_then(|cr| cr.beaten.get(&(li, ri, ci)))
                         .map(String::as_str)
@@ -1386,8 +1468,8 @@ fn render_table_row_stats(
     if let Some(cap) = &plan.caption {
         table.footnotes.push(cap.clone());
     }
-    if merge_sig && let Some(ct) = &spec.compare_test {
-        add_compare_footnotes(&mut table, ct);
+    if merge_sig && let (Some(ct), Some(cr)) = (&spec.compare_test, compare_res) {
+        add_compare_footnotes(&mut table, ct, cols, cr);
     }
 
     table
@@ -1395,6 +1477,19 @@ fn render_table_row_stats(
 
 // ---------------------------------------------------------------------------
 // Banner column-proportion / column-mean significance testing
+
+fn compare_sig_stat_index(stats: &[StatSpec], ct: &CompareTestSpec) -> usize {
+    match ct.kind {
+        CompareTestType::Prop => stats
+            .iter()
+            .position(|s| matches!(s.kind, StatKind::ColPct | StatKind::ColPctResponses))
+            .unwrap_or(0),
+        CompareTestType::Mean => stats
+            .iter()
+            .position(|s| matches!(s.kind, StatKind::Mean))
+            .unwrap_or(0),
+    }
+}
 
 struct CompareResult {
     /// Column indices grouped into pairwise comparison sets.
@@ -1506,7 +1601,7 @@ fn run_compare_test(
                                 }
                                 let (c1, n1) = (counts[i], bases[i]);
                                 let (c2, n2) = (counts[j], bases[j]);
-                                if n1 <= 0.0 || n2 <= 0.0 {
+                                if n1 <= 0.0 || n2 <= 0.0 || n1 < ct.min_base || n2 < ct.min_base {
                                     continue;
                                 }
                                 if (c1 / n1) > (c2 / n2)
@@ -1544,6 +1639,11 @@ fn run_compare_test(
                                 }
                                 let m1 = stats_vec[i].mean();
                                 let m2 = stats_vec[j].mean();
+                                if stats_vec[i].valid_n() < ct.min_base
+                                    || stats_vec[j].valid_n() < ct.min_base
+                                {
+                                    continue;
+                                }
                                 if m1.is_finite()
                                     && m2.is_finite()
                                     && m1 > m2
@@ -1642,11 +1742,16 @@ fn render_compare_table(
         table.push_row(cells);
     }
 
-    add_compare_footnotes(&mut table, ct);
+    add_compare_footnotes(&mut table, ct, cols, cres);
     table
 }
 
-fn add_compare_footnotes(table: &mut Table, ct: &CompareTestSpec) {
+fn add_compare_footnotes(
+    table: &mut Table,
+    ct: &CompareTestSpec,
+    cols: &[AxisLeaf],
+    cres: &CompareResult,
+) {
     let metric = match ct.kind {
         CompareTestType::Prop => "column proportion",
         CompareTestType::Mean => "column mean",
@@ -1659,5 +1764,22 @@ fn add_compare_footnotes(table: &mut Table, ct: &CompareTestSpec) {
         table.footnotes.push(
             "Tests are adjusted for all pairwise comparisons within a row of each innermost subtable using the Bonferroni correction.".to_string(),
         );
+    }
+    if cres.groups.len() > 1 {
+        let mut group_descs = Vec::with_capacity(cres.groups.len());
+        for (gi, grp) in cres.groups.iter().enumerate() {
+            let keys: Vec<String> = grp
+                .iter()
+                .map(|&ci| {
+                    let lbl = col_path_label(&cols[ci]);
+                    let letter = &cres.col_letters[&ci];
+                    format!("{lbl} ({letter})")
+                })
+                .collect();
+            group_descs.push(format!("Group {}: {}", gi + 1, keys.join(", ")));
+        }
+        table
+            .footnotes
+            .push(format!("Comparison groups: {}.", group_descs.join("; ")));
     }
 }

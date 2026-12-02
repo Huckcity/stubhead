@@ -1,14 +1,97 @@
 //! CROSSTABS: contingency tables, chi-square family, measures of association,
 //! kappa and McNemar.
 
-use stubhead_core::{Cell, ColumnValues, Command, Error, OutputItem, Result, Session, Table};
+use std::collections::HashMap;
+use stubhead_core::{
+    Cell, ColumnValues, Command, Error, OutputItem, Result, Session, Table, Token, TokenKind,
+};
 
 use crate::data::{
     self, case_usable, case_weight, count_cell, include_user_missing, is_sysmiss, num_cell,
-    numeric_label, parse_subcommands, spss_pct_cell as pct_cell, string_label, words,
+    numeric_label, parse_subcommands, spss_pct_cell as pct_cell, string_label, var_decimals, words,
     words_as_vars,
 };
 use crate::dist;
+
+fn xtab_count_cell(ds: &stubhead_core::Dataset, value: f64) -> Cell {
+    if let Some(w_idx) = ds.dict.weight {
+        let dec = var_decimals(ds, w_idx);
+        if dec > 0 {
+            return num_cell(value, dec);
+        }
+    }
+    count_cell(value)
+}
+
+fn parse_integer_bounds(
+    ds: &stubhead_core::Dataset,
+    tokens: &[Token],
+) -> HashMap<usize, (i64, i64)> {
+    let mut bounds = HashMap::new();
+    let mut i = 0;
+    let mut pending: Vec<usize> = Vec::new();
+    while i < tokens.len() {
+        if let TokenKind::Word(w) = &tokens[i].kind {
+            if let Some(idx) = ds.dict.by_name(w) {
+                pending.push(idx);
+            }
+            i += 1;
+        } else if matches!(tokens[i].kind, TokenKind::Punct('(')) {
+            let mut nums = Vec::new();
+            i += 1;
+            let mut neg = false;
+            while i < tokens.len() && !matches!(tokens[i].kind, TokenKind::Punct(')')) {
+                match tokens[i].kind {
+                    TokenKind::Punct('-') => neg = true,
+                    TokenKind::Number(v) => {
+                        let val = if neg { -v } else { v };
+                        nums.push(val.round() as i64);
+                        neg = false;
+                    }
+                    _ => neg = false,
+                }
+                i += 1;
+            }
+            if i < tokens.len() && matches!(tokens[i].kind, TokenKind::Punct(')')) {
+                i += 1;
+            }
+            if nums.len() >= 2 {
+                let lo = nums[0].min(nums[1]);
+                let hi = nums[0].max(nums[1]);
+                for idx in pending.drain(..) {
+                    bounds.insert(idx, (lo, hi));
+                }
+            } else {
+                pending.clear();
+            }
+        } else {
+            i += 1;
+        }
+    }
+    bounds
+}
+
+fn case_in_bounds(
+    ds: &stubhead_core::Dataset,
+    idx: usize,
+    case: usize,
+    bounds: &HashMap<usize, (i64, i64)>,
+) -> bool {
+    let Some(&(lo, hi)) = bounds.get(&idx) else {
+        return true;
+    };
+    match &ds.columns[idx].values {
+        ColumnValues::Num(vals) => {
+            let v = vals[case];
+            if !v.is_finite() {
+                return false;
+            }
+            let iv = v.trunc() as i64;
+            iv >= lo && iv <= hi
+        }
+        ColumnValues::Str(_) => true,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum CatKey {
@@ -27,7 +110,22 @@ fn build_axis(
     idx: usize,
     cases: &[usize],
     include_missing: bool,
+    bounds: &HashMap<usize, (i64, i64)>,
 ) -> Axis {
+    if let Some(&(lo, hi)) = bounds.get(&idx) {
+        let mut cats = Vec::new();
+        let mut labels = Vec::new();
+        for v in lo..=hi {
+            let fv = v as f64;
+            cats.push(CatKey::Num(fv));
+            labels.push(numeric_label(ds, idx, fv));
+        }
+        return Axis {
+            var: idx,
+            cats,
+            labels,
+        };
+    }
     let mut cats: Vec<CatKey> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
     match &ds.columns[idx].values {
@@ -359,26 +457,73 @@ fn build(
     let subs = parse_subcommands(&command.tokens);
     let opts = parse_options(&subs);
 
+    let mut bounds = HashMap::new();
+    if let Some(var_toks) = subs.get("VARIABLES").or_else(|| subs.get("VAR")) {
+        bounds.extend(parse_integer_bounds(data, var_toks));
+    } else if subs.body.first().is_some_and(|t| t.is_word("VARIABLES")) {
+        bounds.extend(parse_integer_bounds(data, &subs.body[1..]));
+    }
+
     let table_tokens: Vec<stubhead_core::Token> = subs
         .get("TABLES")
         .or_else(|| subs.get("TABLE"))
         .map(|t| t.to_vec())
         .unwrap_or_else(|| subs.body.clone());
-    let by_pos = table_tokens
-        .iter()
-        .position(|t| t.is_word("BY"))
-        .ok_or_else(|| Error::semantic("CROSSTABS: expected '<row> BY <column>'"))?;
-    let row_tokens = &table_tokens[..by_pos];
-    let col_tokens = &table_tokens[by_pos + 1..];
-    let rows = words_as_vars(data, row_tokens);
-    let cols = words_as_vars(data, col_tokens);
+
+    // Split on `BY` into 2-way (row BY col) or 3-way (row BY col BY layer).
+    let mut segments: Vec<&[Token]> = Vec::new();
+    let mut start = 0;
+    for (i, tok) in table_tokens.iter().enumerate() {
+        if tok.is_word("BY") {
+            segments.push(&table_tokens[start..i]);
+            start = i + 1;
+        }
+    }
+    segments.push(&table_tokens[start..]);
+    if segments.len() < 2 {
+        return Err(Error::semantic("CROSSTABS: expected '<row> BY <column>'"));
+    }
+    let rows = words_as_vars(data, segments[0]);
+    let cols = words_as_vars(data, segments[1]);
+    let layers = if segments.len() >= 3 {
+        words_as_vars(data, segments[2])
+    } else {
+        Vec::new()
+    };
     if rows.is_empty() || cols.is_empty() {
         return Err(Error::semantic("CROSSTABS: no row or column variables"));
     }
 
     let mut out = Vec::new();
-    for (&row_idx, &col_idx) in rows.iter().zip(cols.iter()) {
-        crosstab(&mut out, data, row_idx, col_idx, include_missing, &opts);
+    if layers.is_empty() {
+        for (&row_idx, &col_idx) in rows.iter().zip(cols.iter()) {
+            crosstab(
+                &mut out,
+                data,
+                row_idx,
+                col_idx,
+                include_missing,
+                &opts,
+                &bounds,
+            );
+        }
+    } else {
+        for &row_idx in &rows {
+            for &col_idx in &cols {
+                for &layer_idx in &layers {
+                    crosstab_3way(
+                        &mut out,
+                        data,
+                        row_idx,
+                        col_idx,
+                        layer_idx,
+                        include_missing,
+                        &opts,
+                        &bounds,
+                    );
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -390,6 +535,7 @@ fn crosstab(
     col_idx: usize,
     include_missing: bool,
     opts: &Options,
+    bounds: &HashMap<usize, (i64, i64)>,
 ) {
     let total_weight: f64 = (0..ds.n_cases()).map(|c| case_weight(ds, c)).sum();
     let valid_cases: Vec<usize> = (0..ds.n_cases())
@@ -397,10 +543,12 @@ fn crosstab(
             case_weight(ds, c) > 0.0
                 && case_usable(ds, row_idx, c, include_missing)
                 && case_usable(ds, col_idx, c, include_missing)
+                && case_in_bounds(ds, row_idx, c, bounds)
+                && case_in_bounds(ds, col_idx, c, bounds)
         })
         .collect();
-    let axis_rows = build_axis(ds, row_idx, &valid_cases, include_missing);
-    let axis_cols = build_axis(ds, col_idx, &valid_cases, include_missing);
+    let axis_rows = build_axis(ds, row_idx, &valid_cases, include_missing, bounds);
+    let axis_cols = build_axis(ds, col_idx, &valid_cases, include_missing, bounds);
     let nr = axis_rows.cats.len();
     let nc = axis_cols.cats.len();
 
@@ -454,24 +602,45 @@ fn crosstab(
             "{} × {}",
             ds.dict.vars[row_idx].name, ds.dict.vars[col_idx].name
         )),
-        count_cell(valid_n),
+        xtab_count_cell(ds, valid_n),
         pct_cell(100.0 * valid_n / total_weight.max(1e-300)),
-        count_cell(total_weight - valid_n),
+        xtab_count_cell(ds, total_weight - valid_n),
         pct_cell(100.0 * (total_weight - valid_n) / total_weight.max(1e-300)),
-        count_cell(total_weight),
+        xtab_count_cell(ds, total_weight),
         pct_cell(100.0),
     ]);
     out.push(summary);
 
-    // Crosstab body.
-    let mut column_titles: Vec<String> = vec!["".into(), "".into(), "".into()];
-    column_titles.extend(axis_cols.labels.iter().cloned());
-    column_titles.push("Total".into());
+    // Crosstab body with nested column variable header.
     let title = format!(
         "{} × {}",
         ds.dict.vars[row_idx].name, ds.dict.vars[col_idx].name
     );
+    if nr == 0 || nc == 0 {
+        let mut table = Table::new(title, vec!["".into(), "".into(), "".into(), "Total".into()]);
+        table.push_row(vec![
+            Cell::Text("Total".into()),
+            Cell::Empty,
+            Cell::Text("Count".into()),
+            count_cell(0.0),
+        ]);
+        out.push(table);
+        return;
+    }
+
+    let mut column_titles: Vec<String> = vec!["".into(), "".into(), "".into()];
+    column_titles.push(ds.dict.vars[col_idx].name.clone());
+    for _ in 1..nc {
+        column_titles.push(String::new());
+    }
+    column_titles.push("Total".into());
     let mut table = Table::new(title, column_titles);
+    let mut subheader = vec![Cell::Empty, Cell::Empty, Cell::Empty];
+    for lbl in &axis_cols.labels {
+        subheader.push(Cell::Text(lbl.clone()));
+    }
+    subheader.push(Cell::Empty);
+    table.push_row(subheader);
 
     let row_totals: Vec<f64> = cells.iter().map(|r| r.iter().sum()).collect();
     let col_totals: Vec<f64> = (0..nc)
@@ -482,7 +651,7 @@ fn crosstab(
         let mut first = true;
         let mut push = |label: &str, values: Vec<Cell>| {
             let mut row = vec![
-                if first {
+                if i == 0 && first {
                     Cell::Text(ds.dict.vars[row_idx].name.clone())
                 } else {
                     Cell::Empty
@@ -498,12 +667,16 @@ fn crosstab(
             table.push_row(row);
             first = false;
         };
+        if valid_n <= 0.0 {
+            push("Count", vec![Cell::Empty; nc + 1]);
+            continue;
+        }
         push(
             "Count",
             cells[i]
                 .iter()
-                .map(|v| count_cell(*v))
-                .chain(std::iter::once(count_cell(row_totals[i])))
+                .map(|v| xtab_count_cell(ds, *v))
+                .chain(std::iter::once(xtab_count_cell(ds, row_totals[i])))
                 .collect(),
         );
         if opts.expected {
@@ -601,8 +774,20 @@ fn crosstab(
         }
     }
 
-    let mut total_values: Vec<Cell> = col_totals.iter().map(|v| count_cell(*v)).collect();
-    total_values.push(count_cell(valid_n));
+    if valid_n <= 0.0 {
+        let mut total_row = vec![
+            Cell::Text("Total".into()),
+            Cell::Empty,
+            Cell::Text("Count".into()),
+        ];
+        total_row.extend(vec![Cell::Empty; nc + 1]);
+        table.push_row(total_row);
+        out.push(table);
+        return;
+    }
+
+    let mut total_values: Vec<Cell> = col_totals.iter().map(|v| xtab_count_cell(ds, *v)).collect();
+    total_values.push(xtab_count_cell(ds, valid_n));
     let mut total_row = vec![
         Cell::Text("Total".into()),
         Cell::Empty,
@@ -615,6 +800,33 @@ fn crosstab(
         expected_row.extend(col_totals.iter().map(|v| num_cell(*v, 2)));
         expected_row.push(num_cell(valid_n, 2));
         table.push_row(expected_row);
+    }
+    if opts.row_pct {
+        let mut r = vec![Cell::Empty, Cell::Empty, Cell::Text("Row %".into())];
+        r.extend(
+            col_totals
+                .iter()
+                .map(|v| pct_cell(100.0 * v / valid_n.max(1e-300))),
+        );
+        r.push(pct_cell(100.0));
+        table.push_row(r);
+    }
+    if opts.col_pct {
+        let mut r = vec![Cell::Empty, Cell::Empty, Cell::Text("Column %".into())];
+        for _ in 0..=nc {
+            r.push(pct_cell(100.0));
+        }
+        table.push_row(r);
+    }
+    if opts.total_pct {
+        let mut r = vec![Cell::Empty, Cell::Empty, Cell::Text("Total %".into())];
+        r.extend(
+            col_totals
+                .iter()
+                .map(|v| pct_cell(100.0 * v / valid_n.max(1e-300))),
+        );
+        r.push(pct_cell(100.0));
+        table.push_row(r);
     }
     out.push(table);
 
@@ -674,14 +886,14 @@ fn crosstab(
             chi.push_row(vec![
                 Cell::Text("Pearson Chi-Square".into()),
                 num_cell(pearson, 2),
-                count_cell(df as f64),
+                xtab_count_cell(ds, df as f64),
                 num_cell(p, 3),
             ]);
             if is_2x2 {
                 chi.push_row(vec![
                     Cell::Text("Continuity Correction".into()),
                     num_cell(cc, 2),
-                    count_cell(1.0),
+                    xtab_count_cell(ds, 1.0),
                     num_cell(dist::chi2_sf(cc, 1.0), 3),
                     Cell::Empty,
                     Cell::Empty,
@@ -690,7 +902,7 @@ fn crosstab(
             chi.push_row(vec![
                 Cell::Text("Likelihood Ratio".into()),
                 num_cell(lr, 2),
-                count_cell(df as f64),
+                xtab_count_cell(ds, df as f64),
                 num_cell(dist::chi2_sf(lr, df as f64), 3),
             ]);
             if is_2x2 {
@@ -708,49 +920,59 @@ fn crosstab(
                     num_cell(two, 3),
                     num_cell(one, 3),
                 ]);
-                // Linear-by-linear association on the 2x2 scores.
-                if let (Some(x0), Some(x1)) = (cat_score(&axis_rows, 0), cat_score(&axis_rows, 1))
-                    && let (Some(y0), Some(y1)) =
-                        (cat_score(&axis_cols, 0), cat_score(&axis_cols, 1))
-                {
-                    let mut sx = 0.0;
-                    let mut sy = 0.0;
-                    let mut sxx = 0.0;
-                    let mut syy = 0.0;
-                    let mut sxy = 0.0;
-                    for (i, row) in cells.iter().take(2).enumerate() {
-                        for (j, &o) in row.iter().take(2).enumerate() {
-                            let x = if i == 0 { x0 } else { x1 };
-                            let y = if j == 0 { y0 } else { y1 };
-                            sx += o * x;
-                            sy += o * y;
-                            sxx += o * x * x;
-                            syy += o * y * y;
-                            sxy += o * x * y;
+            }
+            // Linear-by-linear association for any numeric r x c table.
+            if ds.dict.vars[row_idx].is_numeric() && ds.dict.vars[col_idx].is_numeric() {
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                let mut sxx = 0.0;
+                let mut syy = 0.0;
+                let mut sxy = 0.0;
+                for (i, row) in cells.iter().enumerate() {
+                    if let Some(x) = cat_score(&axis_rows, i) {
+                        for (j, &o) in row.iter().enumerate() {
+                            if let Some(y) = cat_score(&axis_cols, j) {
+                                sx += o * x;
+                                sy += o * y;
+                                sxx += o * x * x;
+                                syy += o * y * y;
+                                sxy += o * x * y;
+                            }
                         }
                     }
-                    let cov = sxy - sx * sy / valid_n.max(1e-300);
-                    let vx = sxx - sx * sx / valid_n.max(1e-300);
-                    let vy = syy - sy * sy / valid_n.max(1e-300);
-                    if vx > 0.0 && vy > 0.0 {
-                        let r = cov / (vx * vy).sqrt();
-                        let l2 = (valid_n - 1.0) * r * r;
-                        chi.push_row(vec![
-                            Cell::Text("Linear-by-Linear Association".into()),
-                            num_cell(l2, 2),
-                            count_cell(1.0),
-                            num_cell(dist::chi2_sf(l2, 1.0), 3),
-                        ]);
+                }
+                let cov = sxy - sx * sy / valid_n.max(1e-300);
+                let vx = sxx - sx * sx / valid_n.max(1e-300);
+                let vy = syy - sy * sy / valid_n.max(1e-300);
+                if vx > 0.0 && vy > 0.0 {
+                    let r = cov / (vx * vy).sqrt();
+                    let l2 = (valid_n - 1.0) * r * r;
+                    let mut lrow = vec![
+                        Cell::Text("Linear-by-Linear Association".into()),
+                        num_cell(l2, 2),
+                        xtab_count_cell(ds, 1.0),
+                        num_cell(dist::chi2_sf(l2, 1.0), 3),
+                    ];
+                    if is_2x2 {
+                        lrow.push(Cell::Empty);
+                        lrow.push(Cell::Empty);
                     }
+                    chi.push_row(lrow);
                 }
             }
-            let mut n_row = vec![Cell::Text("N of Valid Cases".into()), count_cell(valid_n)];
+            let mut n_row = vec![
+                Cell::Text("N of Valid Cases".into()),
+                xtab_count_cell(ds, valid_n),
+            ];
             for _ in 0..pad {
                 n_row.push(Cell::Empty);
             }
             chi.push_row(n_row);
         } else {
-            let mut n_row = vec![Cell::Text("N of Valid Cases".into()), count_cell(valid_n)];
+            let mut n_row = vec![
+                Cell::Text("N of Valid Cases".into()),
+                xtab_count_cell(ds, valid_n),
+            ];
             for _ in 0..pad {
                 n_row.push(Cell::Empty);
             }
@@ -878,5 +1100,269 @@ fn cat_score(axis: &Axis, index: usize) -> Option<f64> {
     match axis.cats.get(index)? {
         CatKey::Num(v) => Some(*v),
         CatKey::Str(_) => Some(index as f64 + 1.0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crosstab_3way(
+    out: &mut Vec<Table>,
+    ds: &stubhead_core::Dataset,
+    row_idx: usize,
+    col_idx: usize,
+    layer_idx: usize,
+    include_missing: bool,
+    opts: &Options,
+    bounds: &HashMap<usize, (i64, i64)>,
+) {
+    let total_weight: f64 = (0..ds.n_cases()).map(|c| case_weight(ds, c)).sum();
+    let valid_cases: Vec<usize> = (0..ds.n_cases())
+        .filter(|&c| {
+            case_weight(ds, c) > 0.0
+                && case_usable(ds, row_idx, c, include_missing)
+                && case_usable(ds, col_idx, c, include_missing)
+                && case_usable(ds, layer_idx, c, include_missing)
+                && case_in_bounds(ds, row_idx, c, bounds)
+                && case_in_bounds(ds, col_idx, c, bounds)
+                && case_in_bounds(ds, layer_idx, c, bounds)
+        })
+        .collect();
+    let valid_n: f64 = valid_cases.iter().map(|&c| case_weight(ds, c)).sum();
+    let axis_layer = build_axis(ds, layer_idx, &valid_cases, include_missing, bounds);
+    let axis_cols = build_axis(ds, col_idx, &valid_cases, include_missing, bounds);
+    let nc = axis_cols.cats.len();
+
+    let title = format!(
+        "{} × {} × {}",
+        ds.dict.vars[row_idx].name, ds.dict.vars[col_idx].name, ds.dict.vars[layer_idx].name
+    );
+
+    let mut summary = Table::new(
+        "Summary",
+        vec![
+            "".into(),
+            "Cases".into(),
+            "".into(),
+            "".into(),
+            "".into(),
+            "".into(),
+            "".into(),
+        ],
+    );
+    summary.push_row(vec![
+        Cell::Empty,
+        Cell::Text("Valid".into()),
+        Cell::Empty,
+        Cell::Text("Missing".into()),
+        Cell::Empty,
+        Cell::Text("Total".into()),
+        Cell::Empty,
+    ]);
+    summary.push_row(vec![
+        Cell::Empty,
+        Cell::Text("N".into()),
+        Cell::Text("Percent".into()),
+        Cell::Text("N".into()),
+        Cell::Text("Percent".into()),
+        Cell::Text("N".into()),
+        Cell::Text("Percent".into()),
+    ]);
+    summary.push_row(vec![
+        Cell::Text(title.clone()),
+        xtab_count_cell(ds, valid_n),
+        pct_cell(100.0 * valid_n / total_weight.max(1e-300)),
+        xtab_count_cell(ds, total_weight - valid_n),
+        pct_cell(100.0 * (total_weight - valid_n) / total_weight.max(1e-300)),
+        xtab_count_cell(ds, total_weight),
+        pct_cell(100.0),
+    ]);
+    out.push(summary);
+
+    let mut col_titles = vec!["".into(), "".into(), "".into(), "".into(), "".into()];
+    if nc > 0 {
+        col_titles.push(ds.dict.vars[col_idx].name.clone());
+        for _ in 1..nc {
+            col_titles.push(String::new());
+        }
+    }
+    col_titles.push("Total".into());
+    let mut table = Table::new(title, col_titles);
+    let mut subheader = vec![
+        Cell::Empty,
+        Cell::Empty,
+        Cell::Empty,
+        Cell::Empty,
+        Cell::Empty,
+    ];
+    for lbl in &axis_cols.labels {
+        subheader.push(Cell::Text(lbl.clone()));
+    }
+    subheader.push(Cell::Empty);
+    table.push_row(subheader);
+
+    let mut chi = Table::new(
+        "Chi-Square Tests",
+        vec![
+            "".into(),
+            "".into(),
+            "".into(),
+            "Value".into(),
+            "df".into(),
+            "Asymptotic Sig. (2-tailed)".into(),
+        ],
+    );
+
+    for (li, layer_lbl) in axis_layer.labels.iter().enumerate() {
+        let layer_cases: Vec<usize> = valid_cases
+            .iter()
+            .copied()
+            .filter(|&c| cat_index(&axis_layer, ds, c) == Some(li))
+            .collect();
+        let axis_rows = build_axis(ds, row_idx, &layer_cases, include_missing, bounds);
+        let nr = axis_rows.cats.len();
+        let mut cells = vec![vec![0.0f64; nc]; nr];
+        let mut layer_n = 0.0;
+        for &c in &layer_cases {
+            if let (Some(i), Some(j)) = (cat_index(&axis_rows, ds, c), cat_index(&axis_cols, ds, c))
+            {
+                let w = case_weight(ds, c);
+                cells[i][j] += w;
+                layer_n += w;
+            }
+        }
+        let row_totals: Vec<f64> = cells.iter().map(|r| r.iter().sum()).collect();
+        let col_totals: Vec<f64> = (0..nc)
+            .map(|j| (0..nr).map(|i| cells[i][j]).sum())
+            .collect();
+
+        for (i, row_lbl) in axis_rows.labels.iter().enumerate() {
+            let mut row = vec![
+                if li == 0 && i == 0 {
+                    Cell::Text(ds.dict.vars[layer_idx].name.clone())
+                } else {
+                    Cell::Empty
+                },
+                if i == 0 {
+                    Cell::Text(layer_lbl.clone())
+                } else {
+                    Cell::Empty
+                },
+                if i == 0 {
+                    Cell::Text(ds.dict.vars[row_idx].name.clone())
+                } else {
+                    Cell::Empty
+                },
+                Cell::Text(row_lbl.clone()),
+                Cell::Text("Count".into()),
+            ];
+            for &val in cells[i].iter().take(nc) {
+                row.push(xtab_count_cell(ds, val));
+            }
+            row.push(xtab_count_cell(ds, row_totals[i]));
+            table.push_row(row);
+        }
+        let mut tot = vec![
+            Cell::Empty,
+            Cell::Empty,
+            Cell::Text("Total".into()),
+            Cell::Empty,
+            Cell::Text("Count".into()),
+        ];
+        for &ct in &col_totals {
+            tot.push(xtab_count_cell(ds, ct));
+        }
+        tot.push(xtab_count_cell(ds, layer_n));
+        table.push_row(tot);
+
+        if opts.chisq || opts.phi {
+            let df = if nr > 1 && nc > 1 {
+                (nr - 1) * (nc - 1)
+            } else {
+                0
+            };
+            let mut pearson = 0.0;
+            let mut lr = 0.0;
+            for i in 0..nr {
+                for j in 0..nc {
+                    let o = cells[i][j];
+                    let e = row_totals[i] * col_totals[j] / layer_n.max(1e-300);
+                    if e > 0.0 {
+                        pearson += (o - e).powi(2) / e;
+                        if o > 0.0 {
+                            lr += o * (o / e).ln();
+                        }
+                    }
+                }
+            }
+            lr *= 2.0;
+            if df > 0 {
+                chi.push_row(vec![
+                    if li == 0 {
+                        Cell::Text(ds.dict.vars[layer_idx].name.clone())
+                    } else {
+                        Cell::Empty
+                    },
+                    Cell::Text(layer_lbl.clone()),
+                    Cell::Text("Pearson Chi-Square".into()),
+                    num_cell(pearson, 2),
+                    count_cell(df as f64),
+                    num_cell(dist::chi2_sf(pearson, df as f64), 3),
+                ]);
+                chi.push_row(vec![
+                    Cell::Empty,
+                    Cell::Empty,
+                    Cell::Text("Likelihood Ratio".into()),
+                    num_cell(lr, 2),
+                    count_cell(df as f64),
+                    num_cell(dist::chi2_sf(lr, df as f64), 3),
+                ]);
+                if ds.dict.vars[row_idx].is_numeric() && ds.dict.vars[col_idx].is_numeric() {
+                    let mut sx = 0.0;
+                    let mut sy = 0.0;
+                    let mut sxx = 0.0;
+                    let mut syy = 0.0;
+                    let mut sxy = 0.0;
+                    for (i, row) in cells.iter().enumerate() {
+                        if let Some(x) = cat_score(&axis_rows, i) {
+                            for (j, &o) in row.iter().enumerate() {
+                                if let Some(y) = cat_score(&axis_cols, j) {
+                                    sx += o * x;
+                                    sy += o * y;
+                                    sxx += o * x * x;
+                                    syy += o * y * y;
+                                    sxy += o * x * y;
+                                }
+                            }
+                        }
+                    }
+                    let cov = sxy - sx * sy / layer_n.max(1e-300);
+                    let vx = sxx - sx * sx / layer_n.max(1e-300);
+                    let vy = syy - sy * sy / layer_n.max(1e-300);
+                    if vx > 0.0 && vy > 0.0 {
+                        let r = cov / (vx * vy).sqrt();
+                        let l2 = (layer_n - 1.0) * r * r;
+                        chi.push_row(vec![
+                            Cell::Empty,
+                            Cell::Empty,
+                            Cell::Text("Linear-by-Linear Association".into()),
+                            num_cell(l2, 2),
+                            count_cell(1.0),
+                            num_cell(dist::chi2_sf(l2, 1.0), 3),
+                        ]);
+                    }
+                }
+                chi.push_row(vec![
+                    Cell::Empty,
+                    Cell::Empty,
+                    Cell::Text("N of Valid Cases".into()),
+                    xtab_count_cell(ds, layer_n),
+                    Cell::Empty,
+                    Cell::Empty,
+                ]);
+            }
+        }
+    }
+    out.push(table);
+    if (opts.chisq || opts.phi) && !chi.rows.is_empty() {
+        out.push(chi);
     }
 }

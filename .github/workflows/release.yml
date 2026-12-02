@@ -47,9 +47,9 @@ jobs:
         shell: bash
         env:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_PASSWORD }}
+          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -67,7 +67,7 @@ jobs:
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security import "${CERT_PATH}" -P "${MAC_CSC_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
 
           IDENTITY="${APPLE_SIGNING_IDENTITY}"
@@ -201,9 +201,9 @@ jobs:
         shell: bash
         env:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_PASSWORD }}
+          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -221,7 +221,7 @@ jobs:
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security import "${CERT_PATH}" -P "${MAC_CSC_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
 
           IDENTITY="${APPLE_SIGNING_IDENTITY}"
@@ -233,14 +233,25 @@ jobs:
             exit 1
           fi
 
+          SIGNED_APP=""
           for app in desktop/src-tauri/target/release/bundle/macos/*.app; do
             [ -d "${app}" ] || continue
             codesign --deep --force --options runtime --timestamp --sign "${IDENTITY}" "${app}"
             codesign --verify --deep --strict --verbose=2 "${app}"
+            SIGNED_APP="${app}"
           done
 
           for dmg in desktop/src-tauri/target/release/bundle/dmg/*.dmg; do
             [ -f "${dmg}" ] || continue
+            if [ -n "${SIGNED_APP}" ]; then
+              DMG_STAGE="${RUNNER_TEMP}/dmg-stage"
+              rm -rf "${DMG_STAGE}" && mkdir -p "${DMG_STAGE}"
+              cp -R "${SIGNED_APP}" "${DMG_STAGE}/"
+              ln -s /Applications "${DMG_STAGE}/Applications"
+              rm -f "${dmg}"
+              hdiutil create -volname "Stubhead" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${dmg}"
+              rm -rf "${DMG_STAGE}"
+            fi
             codesign --force --timestamp --sign "${IDENTITY}" "${dmg}"
             if [ -n "${APPLE_ID}" ] && [ -n "${APPLE_APP_PASSWORD}" ] && [ -n "${APPLE_TEAM_ID}" ]; then
               xcrun notarytool submit "${dmg}" \

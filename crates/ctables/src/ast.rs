@@ -1,6 +1,6 @@
 //! AST types for parsed SPSS `CTABLES` commands.
 
-use stubhead_core::FormatKind;
+use stubhead_core::{FormatKind, MrSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct CtablesSpec {
@@ -17,6 +17,10 @@ pub struct CtablesSpec {
     pub hide_small_counts: Option<f64>,
     pub compare_test: Option<CompareTestSpec>,
     pub format: FormatSpec,
+    /// `/MRSETS COUNTDUPLICATES=YES|NO` (default `false` = `NO`).
+    pub mrsets_count_duplicates: bool,
+    /// Optional inline `/MDGROUP` and `/MCGROUP` definitions inside `CTABLES`.
+    pub inline_mrsets: Vec<MrSet>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,9 +77,13 @@ impl StatSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatKind {
     Count,
+    Responses,
     ColPct,
     RowPct,
     TablePct,
+    ColPctResponses,
+    RowPctResponses,
+    TablePctResponses,
     Mean,
     StdDev,
     SeMean,
@@ -112,16 +120,25 @@ impl StatKind {
     pub fn is_pct(self) -> bool {
         matches!(
             self,
-            StatKind::ColPct | StatKind::RowPct | StatKind::TablePct
+            StatKind::ColPct
+                | StatKind::RowPct
+                | StatKind::TablePct
+                | StatKind::ColPctResponses
+                | StatKind::RowPctResponses
+                | StatKind::TablePctResponses
         )
     }
 
     pub fn default_label(self) -> String {
         match self {
             StatKind::Count => "Count".to_string(),
+            StatKind::Responses => "Responses".to_string(),
             StatKind::ColPct => "Column %".to_string(),
             StatKind::RowPct => "Row %".to_string(),
             StatKind::TablePct => "Table %".to_string(),
+            StatKind::ColPctResponses => "Column Responses %".to_string(),
+            StatKind::RowPctResponses => "Row Responses %".to_string(),
+            StatKind::TablePctResponses => "Table Responses %".to_string(),
             StatKind::Mean => "Mean".to_string(),
             StatKind::StdDev => "Standard Deviation".to_string(),
             StatKind::SeMean => "Standard Error of Mean".to_string(),
@@ -140,12 +157,19 @@ impl StatKind {
 
     pub fn default_format(self) -> CellFormat {
         match self {
-            StatKind::Count | StatKind::ValidN | StatKind::TotalN => CellFormat {
-                kind: FormatKind::F,
-                width: 8,
-                decimals: 0,
-            },
-            StatKind::ColPct | StatKind::RowPct | StatKind::TablePct => CellFormat {
+            StatKind::Count | StatKind::Responses | StatKind::ValidN | StatKind::TotalN => {
+                CellFormat {
+                    kind: FormatKind::F,
+                    width: 8,
+                    decimals: 0,
+                }
+            }
+            StatKind::ColPct
+            | StatKind::RowPct
+            | StatKind::TablePct
+            | StatKind::ColPctResponses
+            | StatKind::RowPctResponses
+            | StatKind::TablePctResponses => CellFormat {
                 kind: FormatKind::Pct,
                 width: 40,
                 decimals: 1,

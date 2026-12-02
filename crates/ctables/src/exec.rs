@@ -6,7 +6,8 @@ use stubhead_core::{Cell, ColumnValues, Dataset, Format, FormatKind, Result, Ses
 
 use crate::ast::*;
 use crate::planner::{
-    AxisLeaf, CatEntry, CatEntryKind, CatKey, DimSegment, PlannedTable, resolve_ptarget_keys,
+    AxisLeaf, CatEntry, CatEntryKind, CatKey, DimSegment, MrEntryKind, MrKindResolved,
+    PlannedTable, case_matches_dichotomy_var, case_mc_var_key, resolve_ptarget_keys,
 };
 use crate::stats::{
     WeightedStats, case_weight, column_letter, is_sysmiss, is_valid_case, spss_round,
@@ -31,6 +32,7 @@ pub fn execute_table(session: &mut Session, spec: &CtablesSpec, plan: &PlannedTa
         ds,
         weights: &weights,
         pcompute_map: &pcompute_map,
+        count_duplicates: spec.mrsets_count_duplicates,
     };
 
     // Ensure at least one synthetic row/layer leaf when omitted.
@@ -156,6 +158,20 @@ fn compute_weights(
                     break;
                 }
             }
+            if w > 0.0 {
+                for mr in &plan.all_mrsets {
+                    if !case_is_valid_mrset(
+                        ds,
+                        &mr.kind,
+                        &mr.member_vars,
+                        mr.include_user_missing,
+                        case,
+                    ) {
+                        w = 0.0;
+                        break;
+                    }
+                }
+            }
         }
         weights.push(w);
     }
@@ -175,6 +191,7 @@ fn collect_include_missing(plan: &PlannedTable) -> HashMap<usize, bool> {
                 DimSegment::Cat(c) => {
                     map.insert(c.var_idx, c.include_user_missing);
                 }
+                DimSegment::Mr(_) => {}
                 DimSegment::Scale {
                     var_idx,
                     include_user_missing,
@@ -219,6 +236,7 @@ struct EvalCtx<'a> {
     ds: &'a Dataset,
     weights: &'a [f64],
     pcompute_map: &'a HashMap<&'a str, &'a PComputeSpec>,
+    count_duplicates: bool,
 }
 
 /// Returns `(value, base_count_for_hidesmallcounts, pcompute_format_override)`.
@@ -351,7 +369,7 @@ fn eval_cell(
     if let Some((svar_idx, s_inc_missing)) = scale_var {
         let ws = accumulate_scale(ctx, layer, row, col, svar_idx, s_inc_missing);
         let val = match stat {
-            StatKind::Count | StatKind::ValidN => ws.valid_n(),
+            StatKind::Count | StatKind::Responses | StatKind::ValidN => ws.valid_n(),
             StatKind::TotalN => ws.total_n(),
             StatKind::Mean => ws.mean(),
             StatKind::StdDev => ws.stddev(),
@@ -364,7 +382,7 @@ fn eval_cell(
             StatKind::Sum => ws.sum(),
             StatKind::Mode => ws.mode(),
             StatKind::Ptile(p) => ws.aempirical_ptile(p),
-            StatKind::ColPct => {
+            StatKind::ColPct | StatKind::ColPctResponses => {
                 let num = ws.valid_n();
                 let den = weighted_count_universe(ctx, layer, row, col, true, false);
                 if den > 0.0 {
@@ -373,7 +391,7 @@ fn eval_cell(
                     f64::NAN
                 }
             }
-            StatKind::RowPct => {
+            StatKind::RowPct | StatKind::RowPctResponses => {
                 let num = ws.valid_n();
                 let den = weighted_count_universe(ctx, layer, row, col, false, true);
                 if den > 0.0 {
@@ -382,7 +400,7 @@ fn eval_cell(
                     f64::NAN
                 }
             }
-            StatKind::TablePct => {
+            StatKind::TablePct | StatKind::TablePctResponses => {
                 let num = ws.valid_n();
                 let den = weighted_count_universe(ctx, layer, row, col, true, true);
                 if den > 0.0 {
@@ -395,11 +413,12 @@ fn eval_cell(
         return (val, ws.valid_n(), None);
     }
 
-    // Pure categorical cell.
+    // Pure categorical / multiple response cell.
     let count = weighted_count_exact(ctx, layer, row, col);
     let val = match stat {
-        StatKind::Count | StatKind::ValidN => count,
-        StatKind::TotalN => weighted_count_totaln(ctx, layer, row, col),
+        StatKind::Count => count,
+        StatKind::Responses => weighted_responses_exact(ctx, layer, row, col),
+        StatKind::ValidN | StatKind::TotalN => weighted_cases_unique(ctx, layer, row, col),
         StatKind::ColPct => {
             let den = weighted_count_universe(ctx, layer, row, col, true, false);
             if den > 0.0 {
@@ -420,6 +439,33 @@ fn eval_cell(
             let den = weighted_count_universe(ctx, layer, row, col, true, true);
             if den > 0.0 {
                 100.0 * count / den
+            } else {
+                f64::NAN
+            }
+        }
+        StatKind::ColPctResponses => {
+            let num = weighted_responses_exact(ctx, layer, row, col);
+            let den = weighted_responses_universe(ctx, layer, row, col, true, false);
+            if den > 0.0 {
+                100.0 * num / den
+            } else {
+                f64::NAN
+            }
+        }
+        StatKind::RowPctResponses => {
+            let num = weighted_responses_exact(ctx, layer, row, col);
+            let den = weighted_responses_universe(ctx, layer, row, col, false, true);
+            if den > 0.0 {
+                100.0 * num / den
+            } else {
+                f64::NAN
+            }
+        }
+        StatKind::TablePctResponses => {
+            let num = weighted_responses_exact(ctx, layer, row, col);
+            let den = weighted_responses_universe(ctx, layer, row, col, true, true);
+            if den > 0.0 {
+                100.0 * num / den
             } else {
                 f64::NAN
             }
@@ -564,6 +610,24 @@ where
     }
 }
 
+fn case_is_valid_mrset(
+    ds: &Dataset,
+    kind: &MrKindResolved,
+    member_vars: &[usize],
+    include_user_missing: bool,
+    case: usize,
+) -> bool {
+    match kind {
+        MrKindResolved::Dichotomy { counted } => member_vars
+            .iter()
+            .any(|&v| case_matches_dichotomy_var(ds, v, counted, include_user_missing, case)),
+        MrKindResolved::Category { base_universe } => member_vars.iter().any(|&v| {
+            case_mc_var_key(ds, v, include_user_missing, case)
+                .is_some_and(|(k, _)| base_universe.contains(&k))
+        }),
+    }
+}
+
 fn case_matches_segment(ds: &Dataset, seg: &DimSegment, case: usize, use_universe: bool) -> bool {
     match seg {
         DimSegment::Scale { .. } => true,
@@ -578,6 +642,128 @@ fn case_matches_segment(ds: &Dataset, seg: &DimSegment, case: usize, use_univers
                 CatEntryKind::Value(k) => *k == ck,
                 CatEntryKind::Subtotal(keys) | CatEntryKind::Total(keys) => keys.contains(&ck),
                 CatEntryKind::Computed { .. } => false,
+            }
+        }
+        DimSegment::Mr(m) => {
+            if use_universe {
+                return case_is_valid_mrset(
+                    ds,
+                    &m.kind,
+                    &m.member_vars,
+                    m.include_user_missing,
+                    case,
+                );
+            }
+            match &m.entry.kind {
+                MrEntryKind::DichotomyVar(v_idx) => match &m.kind {
+                    MrKindResolved::Dichotomy { counted } => case_matches_dichotomy_var(
+                        ds,
+                        *v_idx,
+                        counted,
+                        m.include_user_missing,
+                        case,
+                    ),
+                    MrKindResolved::Category { .. } => false,
+                },
+                MrEntryKind::CategoryVal(key) => m.member_vars.iter().any(|&v| {
+                    case_mc_var_key(ds, v, m.include_user_missing, case)
+                        .is_some_and(|(k, _)| k == *key)
+                }),
+                MrEntryKind::Total => {
+                    case_is_valid_mrset(ds, &m.kind, &m.member_vars, m.include_user_missing, case)
+                }
+            }
+        }
+    }
+}
+
+fn segment_count_mult(
+    ds: &Dataset,
+    seg: &DimSegment,
+    case: usize,
+    use_universe: bool,
+    count_duplicates: bool,
+) -> usize {
+    if !use_universe
+        && count_duplicates
+        && let DimSegment::Mr(m) = seg
+        && let MrEntryKind::CategoryVal(key) = &m.entry.kind
+    {
+        return m
+            .member_vars
+            .iter()
+            .filter(|&&v| {
+                case_mc_var_key(ds, v, m.include_user_missing, case).is_some_and(|(k, _)| k == *key)
+            })
+            .count();
+    }
+    usize::from(case_matches_segment(ds, seg, case, use_universe))
+}
+
+fn segment_resp_mult(
+    ds: &Dataset,
+    seg: &DimSegment,
+    case: usize,
+    use_universe: bool,
+    count_duplicates: bool,
+) -> usize {
+    match seg {
+        DimSegment::Scale { .. } => 1,
+        DimSegment::Cat(_) => usize::from(case_matches_segment(ds, seg, case, use_universe)),
+        DimSegment::Mr(m) => {
+            if use_universe || matches!(m.entry.kind, MrEntryKind::Total) {
+                match &m.kind {
+                    MrKindResolved::Dichotomy { counted } => m
+                        .member_vars
+                        .iter()
+                        .filter(|&&v| {
+                            case_matches_dichotomy_var(ds, v, counted, m.include_user_missing, case)
+                        })
+                        .count(),
+                    MrKindResolved::Category { base_universe } => {
+                        if count_duplicates {
+                            m.member_vars
+                                .iter()
+                                .filter(|&&v| {
+                                    case_mc_var_key(ds, v, m.include_user_missing, case)
+                                        .is_some_and(|(k, _)| base_universe.contains(&k))
+                                })
+                                .count()
+                        } else {
+                            let mut seen: Vec<CatKey> = Vec::new();
+                            for &v in &m.member_vars {
+                                if let Some((k, _)) =
+                                    case_mc_var_key(ds, v, m.include_user_missing, case)
+                                    && base_universe.contains(&k)
+                                    && !seen.contains(&k)
+                                {
+                                    seen.push(k);
+                                }
+                            }
+                            seen.len()
+                        }
+                    }
+                }
+            } else {
+                match &m.entry.kind {
+                    MrEntryKind::DichotomyVar(_) => {
+                        usize::from(case_matches_segment(ds, seg, case, false))
+                    }
+                    MrEntryKind::CategoryVal(key) => {
+                        if count_duplicates {
+                            m.member_vars
+                                .iter()
+                                .filter(|&&v| {
+                                    case_mc_var_key(ds, v, m.include_user_missing, case)
+                                        .is_some_and(|(k, _)| k == *key)
+                                })
+                                .count()
+                        } else {
+                            usize::from(case_matches_segment(ds, seg, case, false))
+                        }
+                    }
+                    MrEntryKind::Total => unreachable!(),
+                }
             }
         }
     }
@@ -605,7 +791,105 @@ fn case_matches_leaf(ds: &Dataset, leaf: &AxisLeaf, case: usize, use_universe: b
         .all(|seg| case_matches_segment(ds, seg, case, use_universe))
 }
 
+fn leaf_count_mult(
+    ds: &Dataset,
+    leaf: &AxisLeaf,
+    case: usize,
+    use_universe: bool,
+    count_duplicates: bool,
+) -> usize {
+    let mut prod = 1usize;
+    for seg in &leaf.segments {
+        let m = segment_count_mult(ds, seg, case, use_universe, count_duplicates);
+        if m == 0 {
+            return 0;
+        }
+        prod *= m;
+    }
+    prod
+}
+
+fn leaf_resp_mult(
+    ds: &Dataset,
+    leaf: &AxisLeaf,
+    case: usize,
+    use_universe: bool,
+    count_duplicates: bool,
+) -> usize {
+    let mut prod = 1usize;
+    for seg in &leaf.segments {
+        let m = segment_resp_mult(ds, seg, case, use_universe, count_duplicates);
+        if m == 0 {
+            return 0;
+        }
+        prod *= m;
+    }
+    prod
+}
+
 fn weighted_count_exact(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    col: Option<&AxisLeaf>,
+) -> f64 {
+    let mut sum = 0.0;
+    for (case, &w) in ctx.weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let ml = leaf_count_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
+            continue;
+        }
+        let mr = leaf_count_mult(ctx.ds, row, case, false, ctx.count_duplicates);
+        if mr == 0 {
+            continue;
+        }
+        let mc = match col {
+            Some(c) => leaf_count_mult(ctx.ds, c, case, false, ctx.count_duplicates),
+            None => 1,
+        };
+        if mc == 0 {
+            continue;
+        }
+        sum += w * ((ml * mr * mc) as f64);
+    }
+    sum
+}
+
+fn weighted_responses_exact(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    col: Option<&AxisLeaf>,
+) -> f64 {
+    let mut sum = 0.0;
+    for (case, &w) in ctx.weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let ml = leaf_resp_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
+            continue;
+        }
+        let mr = leaf_resp_mult(ctx.ds, row, case, false, ctx.count_duplicates);
+        if mr == 0 {
+            continue;
+        }
+        let mc = match col {
+            Some(c) => leaf_resp_mult(ctx.ds, c, case, false, ctx.count_duplicates),
+            None => 1,
+        };
+        if mc == 0 {
+            continue;
+        }
+        sum += w * ((ml * mr * mc) as f64);
+    }
+    sum
+}
+
+fn weighted_cases_unique(
     ctx: &EvalCtx<'_>,
     layer: &AxisLeaf,
     row: &AxisLeaf,
@@ -632,17 +916,6 @@ fn weighted_count_exact(
     sum
 }
 
-fn weighted_count_totaln(
-    ctx: &EvalCtx<'_>,
-    layer: &AxisLeaf,
-    row: &AxisLeaf,
-    col: Option<&AxisLeaf>,
-) -> f64 {
-    // TotalN on categorical variables counts cases matching the exact category
-    // (same as Count for a specific category, or total dataset N when unconstrained).
-    weighted_count_exact(ctx, layer, row, col)
-}
-
 fn weighted_count_universe(
     ctx: &EvalCtx<'_>,
     layer: &AxisLeaf,
@@ -656,18 +929,65 @@ fn weighted_count_universe(
         if w <= 0.0 {
             continue;
         }
-        if !case_matches_leaf(ctx.ds, layer, case, false) {
+        let ml = leaf_count_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
             continue;
         }
-        if !case_matches_leaf(ctx.ds, row, case, relax_row) {
+        let mr = if relax_row {
+            usize::from(case_matches_leaf(ctx.ds, row, case, true))
+        } else {
+            leaf_count_mult(ctx.ds, row, case, false, ctx.count_duplicates)
+        };
+        if mr == 0 {
             continue;
         }
-        if let Some(c) = col
-            && !case_matches_leaf(ctx.ds, c, case, relax_col)
-        {
+        let mc = match col {
+            Some(c) => {
+                if relax_col {
+                    usize::from(case_matches_leaf(ctx.ds, c, case, true))
+                } else {
+                    leaf_count_mult(ctx.ds, c, case, false, ctx.count_duplicates)
+                }
+            }
+            None => 1,
+        };
+        if mc == 0 {
             continue;
         }
-        sum += w;
+        sum += w * ((ml * mr * mc) as f64);
+    }
+    sum
+}
+
+fn weighted_responses_universe(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    col: Option<&AxisLeaf>,
+    relax_row: bool,
+    relax_col: bool,
+) -> f64 {
+    let mut sum = 0.0;
+    for (case, &w) in ctx.weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let ml = leaf_resp_mult(ctx.ds, layer, case, false, ctx.count_duplicates);
+        if ml == 0 {
+            continue;
+        }
+        let mr = leaf_resp_mult(ctx.ds, row, case, relax_row, ctx.count_duplicates);
+        if mr == 0 {
+            continue;
+        }
+        let mc = match col {
+            Some(c) => leaf_resp_mult(ctx.ds, c, case, relax_col, ctx.count_duplicates),
+            None => 1,
+        };
+        if mc == 0 {
+            continue;
+        }
+        sum += w * ((ml * mr * mc) as f64);
     }
     sum
 }
@@ -731,7 +1051,7 @@ fn format_value_cell(
 
     // /HIDESMALLCOUNTS hides non-zero counts strictly less than threshold.
     if let Some(threshold) = spec.hide_small_counts
-        && stat.kind == StatKind::Count
+        && matches!(stat.kind, StatKind::Count | StatKind::Responses)
         && base_count.is_finite()
         && base_count > 0.0
         && base_count < threshold
@@ -740,7 +1060,7 @@ fn format_value_cell(
     }
 
     // /FORMAT EMPTY handling for zero counts.
-    if stat.kind == StatKind::Count && val == 0.0 {
+    if matches!(stat.kind, StatKind::Count | StatKind::Responses) && val == 0.0 {
         return match &spec.format.empty {
             EmptyCell::Zero => Cell::Num(0.0, fmt.decimals),
             EmptyCell::Blank => Cell::Empty,
@@ -796,6 +1116,12 @@ fn stub_slots_for_segments(segments: &[DimSegment]) -> Vec<String> {
                 }
                 out.push(c.entry.label.clone());
             }
+            DimSegment::Mr(m) => {
+                if let Some(vl) = &m.var_label {
+                    out.push(vl.clone());
+                }
+                out.push(m.entry.label.clone());
+            }
             DimSegment::Scale { var_label, .. } => {
                 if let Some(vl) = var_label {
                     out.push(vl.clone());
@@ -813,6 +1139,10 @@ fn col_path_label(col: &AxisLeaf) -> String {
             DimSegment::Cat(c) => match &c.var_label {
                 Some(vl) => parts.push(format!("{vl}: {}", c.entry.label)),
                 None => parts.push(c.entry.label.clone()),
+            },
+            DimSegment::Mr(m) => match &m.var_label {
+                Some(vl) => parts.push(format!("{vl}: {}", m.entry.label)),
+                None => parts.push(m.entry.label.clone()),
             },
             DimSegment::Scale { var_label, .. } => {
                 if let Some(vl) = var_label {
@@ -1075,6 +1405,24 @@ struct CompareResult {
     beaten: HashMap<(usize, usize, usize), String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CompareGroupKey {
+    Var(usize),
+    Mr(String),
+}
+
+fn leaf_has_total(leaf: &AxisLeaf) -> bool {
+    leaf.segments.iter().any(|s| {
+        matches!(
+            s,
+            DimSegment::Cat(c) if matches!(c.entry.kind, CatEntryKind::Total(_))
+        ) || matches!(
+            s,
+            DimSegment::Mr(m) if matches!(m.entry.kind, MrEntryKind::Total)
+        )
+    })
+}
+
 fn run_compare_test(
     ctx: &EvalCtx<'_>,
     ct: &CompareTestSpec,
@@ -1082,14 +1430,16 @@ fn run_compare_test(
     rows: &[AxisLeaf],
     cols: &[AxisLeaf],
 ) -> CompareResult {
-    // Group concrete column leaves by (stack_group, outer_prefix_labels, innermost_var_idx).
-    let mut group_map: BTreeMap<(usize, Vec<String>, usize), Vec<usize>> = BTreeMap::new();
+    // Group concrete column leaves by (stack_group, outer_prefix_labels, innermost_key).
+    let mut group_map: BTreeMap<(usize, Vec<String>, CompareGroupKey), Vec<usize>> =
+        BTreeMap::new();
     for (ci, col) in cols.iter().enumerate() {
         if !col.is_concrete_for_compare() {
             continue;
         }
-        let inner_var_idx = match col.segments.last() {
-            Some(DimSegment::Cat(c)) => c.var_idx,
+        let inner_key = match col.segments.last() {
+            Some(DimSegment::Cat(c)) => CompareGroupKey::Var(c.var_idx),
+            Some(DimSegment::Mr(m)) => CompareGroupKey::Mr(m.set_name.clone()),
             _ => continue,
         };
         let prefix: Vec<String> = if col.segments.len() > 1 {
@@ -1098,7 +1448,7 @@ fn run_compare_test(
             Vec::new()
         };
         group_map
-            .entry((col.stack_group, prefix, inner_var_idx))
+            .entry((col.stack_group, prefix, inner_key))
             .or_default()
             .push(ci);
     }
@@ -1116,16 +1466,7 @@ fn run_compare_test(
 
     for (li, layer) in layers.iter().enumerate() {
         for (ri, row) in rows.iter().enumerate() {
-            if row.has_computed() {
-                continue;
-            }
-            let is_total_row = row.segments.iter().any(|s| {
-                matches!(
-                    s,
-                    DimSegment::Cat(c) if matches!(c.entry.kind, CatEntryKind::Total(_))
-                )
-            });
-            if is_total_row {
+            if row.has_computed() || leaf_has_total(row) {
                 continue;
             }
 
@@ -1256,16 +1597,7 @@ fn render_compare_table(
     for (li, layer) in layers.iter().enumerate() {
         let l_slots = stub_slots_for_segments(&layer.segments);
         for (ri, row) in rows.iter().enumerate() {
-            if row.has_computed() {
-                continue;
-            }
-            let is_total = row.segments.iter().any(|s| {
-                matches!(
-                    s,
-                    DimSegment::Cat(c) if matches!(c.entry.kind, CatEntryKind::Total(_))
-                )
-            });
-            if is_total {
+            if row.has_computed() || leaf_has_total(row) {
                 continue;
             }
             let mut slots = l_slots.clone();

@@ -48,7 +48,7 @@ def main(argv):
     rows.append(run_judge("judge_sav", sav_args, "sav.json"))
     pspp_args = ["--limit", sample] if sample else []
     rows.append(run_judge("judge_pspp", pspp_args, "pspp.json"))
-    for name in ["judge_stats", "judge_spv", "judge_e2e"]:
+    for name in ["judge_stats", "judge_ctables", "judge_spv", "judge_charts", "judge_web", "judge_e2e"]:
         if (JUDGES / f"{name}.py").exists():
             rows.append(run_judge(name, [], f"{name.split('_', 1)[1]}.json"))
 
@@ -66,20 +66,23 @@ def main(argv):
             f"| {r['judge']} | {r.get('passed', 0)} | {r.get('total', 0)} | {r.get('metric', 0):.1f}% |"
         )
     lines.append("")
-    lines.append("## History")
-    lines.append("")
     hist = DOCS / "SCOREBOARD.md"
     if hist.exists():
         old = hist.read_text()
         if "| date |" not in old:
-            old += "\n| date | " + " | ".join(r["judge"] for r in rows) + " |\n"
+            old += "\n## History\n\n| date | " + " | ".join(r["judge"] for r in rows) + " |\n"
             old += "|---|" + "---|" * len(rows) + "\n"
         old += f"| {now} | " + " | ".join(f"{r.get('metric', 0):.1f}%" for r in rows) + " |\n"
-        body = old.split("## History", 1)[1].lstrip("\n")
+        body = old.split("## History")[-1].lstrip("\n")
         head = "\n".join(lines)
         hist.write_text(head + "\n## History\n\n" + body)
     else:
-        hist.write_text("\n".join(lines))
+        lines.append("## History")
+        lines.append("")
+        lines.append("| date | " + " | ".join(r["judge"] for r in rows) + " |")
+        lines.append("|---|" + "---|" * len(rows))
+        lines.append(f"| {now} | " + " | ".join(f"{r.get('metric', 0):.1f}%" for r in rows) + " |")
+        hist.write_text("\n".join(lines) + "\n")
     print(f"wrote {hist}")
     return 0
 

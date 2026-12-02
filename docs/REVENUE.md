@@ -24,7 +24,7 @@ until Adam approves the `stubhead.com` domain.
 * Dev licence for judges: `bench/dev.licence` (gitignored), passed as
   `$STUBHEAD_LICENCE`.
 
-## Proven (sandbox)
+## Proven (sandbox & automated `judge_web.py` 20/20)
 
 1. Pro purchased on `stubhead.fly.dev` with card 4242 4242 4242 4242; Stripe
    redirected to `/thanks`.
@@ -32,11 +32,16 @@ until Adam approves the `stubhead.com` domain.
    signature and issued the Ed25519 key server-side; `/thanks` showed it and
    `/resend` serves it again.
 3. `stubhead licence verify` accepted the key; `/api/run` returns 402 without it
-   and a table with it; the demo stays free.
+   and tables/SVG charts with it; the demo stays free.
+4. **M2 durability & lifecycle (`web-hosted-m2` 20/20):**
+   * SQLite store (`bun:sqlite`) survives full server restarts (Fly volume `/data/stubhead.db`).
+   * `charge.refunded` immediately revokes the licence and rejects `/api/run` (403).
+   * `customer.subscription.deleted` immediately revokes parent Team licence AND cascades revocation to all seat keys.
+   * `customer.subscription.updated` handles tier upgrades and `unpaid`/`canceled` revocation.
+   * Team seat management (`/api/team/seats`) enforces the 5-seat limit (6th seat returns 409) and immediate seat revocation + replacement.
+   * Tenant-isolated Saved Projects (`/api/projects`) and Bearer-authenticated headless Batch API (`/api/batch`).
 
 ## Open
 
-* Durable licence store (single Fly machine today; volume or KV in M2).
-* Revocation on refunds/cancellations (M2).
-* Email delivery of the key (Fastmail) and a support/resend page beyond the link.
-* Live Stripe objects and `stubhead.com` need Adam's approval.
+* Email delivery of the key (Fastmail) and customer portal link on the workbench.
+* Live Stripe objects, `stubhead.com` domain, and code signing certificates (Adam's approval).

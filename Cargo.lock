@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -402,14 +402,14 @@ dependencies = [
 
 [[package]]
 name = "stubhead-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "stubhead-ctables"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stubhead-core",
  "thiserror",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-licence"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-output"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "serde",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-sav"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-stats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stubhead-core",
  "stubhead-ctables",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "stubhead-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stubhead-core",
  "stubhead-output",

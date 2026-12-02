@@ -7,6 +7,11 @@ primary_region = "lhr"
 [env]
   PORT = "3000"
   STUBHEAD_BIN = "/usr/local/bin/stubhead"
+  STUBHEAD_DATA_DIR = "/data"
+
+[[mounts]]
+  source = "stubhead_data"
+  destination = "/data"
 
 [http_service]
   internal_port = 3000

@@ -1,51 +1,43 @@
 # Status
 
-**Milestone:** M1 shipped (2 Dec 2026). Live at https://stubhead.fly.dev on a
-single Fly machine (in-memory datasets/licences; durable store is M2).
+**Milestone:** M2 shipped (2 Dec 2026, `v0.2.0`). Live at https://stubhead.fly.dev
+on a single Fly machine with a mounted persistent SQLite volume (`/data/stubhead.db`).
 
-## Scoreboard (last full run)
+## Scoreboard (last full run: 2026-12-02 01:03 UTC)
 
 | Judge | Result |
 |---|---|
-| SAV vs pyreadstat (read) | 186/186 files, 100% (10 unreadable fixtures skipped) |
-| SAV round-trip (write) | see `bench/out/sav.json` (SavIO2 run) |
-| PSPP conformance | 71/355 scored checks (20.0%) |
-| Statistics vs SciPy/statsmodels | 706/706 cells (100%), including display precision |
-| SPV read/write | 62/62 checks (100%) |
-| End to end (real `.sav` → DESCRIPTIVES → numpy) | 65,167/65,172 cells (99.99%) across 185 files |
+| SAV vs pyreadstat (read & round-trip) | 186/186 files, 100.0% (10 unreadable fixtures skipped) |
+| PSPP conformance | 188/373 scored checks (50.4%, up from 25.1% in M1 — clears ≥ 50% M2 gate) |
+| Statistics vs SciPy/statsmodels | 1,252/1,252 cells (100.0%) across 12 procedures |
+| CTABLES stub-and-banner vs numpy/scipy | 24/24 cases (100.0%, 22 table types + 2 PSPP CSV cases) |
+| SPV read/write | 62/62 checks (100.0%) |
+| Charts (SVG + Chromium + SPV + XLSX) | 90/90 checks (100.0%) across Bar, Line, Histogram, Scatter |
+| Hosted workbench & billing (`web-hosted-m2`) | 20/20 checks (100.0%, SQLite durability, revocation, seats, projects, batch API) |
+| End to end (real `.sav` → DESCRIPTIVES → numpy) | 65,172/65,172 cells (100.0%) across 185 files |
 
 Corpus: 186 system files (PSPP, ReadStat, Dataverse, Zenodo, GitHub samples).
 
 ## What works
 
-* `.sav`/`.zsav` read: bytecode + zlib compression, long names, very long
-  strings, value labels (including long strings), missing rules
-  (One/Discrete/Range/RangePlus/Strings), documents, display parameters,
-  encodings, system-missing sentinels.
-* `.sav` writer, `.por` reader, round-trip judged (SavIO2).
-* Syntax engine: tokenizer, `BEGIN DATA`, DATA LIST (free/fixed), GET FILE,
-  COMPUTE/RECODE/SELECT IF/DO IF/AGGREGATE and more (see conformance number).
-* Statistics: DESCRIPTIVES, FREQUENCIES, CROSSTABS, T-TEST, CORRELATIONS,
-  REGRESSION judged 100% on 420 independently computed cells; display-precision
-  alignment work in progress.
-* Output: SPV read/write (validated against PSPP's own `.spv` fixtures and an
-  independent Python light-member parser), XLSX, HTML; CLI `--spv`/`--xlsx`.
-* CLI: `savdump`, `vars`, `run` (CSV/HTML/XLSX/SPV), `spv`, `licence`.
-* Licence: Ed25519 `SBH1` keys, verified offline; Stripe sandbox Pro/Team/Site.
-* Web workbench: upload/inspect, demo dataset, syntax editor, CSV/HTML output,
-  pricing, `/checkout`, `/thanks` licence issuance, `/resend`, licence gate for
-  uploaded datasets, `/api/stripe-webhook` (signature-verified).
+* `.sav`/`.zsav`/`.por` read & write (including `IMPORT` and `EXPORT`/`XEXPORT` syntax).
+* Syntax engine: tokenizer, `DATA LIST`, `GET FILE`, `GET DATA /TYPE=TXT`, `SAVE`, `IMPORT`/`EXPORT`, `COMPUTE`/`RECODE`/`COUNT`/`AUTORECODE`/`SELECT IF`/`DO IF`/`DO REPEAT`/`LOOP`/`AGGREGATE`/`FLIP`/`RANK`/`MATCH FILES`/`SPLIT FILE`/`TEMPORARY`/`WEIGHT BY`/`FILTER BY`, `DEFINE` macros, `MATRIX`/`MCONVERT`/`MATRIX DATA`, `NPAR TESTS`, `QUICK CLUSTER`, `VARIABLE LEVEL`. (`HOST`/`INCLUDE`/`INSERT` intentionally blocked for hosted security.)
+* Custom Tables (`crates/ctables`): full stub-and-banner engine (`/TABLE` `+`, `>`, `BY`, `/CATEGORIES` totals/subtotals, `/PCOMPUTE` net boxes & NPS, `/PPROPERTIES`, `/SLABELS`, `/CLABELS`, `/VLABELS`, `/TITLES`, `/WEIGHT`, `/HIDESMALLCOUNTS`, `/COMPARETEST`/`/SIGTEST`, SPSS 32 AEMPIRICAL quantiles).
+* Statistics (`crates/stats`): 12 judged procedures — `DESCRIPTIVES`, `FREQUENCIES` (including `/PERCENTILES`, `/NTILES`, `/FORMAT=LIMIT`, `/BARCHART`, `/HISTOGRAM`), `CROSSTABS`, `T-TEST`, `CORRELATIONS`, `REGRESSION`, `MEANS`, `ONEWAY` (Descriptives, Levene, Welch, Contrasts, LSD/Bonferroni/Šidák/Scheffé/Tukey/Games-Howell), `EXAMINE`, `GLM`/`UNIANOVA` (Type I/II/III SS, covariates, interactions), `LOGISTIC REGRESSION`, `FACTOR` (PC/PAF, KMO/Bartlett, Varimax), plus `GRAPH` chart emission.
+* Output (`crates/output`): SVG renderer (Bar, Line, Histogram, Scatter), HTML with inline SVG, `.spv` read/write including lossless chart members, XLSX workbooks with chart source sheets, CSV.
+* CLI (`crates/cli`): `savdump`, `vars`, `run` (`--csv`/`--html`/`--xlsx`/`--spv`/`--data`), `spv`, `licence`.
+* Licence & Billing: Ed25519 `SBH1` keys; Stripe sandbox Pro/Team/Site; durable SQLite store (`bun:sqlite`); webhook issuance, renewal, refund revocation (`charge.refunded`), subscription cancellation cascade revocation (`customer.subscription.deleted`), seat-limit enforcement (Team 5 seats), tenant-isolated Saved Projects (`/api/projects`), headless Batch API (`/api/batch` with Bearer or cookie auth), XLSX/SPV export (`/api/export`).
 
-## Next actions
+## Next actions (M3)
 
-1. Wave 2: CTABLES, MEANS/ONEWAY/GLM, charts, durable store, revocation.
-2. JetBrains plugin and SPSS extension bundle.
-3. Publish the VS Code extension (needs the marketplace publisher account).
-4. Comparison page numbers from the next full scoreboard.
+1. Remaining M3 procedures: `RELIABILITY`, `SURVIVAL` (Kaplan-Meier / Cox), `MIXED`, complex samples / full `CSDESCRIPTIVES`, each judged against R/statsmodels before UI.
+2. Editor & ecosystem plugins: JetBrains plugin, SPSS Python extension bundle, VS Code marketplace publication (awaiting publisher account).
+3. Desktop app build (Tauri) with offline licence sharing the CLI engine.
+4. Corpus top-up to 300+ `.sav` files and fuzzing campaign (1h per parser before public release).
 
-## Known gaps
+## Approvals owed by Adam
 
-* Syntax coverage is the long pole; PSPP conformance (25.1%) is the tracked number.
-* Display precision matches PSPP for the six M1 procedures.
-* SAV judge misses one file (investigate; likely a pathological fixture).
-* No charts, CTABLES, GLM/LOGISTIC/FACTOR yet (M2/M3).
+* Domain (`stubhead.com`) and DNS wiring
+* Live Stripe products/prices/payment links/webhook (sandbox only today)
+* Code signing certificates (macOS/Windows) and VS Code / JetBrains marketplace accounts
+* Making `Huckcity/stubhead` public when ready

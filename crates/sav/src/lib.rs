@@ -1062,6 +1062,7 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
         file_label: decode(&file_label_raw, enc),
         documents: documents.iter().map(|l| decode(l, enc)).collect(),
         created_seconds: None,
+        mrsets: Vec::new(),
     };
 
     // Data section.

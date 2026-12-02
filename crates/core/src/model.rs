@@ -192,6 +192,36 @@ impl Variable {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MrLabelSource {
+    #[default]
+    VarLabels,
+    CountedValueLabel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MrSetKind {
+    /// Multiple dichotomy set (`MRSETS /MDGROUP`): each member variable indicates
+    /// presence when equal to `counted`.
+    Dichotomy {
+        counted: Value,
+        label_source: MrLabelSource,
+    },
+    /// Multiple category set (`MRSETS /MCGROUP`): member variables share a common
+    /// set of category codes.
+    Category,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MrSet {
+    /// Set name including leading `$` (e.g. `$brands`).
+    pub name: String,
+    pub label: String,
+    pub kind: MrSetKind,
+    /// Member variable names in declaration order.
+    pub variables: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Dictionary {
     pub vars: Vec<Variable>,
@@ -204,6 +234,8 @@ pub struct Dictionary {
     pub documents: Vec<String>,
     /// SPSS date of creation, as seconds since the Gregorian epoch (1582-10-14).
     pub created_seconds: Option<f64>,
+    /// Multiple response sets (`MRSETS /MDGROUP` and `/MCGROUP`).
+    pub mrsets: Vec<MrSet>,
 }
 
 impl Dictionary {
@@ -212,6 +244,13 @@ impl Dictionary {
         self.vars
             .iter()
             .position(|v| v.name.to_ascii_lowercase() == lower)
+    }
+
+    pub fn by_mrset(&self, name: &str) -> Option<&MrSet> {
+        let lower = name.to_ascii_lowercase();
+        self.mrsets
+            .iter()
+            .find(|m| m.name.to_ascii_lowercase() == lower)
     }
 
     pub fn var(&self, idx: VarIdx) -> Result<&Variable> {

@@ -45,6 +45,11 @@ pub enum ChartKind {
     Line,
     Histogram,
     Scatter,
+    /// Boxplot: each series is one group with `y = [whisker_lo, q1, median, q3, whisker_hi]`
+    /// and optional outlier values in `x`.
+    Boxplot,
+    /// Normal Q-Q plot: `x` = theoretical normal quantiles, `y` = observed sorted values.
+    QqPlot,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

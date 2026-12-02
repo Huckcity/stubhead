@@ -108,9 +108,9 @@ fn chart_to_table(chart: &Chart) -> Table {
 
     let x_hdr = if chart.x_label.is_empty() {
         match chart.kind {
-            ChartKind::Bar => "Category",
+            ChartKind::Bar | ChartKind::Boxplot => "Category",
             ChartKind::Histogram => "Bin",
-            ChartKind::Line | ChartKind::Scatter => "X",
+            ChartKind::Line | ChartKind::Scatter | ChartKind::QqPlot => "X",
         }
         .to_string()
     } else {
@@ -256,7 +256,7 @@ fn chart_to_table(chart: &Chart) -> Table {
                 t
             }
         }
-        ChartKind::Scatter => {
+        ChartKind::Scatter | ChartKind::Boxplot | ChartKind::QqPlot => {
             if chart.series.len() <= 1 {
                 let mut t = Table::new(title, vec![x_hdr, y_hdr]);
                 if let Some(s) = chart.series.first() {

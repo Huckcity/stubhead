@@ -290,6 +290,7 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
         file_label: String::new(),
         documents,
         created_seconds: None,
+        mrsets: Vec::new(),
     };
     Ok(Dataset {
         dict,

@@ -108,7 +108,9 @@ pub fn chart_to_svg_sized(chart: &Chart, width: u32, height: u32) -> String {
         ChartKind::Bar => render_bar(&mut svg, chart, w, h, top),
         ChartKind::Line => render_line(&mut svg, chart, w, h, top),
         ChartKind::Histogram => render_histogram(&mut svg, chart, w, h, top),
-        ChartKind::Scatter => render_scatter(&mut svg, chart, w, h, top),
+        ChartKind::Scatter | ChartKind::Boxplot | ChartKind::QqPlot => {
+            render_scatter(&mut svg, chart, w, h, top)
+        }
     }
 
     svg.push_str("</svg>");
@@ -121,6 +123,8 @@ pub(crate) fn chart_kind_str(kind: &ChartKind) -> &'static str {
         ChartKind::Line => "line",
         ChartKind::Histogram => "histogram",
         ChartKind::Scatter => "scatter",
+        ChartKind::Boxplot => "boxplot",
+        ChartKind::QqPlot => "qq_plot",
     }
 }
 
@@ -130,6 +134,8 @@ pub(crate) fn chart_kind_label(kind: &ChartKind) -> &'static str {
         ChartKind::Line => "Line",
         ChartKind::Histogram => "Histogram",
         ChartKind::Scatter => "Scatter",
+        ChartKind::Boxplot => "Boxplot",
+        ChartKind::QqPlot => "Q-Q Plot",
     }
 }
 

@@ -31,6 +31,8 @@ enum SpecChartKind {
     Line,
     Histogram,
     Scatter,
+    Boxplot,
+    QqPlot,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +153,8 @@ impl From<Spec> for Document {
                         SpecChartKind::Line => ChartKind::Line,
                         SpecChartKind::Histogram => ChartKind::Histogram,
                         SpecChartKind::Scatter => ChartKind::Scatter,
+                        SpecChartKind::Boxplot => ChartKind::Boxplot,
+                        SpecChartKind::QqPlot => ChartKind::QqPlot,
                     };
                     let series = series
                         .into_iter()
@@ -216,6 +220,8 @@ impl From<&Document> for Spec {
                         ChartKind::Line => SpecChartKind::Line,
                         ChartKind::Histogram => SpecChartKind::Histogram,
                         ChartKind::Scatter => SpecChartKind::Scatter,
+                        ChartKind::Boxplot => SpecChartKind::Boxplot,
+                        ChartKind::QqPlot => SpecChartKind::QqPlot,
                     },
                     title: chart.title.clone(),
                     subtitle: chart.subtitle.clone(),

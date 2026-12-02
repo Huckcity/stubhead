@@ -48,7 +48,15 @@ def main(argv):
     rows.append(run_judge("judge_sav", sav_args, "sav.json"))
     pspp_args = ["--limit", sample] if sample else []
     rows.append(run_judge("judge_pspp", pspp_args, "pspp.json"))
-    for name in ["judge_stats", "judge_ctables", "judge_spv", "judge_charts", "judge_web", "judge_e2e"]:
+    for name in [
+        "judge_stats",
+        "judge_ctables",
+        "judge_spv",
+        "judge_charts",
+        "judge_pdf",
+        "judge_web",
+        "judge_e2e",
+    ]:
         if (JUDGES / f"{name}.py").exists():
             rows.append(run_judge(name, [], f"{name.split('_', 1)[1]}.json"))
 

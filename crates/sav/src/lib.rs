@@ -324,6 +324,19 @@ enum DataReader<'a> {
     Ops(Box<OpsReader<'a>>),
 }
 
+/// SPSS `LOWEST` sentinel (`-DBL_MAX` next representable double, `0xFFEFFFFFFFFFFFFE`).
+pub(crate) const SPSS_LOWEST: f64 = f64::from_bits(0xFFEFFFFFFFFFFFFE);
+/// SPSS `HIGHEST` sentinel (`DBL_MAX`, `0x7FEFFFFFFFFFFFFF`).
+pub(crate) const SPSS_HIGHEST: f64 = f64::MAX;
+
+pub(crate) fn is_lowest(value: f64) -> bool {
+    (value.is_infinite() && value.is_sign_negative()) || value <= SPSS_LOWEST
+}
+
+pub(crate) fn is_highest(value: f64) -> bool {
+    (value.is_infinite() && value.is_sign_positive()) || value >= SPSS_HIGHEST
+}
+
 /// The three double bit patterns SPSS reserves as system-missing sentinels.
 #[derive(Clone, Copy)]
 struct MissingPatterns {
@@ -414,20 +427,27 @@ impl DataReader<'_> {
 }
 
 const ZBLOCK_SIZE: usize = 0x3ff000;
-const MAX_DECOMPRESSED: usize = 1 << 30;
+const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
 
-fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>> {
+fn decompress_zlib(
+    data: &[u8],
+    start: usize,
+    endian: Endian,
+    max_decompressed: usize,
+) -> Result<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     use std::io::Read;
 
+    let limit = max_decompressed.min(MAX_DECOMPRESSED);
+
     let read_i64 = |off: usize| -> Result<i64> {
-        if off + 8 > data.len() {
+        if off.checked_add(8).is_none_or(|end| end > data.len()) {
             return Err(Error::format(off as u64, "zlib header out of range"));
         }
         Ok(endian.i64(&data[off..off + 8]))
     };
     let read_i32 = |off: usize| -> Result<i32> {
-        if off + 4 > data.len() {
+        if off.checked_add(4).is_none_or(|end| end > data.len()) {
             return Err(Error::format(off as u64, "zlib header out of range"));
         }
         Ok(endian.i32(&data[off..off + 4]))
@@ -461,10 +481,12 @@ fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>>
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::new();
+    let mut blocks = Vec::with_capacity(n_blocks.min(4096));
+    let mut total_compressed = 0usize;
+    let mut total_uncompressed = 0usize;
     for block in 0..n_blocks {
         let desc = trailer_ofs + 24 + block * 24;
-        if desc + 24 > data.len() {
+        if desc.checked_add(24).is_none_or(|end| end > data.len()) {
             return Err(Error::format(
                 desc as u64,
                 "zlib block descriptor out of range",
@@ -488,22 +510,53 @@ fn decompress_zlib(data: &[u8], start: usize, endian: Endian) -> Result<Vec<u8>>
                 "zlib block claims an implausible size",
             ));
         }
-        if compressed_ofs
-            .checked_add(compressed_size)
-            .is_none_or(|end| end > data.len())
-        {
+        let Some(compressed_end) = compressed_ofs.checked_add(compressed_size) else {
+            return Err(Error::format(desc as u64, "zlib block out of range"));
+        };
+        if compressed_end > data.len() {
             return Err(Error::format(desc as u64, "zlib block out of range"));
         }
-        if uncompressed_size == 0 {
-            continue;
+        total_compressed = total_compressed.saturating_add(compressed_size);
+        if total_compressed > data.len() {
+            return Err(Error::format(
+                desc as u64,
+                "zlib block descriptors exceed file size",
+            ));
         }
-        if out.len() + uncompressed_size > MAX_DECOMPRESSED {
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed_size)
+            .ok_or_else(|| Error::format(desc as u64, "zlib data exceeds supported size"))?;
+        if total_uncompressed > limit {
             return Err(Error::format(
                 desc as u64,
                 "zlib data exceeds supported size",
             ));
         }
-        let decoder = ZlibDecoder::new(&data[compressed_ofs..compressed_ofs + compressed_size]);
+        blocks.push((compressed_ofs, compressed_end, uncompressed_size));
+    }
+
+    // Reject aliased / overlapping compressed ranges (zlib block-reuse bombs).
+    let mut ranges: Vec<(usize, usize)> = blocks
+        .iter()
+        .filter(|(s, e, _)| e > s)
+        .map(|&(s, e, _)| (s, e))
+        .collect();
+    ranges.sort_unstable_by_key(|&(s, _)| s);
+    for pair in ranges.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(Error::format(
+                pair[1].0 as u64,
+                "zlib block descriptors overlap",
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (compressed_ofs, compressed_end, uncompressed_size) in blocks {
+        if uncompressed_size == 0 {
+            continue;
+        }
+        let decoder = ZlibDecoder::new(&data[compressed_ofs..compressed_end]);
         let mut chunk = Vec::with_capacity(uncompressed_size.min(1 << 20));
         decoder
             .take(uncompressed_size as u64 + 1)
@@ -1067,13 +1120,28 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
 
     // Data section.
     let data_start = r.pos;
+    let total_octs: usize = logical
+        .iter()
+        .map(|lv| lv.segments.iter().map(|s| s.elements).sum::<usize>())
+        .sum();
+    let max_decompressed = if ncases >= 0 {
+        // Each 8-byte unit takes at most 9 bytecode bytes (1 opcode + 8 literal bytes),
+        // plus block slack for small files.
+        let est = (ncases as u128)
+            .saturating_mul(total_octs.max(1) as u128)
+            .saturating_mul(9)
+            .saturating_add(ZBLOCK_SIZE as u128 * 2);
+        est.min(MAX_DECOMPRESSED as u128) as usize
+    } else {
+        MAX_DECOMPRESSED
+    };
     let mut reader = match compression {
         0 => DataReader::Plain(&data[data_start..], 0),
         1 => DataReader::Ops(Box::new(OpsReader::new(OpsBuf::Borrowed(
             &data[data_start..],
         )))),
         2 => {
-            let decompressed = decompress_zlib(data, data_start, endian)?;
+            let decompressed = decompress_zlib(data, data_start, endian, max_decompressed)?;
             DataReader::Ops(Box::new(OpsReader::new(OpsBuf::Owned(decompressed))))
         }
         other => {
@@ -1099,67 +1167,69 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
         Str(Option<String>),
     }
 
-    let limit = if ncases > 0 {
+    let limit = if ncases >= 0 {
         ncases as usize
     } else {
         usize::MAX
     };
     let mut cases = 0usize;
-    'cases: while cases < limit {
-        let mut row: Vec<Temp> = Vec::with_capacity(logical.len());
-        for lv in &logical {
-            match &lv.var.var_type {
-                VarType::Numeric => {
-                    let Some(v) = reader.next_num(endian, bias, patterns) else {
-                        break 'cases;
-                    };
-                    row.push(Temp::Num(v));
-                }
-                VarType::String(width) => {
-                    let mut bytes = Vec::new();
-                    let mut missing = false;
-                    let mut remaining = *width as usize;
-                    let mut complete = true;
-                    for seg in &lv.segments {
-                        let mut seg_bytes = Vec::new();
-                        for _ in 0..seg.elements {
-                            match reader.next_unit(endian, bias) {
-                                Some(Unit::Bytes(b)) => seg_bytes.extend_from_slice(&b),
-                                Some(Unit::Missing) => missing = true,
-                                None => {
-                                    complete = false;
-                                    break;
+    if !logical.is_empty() {
+        'cases: while cases < limit {
+            let mut row: Vec<Temp> = Vec::with_capacity(logical.len());
+            for lv in &logical {
+                match &lv.var.var_type {
+                    VarType::Numeric => {
+                        let Some(v) = reader.next_num(endian, bias, patterns) else {
+                            break 'cases;
+                        };
+                        row.push(Temp::Num(v));
+                    }
+                    VarType::String(width) => {
+                        let mut bytes = Vec::new();
+                        let mut missing = false;
+                        let mut remaining = *width as usize;
+                        let mut complete = true;
+                        for seg in &lv.segments {
+                            let mut seg_bytes = Vec::new();
+                            for _ in 0..seg.elements {
+                                match reader.next_unit(endian, bias) {
+                                    Some(Unit::Bytes(b)) => seg_bytes.extend_from_slice(&b),
+                                    Some(Unit::Missing) => missing = true,
+                                    None => {
+                                        complete = false;
+                                        break;
+                                    }
                                 }
+                            }
+                            if !complete {
+                                break;
+                            }
+                            let take = remaining.min(seg.width);
+                            if take > 0 {
+                                bytes.extend_from_slice(&seg_bytes[..take.min(seg_bytes.len())]);
+                                remaining -= take;
                             }
                         }
                         if !complete {
-                            break;
+                            break 'cases;
                         }
-                        let take = remaining.min(seg.width);
-                        if take > 0 {
-                            bytes.extend_from_slice(&seg_bytes[..take.min(seg_bytes.len())]);
-                            remaining -= take;
-                        }
+                        row.push(Temp::Str(if missing {
+                            None
+                        } else {
+                            Some(decode(&bytes, enc))
+                        }));
                     }
-                    if !complete {
-                        break 'cases;
-                    }
-                    row.push(Temp::Str(if missing {
-                        None
-                    } else {
-                        Some(decode(&bytes, enc))
-                    }));
                 }
             }
-        }
-        for (idx, value) in row.into_iter().enumerate() {
-            match (&mut columns[idx].values, value) {
-                (ColumnValues::Num(vec), Temp::Num(v)) => vec.push(v),
-                (ColumnValues::Str(vec), Temp::Str(v)) => vec.push(v),
-                _ => {}
+            for (idx, value) in row.into_iter().enumerate() {
+                match (&mut columns[idx].values, value) {
+                    (ColumnValues::Num(vec), Temp::Num(v)) => vec.push(v),
+                    (ColumnValues::Str(vec), Temp::Str(v)) => vec.push(v),
+                    _ => {}
+                }
             }
+            cases += 1;
         }
-        cases += 1;
     }
 
     dict.n_cases = cases;
@@ -1257,5 +1327,106 @@ mod tests {
             let data = vec![0xffu8; len];
             assert!(read_bytes(&data).is_err());
         }
+    }
+
+    #[test]
+    fn zero_variables_and_zero_cases_do_not_hang() {
+        // Valid 0-variable header with ncases = -1 (unknown) and trailing bytes.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"$FL2");
+        data.extend(std::iter::repeat_n(b' ', 60));
+        data.extend_from_slice(&2i32.to_le_bytes()); // layout
+        data.extend_from_slice(&0i32.to_le_bytes()); // nominal case size
+        data.extend_from_slice(&0i32.to_le_bytes()); // uncompressed
+        data.extend_from_slice(&0i32.to_le_bytes()); // weight
+        data.extend_from_slice(&(-1i32).to_le_bytes()); // unknown cases
+        data.extend_from_slice(&100.0f64.to_le_bytes()); // bias
+        data.extend_from_slice(b"01 Jan 00");
+        data.extend_from_slice(b"00:00:00");
+        data.extend(std::iter::repeat_n(b' ', 64));
+        data.extend_from_slice(&[0, 0, 0]);
+        data.extend_from_slice(&999i32.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        let ds = read_bytes(&data).expect("0-variable sav must succeed cleanly");
+        assert_eq!(ds.n_cases(), 0);
+        assert!(ds.dict.vars.is_empty());
+
+        // 1-variable header with ncases == 0 and trailing padding bytes must stop at 0 cases.
+        let mut ds0 = Dataset::default();
+        ds0.dict.vars.push(Variable::new("X", VarType::Numeric));
+        ds0.columns.push(Column {
+            values: ColumnValues::Num(Vec::new()),
+        });
+        let mut bytes = write_bytes_with(&ds0, Compression::None).unwrap();
+        bytes.extend_from_slice(&[0u8; 32]);
+        let back = read_bytes(&bytes).unwrap();
+        assert_eq!(back.n_cases(), 0);
+    }
+
+    #[test]
+    fn zsav_zip_bomb_and_aliasing_guards_reject_malicious_streams() {
+        use std::io::Write;
+        // Build a minimal valid $FL3 header + 1 numeric variable + record 999.
+        let mut base = Dataset::default();
+        base.dict.vars.push(Variable::new("X", VarType::Numeric));
+        base.dict.n_cases = 1;
+        base.columns.push(Column {
+            values: ColumnValues::Num(vec![1.0]),
+        });
+        let valid_zsav = write_bytes_with(&base, Compression::Zlib).unwrap();
+        // Locate record 999 (999i32, 0i32) -> zstart right after.
+        let rec999 = [999i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
+        let zstart = valid_zsav
+            .windows(8)
+            .position(|w| w == rec999)
+            .expect("record 999")
+            + 8;
+
+        // 1) Block descriptor claiming > ZBLOCK_SIZE * 4 must be rejected.
+        let mut bomb1 = valid_zsav[..zstart].to_vec();
+        let fake_z = {
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(&vec![0u8; 1024]).unwrap();
+            enc.finish().unwrap()
+        };
+        let comp_ofs = zstart + 24;
+        let trailer_ofs = comp_ofs + fake_z.len();
+        let trailer_len = 48usize;
+        bomb1.extend_from_slice(&(zstart as i64).to_le_bytes());
+        bomb1.extend_from_slice(&(trailer_ofs as i64).to_le_bytes());
+        bomb1.extend_from_slice(&(trailer_len as i64).to_le_bytes());
+        bomb1.extend_from_slice(&fake_z);
+        bomb1.extend_from_slice(&(-100i64).to_le_bytes());
+        bomb1.extend_from_slice(&0i64.to_le_bytes());
+        bomb1.extend_from_slice(&(ZBLOCK_SIZE as i32).to_le_bytes());
+        bomb1.extend_from_slice(&1i32.to_le_bytes());
+        bomb1.extend_from_slice(&(zstart as i64).to_le_bytes());
+        bomb1.extend_from_slice(&(comp_ofs as i64).to_le_bytes());
+        bomb1.extend_from_slice(&((ZBLOCK_SIZE * 4 + 1) as i32).to_le_bytes());
+        bomb1.extend_from_slice(&(fake_z.len() as i32).to_le_bytes());
+        assert!(read_bytes(&bomb1).is_err());
+
+        // 2) Aliasing bomb: 500 descriptors pointing to the same compressed chunk.
+        let mut bomb2 = valid_zsav[..zstart].to_vec();
+        let comp_ofs = zstart + 24;
+        let trailer_ofs = comp_ofs + fake_z.len();
+        let n_blocks = 500usize;
+        let trailer_len = 24 + n_blocks * 24;
+        bomb2.extend_from_slice(&(zstart as i64).to_le_bytes());
+        bomb2.extend_from_slice(&(trailer_ofs as i64).to_le_bytes());
+        bomb2.extend_from_slice(&(trailer_len as i64).to_le_bytes());
+        bomb2.extend_from_slice(&fake_z);
+        bomb2.extend_from_slice(&(-100i64).to_le_bytes());
+        bomb2.extend_from_slice(&0i64.to_le_bytes());
+        bomb2.extend_from_slice(&(ZBLOCK_SIZE as i32).to_le_bytes());
+        bomb2.extend_from_slice(&(n_blocks as i32).to_le_bytes());
+        for i in 0..n_blocks {
+            bomb2.extend_from_slice(&((zstart + i * 1024) as i64).to_le_bytes());
+            bomb2.extend_from_slice(&(comp_ofs as i64).to_le_bytes());
+            bomb2.extend_from_slice(&1024i32.to_le_bytes());
+            bomb2.extend_from_slice(&(fake_z.len() as i32).to_le_bytes());
+        }
+        assert!(read_bytes(&bomb2).is_err());
     }
 }

@@ -16,6 +16,7 @@ pyreadstat; our own reader must also agree with itself.
 
 The summary keeps the keys `judge`, `passed`, `total`, `metric`.
 """
+import concurrent.futures
 import json
 import math
 import os
@@ -28,12 +29,22 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT.parent
 
 
+def _target_dirs():
+    dirs = []
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    if env_target:
+        dirs.append(Path(env_target))
+    dirs.append(PROJECT / "target")
+    dirs.extend(sorted(PROJECT.glob("target-*")))
+    return dirs
+
+
 def _example(name, env):
     override = os.environ.get(env)
     if override:
         return ("raw", override)
     exe = ".exe" if os.name == "nt" else ""
-    for target in [PROJECT / "target", *sorted(PROJECT.glob("target-*"))]:
+    for target in _target_dirs():
         candidate = target / "release" / "examples" / f"{name}{exe}"
         if candidate.exists():
             return ("raw", str(candidate))
@@ -48,9 +59,11 @@ def resolve_savdump():
     found = _example("savdump", "STUBHEAD_SAVDUMP_BIN")
     if found:
         return found
-    cli = PROJECT / "target" / "release" / "stubhead"
-    if cli.exists():
-        return ("cli", str(cli))
+    exe = ".exe" if os.name == "nt" else ""
+    for target in _target_dirs():
+        cli = target / "release" / f"stubhead{exe}"
+        if cli.exists():
+            return ("cli", str(cli))
     build_examples()
     found = _example("savdump", "STUBHEAD_SAVDUMP_BIN")
     if not found:
@@ -95,7 +108,9 @@ SPSS_EPOCH_DAYS = (1582, 10, 14)
 
 
 def norm_str(s):
-    return (s or "").rstrip()
+    if s is None or (isinstance(s, float) and math.isnan(s)):
+        return ""
+    return str(s).rstrip()
 
 
 def label_matches(ours, ref):
@@ -119,7 +134,27 @@ def _num_equal(a, b):
         return str(a) == str(b)
     if math.isnan(a) and math.isnan(b):
         return True
+    if math.isinf(a) or math.isinf(b):
+        return a == b
     return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+
+
+def _missing_bound_equal(a, b):
+    """Compare missing-range bounds, equating SPSS LOWEST/HIGHEST sentinels with -inf/+inf."""
+    if _num_equal(a, b):
+        return True
+    try:
+        af = float(a)
+        bf = float(b)
+    except (TypeError, ValueError):
+        return False
+    a_lo = (math.isinf(af) and af < 0) or af <= -1.7e308
+    b_lo = (math.isinf(bf) and bf < 0) or bf <= -1.7e308
+    if a_lo and b_lo:
+        return True
+    a_hi = (math.isinf(af) and af > 0) or af >= 1.7e308
+    b_hi = (math.isinf(bf) and bf > 0) or bf >= 1.7e308
+    return a_hi and b_hi
 
 
 def _norm_json(value):
@@ -221,10 +256,10 @@ def _approx_list(a, b):
         for j, y in enumerate(b):
             if not used[j]:
                 if isinstance(x, tuple):
-                    if _num_equal(x[0], y[0]) and _num_equal(x[1], y[1]):
+                    if _missing_bound_equal(x[0], y[0]) and _missing_bound_equal(x[1], y[1]):
                         used[j] = True
                         break
-                elif _num_equal(x, y):
+                elif _missing_bound_equal(x, y):
                     used[j] = True
                     break
         else:
@@ -290,7 +325,29 @@ def compare_cells(df_a, df_b, names, storage_types):
 
 
 
-def compare_our_cells(ours, df, names):
+def _matches_our_missing(val, missing, numeric):
+    if missing in (None, [], {}):
+        return False
+    ranges, discrete, strings = _our_missing(missing)
+    if numeric:
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return False
+        v = float(val)
+        for lo, hi in ranges:
+            lo_f = float("-inf") if lo <= -1.7e308 else float(lo)
+            hi_f = float("inf") if hi >= 1.7e308 else float(hi)
+            if lo_f <= v <= hi_f:
+                return True
+        for d in discrete:
+            if _num_equal(v, d):
+                return True
+        return False
+    else:
+        s = norm_str(val)
+        return any(s == norm_str(m) for m in strings)
+
+
+def compare_our_cells(ours, df, names, por_user_missing=False):
     """Compare our dumped cells against pyreadstat's DataFrame."""
     errs = []
     our_vars = {v["name"]: v for v in ours.get("variables") or []}
@@ -304,15 +361,22 @@ def compare_our_cells(ours, df, names):
         if len(left) != len(right):
             errs.append(f"{name}.len {len(left)} != {len(right)}")
             continue
-        numeric = our_vars.get(name, {}).get("type") == "numeric"
+        vinfo = our_vars.get(name, {})
+        numeric = vinfo.get("type") == "numeric"
+        missing = vinfo.get("missing")
         bad = 0
         first = None
         for i, (x, y) in enumerate(zip(left, right)):
-            if numeric:
+            if por_user_missing and _matches_our_missing(x, missing, numeric):
+                # pyreadstat.read_por always masks user-missing cells to NaN.
+                ok = y is None or (isinstance(y, float) and math.isnan(y))
+            elif numeric:
                 if isinstance(y, float) and math.isnan(y):
                     y = None
                 ok = _num_equal(x, y)
             else:
+                if isinstance(y, float) and math.isnan(y):
+                    y = ""
                 ok = norm_str(x) == norm_str(y)
             if not ok:
                 bad += 1
@@ -326,6 +390,12 @@ def compare_our_cells(ours, df, names):
 def read_reference(path: Path):
     import pyreadstat
 
+    if path.suffix.lower() == ".por":
+        return pyreadstat.read_por(
+            str(path),
+            apply_value_formats=False,
+            disable_datetime_conversion=True,
+        )
     return pyreadstat.read_sav(
         str(path),
         apply_value_formats=False,
@@ -362,6 +432,10 @@ def compare(path: Path):
     ref_display = meta.variable_display_width or {}
     ref_align = meta.variable_alignment or {}
     ref_storage = meta.variable_storage_width or {}
+
+    is_por = path.suffix.lower() == ".por"
+    if is_por and norm_str(ours.get("file_label")) != norm_str(meta.file_label):
+        errs.append(f"file_label {ours.get('file_label')!r} != {meta.file_label!r}")
 
     for name in ref_names:
         v = our_vars.get(name)
@@ -411,7 +485,7 @@ def compare(path: Path):
                 errs.append(f"{name}.missing {v['missing']!r} != {ref_missing!r}")
             if [norm_str(x) for x in gstr] != [norm_str(x) for x in rstr]:
                 errs.append(f"{name}.missing_strings {gstr} != {rstr}")
-        elif v["missing"] not in (None, [], {}):
+        elif not is_por and v["missing"] not in (None, [], {}):
             errs.append(f"{name}.missing {v['missing']!r} but pyreadstat reports none")
         if name in ref_display and ref_display[name]:
             if int(v.get("display_width") or 0) != int(ref_display[name]):
@@ -421,7 +495,7 @@ def compare(path: Path):
                 # Our JSON does not currently emit alignment; ignore silently.
                 pass
 
-    errs.extend(compare_our_cells(ours, df, ref_names))
+    errs.extend(compare_our_cells(ours, df, ref_names, por_user_missing=is_por))
 
     return {"file": str(path), "ok": not errs, "errors": errs[:8], "n_errors": len(errs)}
 
@@ -539,40 +613,42 @@ def _run_isolated(files, roundtrip, outdir):
     resolve_savdump()
     if roundtrip:
         resolve_savwrite()
-    results = []
     script = os.path.abspath(__file__)
-    for path in files:
+
+    def _run_one(item):
+        idx, path = item
         cmd = [sys.executable, script, "--single", str(path)]
         if roundtrip:
-            target = outdir / f"{path.stem}.sav"
+            ext = path.suffix.lower()
+            if ext not in (".sav", ".zsav", ".por"):
+                ext = ".sav"
+            target = outdir / f"{idx:04d}_{path.stem}{ext}"
             cmd += ["--roundtrip", "--out", str(target)]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired:
-            results.append({"file": str(path), "ok": False, "error": "judge worker timed out"})
-            continue
+            return {"file": str(path), "ok": False, "error": "judge worker timed out"}
         line = None
         for text in proc.stdout.splitlines():
             if text.startswith("RESULT "):
                 line = text[len("RESULT "):]
         if proc.returncode == 0 and line:
-            results.append(json.loads(line))
-        elif proc.returncode < 0:
-            results.append(
-                {
-                    "file": str(path),
-                    "ok": True,
-                    "skipped": f"pyreadstat crashed (signal {-proc.returncode})",
-                }
-            )
-        else:
-            results.append(
-                {
-                    "file": str(path),
-                    "ok": False,
-                    "error": (proc.stderr or proc.stdout or "judge worker failed").strip()[:400],
-                }
-            )
+            return json.loads(line)
+        if proc.returncode < 0:
+            return {
+                "file": str(path),
+                "ok": True,
+                "skipped": f"pyreadstat crashed (signal {-proc.returncode})",
+            }
+        return {
+            "file": str(path),
+            "ok": False,
+            "error": (proc.stderr or proc.stdout or "judge worker failed").strip()[:400],
+        }
+
+    max_workers = max(1, min(8, os.cpu_count() or 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        results = list(pool.map(_run_one, enumerate(files)))
     return results
 
 
@@ -607,7 +683,7 @@ def main(argv):
             sys.exit(f"unknown option {arg}")
 
     files = sorted(
-        p for p in corpus.rglob("*") if p.is_file() and p.suffix.lower() in (".sav", ".zsav")
+        p for p in corpus.rglob("*") if p.is_file() and p.suffix.lower() in (".sav", ".zsav", ".por")
     )
     if limit:
         files = files[:limit]

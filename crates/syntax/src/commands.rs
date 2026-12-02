@@ -1095,6 +1095,13 @@ impl<'a> Runtime<'a> {
             "AGGREGATE" => self.aggregate(cmd),
             "FLIP" => self.flip(cmd),
             "MATRIX" => self.matrix_data(cmd),
+            "FACTOR" if crate::factor_matrix::has_matrix_subcommand(cmd) => {
+                crate::factor_matrix::run(self, cmd)
+            }
+            "REGRESSION" if crate::regression_ext::should_handle(cmd) => {
+                crate::regression_ext::run(self, cmd)
+            }
+            "EXAMINE" => crate::examine_ext::run(self, cmd),
             "MRSETS" => crate::mrsets::run(self, cmd),
             "MCONVERT" => crate::matrix::mconvert(self, cmd),
             "MATCH" => self.match_files(cmd),
@@ -1135,8 +1142,10 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(())
             }
-            "TITLE" | "SUBTITLE" | "COMMENT" | "LEAVE" | "CACHE" | "CD" | "OUTPUT"
-            | "PERMISSIONS" => Ok(()),
+            "TITLE" | "SUBTITLE" | "COMMENT" | "LEAVE" | "CACHE" | "CD" | "PERMISSIONS" => Ok(()),
+            "OUTPUT" => self.output_modify(cmd),
+            "FREQUENCIES" => self.frequencies_cmd(cmd),
+            "CROSSTABS" => self.crosstabs_cmd(cmd),
             "LABELS" => Ok(()),
             "DEBUG" => {
                 if cmd

@@ -3222,6 +3222,44 @@ function refundsPage(): Response {
   ]);
 }
 
+// ── Health (Lookout) ─────────────────────────────────────────────────────────
+
+const STARTED_AT = Date.now();
+
+// Readiness for uptime monitoring. Reports booleans only — never ids, paths or secret values.
+async function healthz(request: Request): Promise<Response> {
+  let dbOk = false;
+  try {
+    dbOk = db.query("SELECT 1 AS ok").get() !== null;
+  } catch {
+    dbOk = false;
+  }
+  const engine = await Bun.file(STUBHEAD).exists();
+  const webhookSecret = Boolean(Bun.env.STUBHEAD_STRIPE_WEBHOOK_SECRET?.trim());
+  const signingPath = Bun.env.STUBHEAD_SIGNING_KEY_PATH || join(homedir(), ".config", "stubhead", "licence-signing.pem");
+  const signing = Boolean(Bun.env.STUBHEAD_SIGNING_KEY_PEM?.trim()) || (await Bun.file(signingPath).exists());
+  const email = isEmailConfigured();
+  const ok = dbOk && engine && webhookSecret && signing;
+  const body = {
+    ok,
+    live: stripeLiveMode,
+    db: dbOk,
+    engine,
+    webhookSecret,
+    signing,
+    email,
+    uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
+  };
+  return new Response(request.method === "HEAD" ? null : JSON.stringify(body), {
+    status: ok ? 200 : 503,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 // ── Static Assets & Router ───────────────────────────────────────────────────
 
 const mimeTypes: Record<string, string> = {
@@ -3232,6 +3270,8 @@ const mimeTypes: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
 };
 
 async function serveStatic(request: Request): Promise<Response> {
@@ -3287,6 +3327,9 @@ async function handle(request: Request, ip: string): Promise<Response> {
   const url = new URL(request.url);
   const { pathname } = url;
 
+  if ((pathname === "/healthz" || pathname === "/api/health") && (request.method === "GET" || request.method === "HEAD")) {
+    return healthz(request);
+  }
   if (pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
   if (pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
   if (pathname === "/resend" && request.method === "GET") return resend(request, ip);

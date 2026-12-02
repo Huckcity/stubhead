@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /checkout
+Disallow: /thanks
+Disallow: /resend
+Sitemap: https://stubhead.com/sitemap.xml

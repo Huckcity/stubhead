@@ -14,6 +14,11 @@ cd site && STUBHEAD_STRIPE_CLI_FALLBACK=1 bun server.ts
 
 The Bun server binds to `0.0.0.0` on port `3000` by default; set `PORT` for another port. Set `STUBHEAD_BIN` to override the `stubhead` CLI path (defaults to `../target/release/stubhead`).
 
+## Health & search
+
+- **`GET /healthz`** (alias `/api/health`): JSON readiness for Lookout — `ok`, `live`, `db`, `engine`, `webhookSecret`, `signing`, `email`, `uptimeSec`. Booleans only, `Cache-Control: no-store`; `200` when DB, engine binary, webhook secret and signing key are all ready, else `503`. Tests: `cd site && bun test`.
+- **`/robots.txt`, `/sitemap.xml`, `/og.png`, `/favicon.svg`** are static files in `site/public/`; every public page carries a canonical plus Open Graph/Twitter card tags.
+
 ## Durable storage & APIs (M2)
 
 - **SQLite store**: Persisted at `STUBHEAD_DB_PATH` (default `<STUBHEAD_DATA_DIR>/stubhead.db`, falling back to `~/.local/share/stubhead/stubhead.db`) with `0700` directory mode and WAL mode enabled. Legacy `issued-licences.json` files are automatically migrated when the `licences` table is empty.

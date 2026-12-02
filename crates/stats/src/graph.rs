@@ -159,9 +159,17 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<(Char
         let chart = build_scatter_chart(ds, toks, include_missing)?;
         return Ok((chart, None));
     }
+    if let Some(toks) = subs.get("BOXPLOT") {
+        let chart = build_boxplot_chart(ds, toks, include_missing)?;
+        return Ok((chart, None));
+    }
+    if let Some(toks) = subs.get("QQPLOT").or_else(|| subs.get("NPPLOT")) {
+        let chart = build_qqplot_chart(ds, toks, include_missing)?;
+        return Ok((chart, None));
+    }
 
     Err(Error::semantic(
-        "GRAPH: expected /BAR, /LINE, /HISTOGRAM, or /SCATTERPLOT",
+        "GRAPH: expected /BAR, /LINE, /HISTOGRAM, /SCATTERPLOT, /BOXPLOT, or /QQPLOT",
     ))
 }
 
@@ -394,4 +402,125 @@ fn build_scatter_chart(ds: &Dataset, tokens: &[Token], include_missing: bool) ->
         y: ys,
     });
     Ok(chart)
+}
+
+fn sorted_weighted_vals(
+    ds: &Dataset,
+    var: usize,
+    cases: &[usize],
+    include_missing: bool,
+) -> Vec<(f64, f64)> {
+    let Some(col) = num_column(ds, var) else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for &c in cases {
+        let w = case_weight(ds, c);
+        if w > 0.0 && case_usable(ds, var, c, include_missing) && !is_sysmiss(col[c]) {
+            pairs.push((col[c], w));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut distinct: Vec<(f64, f64)> = Vec::new();
+    for (x, w) in pairs {
+        if let Some(last) = distinct.last_mut()
+            && (last.0 - x).abs() == 0.0
+        {
+            last.1 += w;
+        } else {
+            distinct.push((x, w));
+        }
+    }
+    distinct
+}
+
+fn build_boxplot_chart(ds: &Dataset, tokens: &[Token], include_missing: bool) -> Result<Chart> {
+    let (y_var, f_var) = if let Some(by_pos) = tokens.iter().position(|t| t.is_word("BY")) {
+        let yv = first_var(ds, &tokens[..by_pos])
+            .ok_or_else(|| Error::semantic("GRAPH /BOXPLOT: missing value variable"))?;
+        let fv = first_var(ds, &tokens[by_pos + 1..])
+            .ok_or_else(|| Error::semantic("GRAPH /BOXPLOT: missing grouping variable"))?;
+        (yv, Some(fv))
+    } else {
+        let yv = first_var(ds, tokens)
+            .ok_or_else(|| Error::semantic("GRAPH /BOXPLOT: variable required"))?;
+        (yv, None)
+    };
+    if num_column(ds, y_var).is_none() {
+        return Err(Error::semantic("GRAPH /BOXPLOT: variable must be numeric"));
+    }
+
+    let y_lbl = var_display(ds, y_var);
+    match f_var {
+        None => {
+            let all_cases: Vec<usize> = (0..ds.n_cases()).collect();
+            let sorted = sorted_weighted_vals(ds, y_var, &all_cases, include_missing);
+            if sorted.is_empty() {
+                return Err(Error::semantic("GRAPH /BOXPLOT: no valid cases"));
+            }
+            let series = crate::examine::boxplot_series(y_lbl.clone(), &sorted);
+            Ok(
+                Chart::new(ChartKind::Boxplot, format!("Boxplot of {y_lbl}"), "", y_lbl)
+                    .with_series(series),
+            )
+        }
+        Some(fv) => {
+            let mut keys: Vec<CatKey> = Vec::new();
+            for c in 0..ds.n_cases() {
+                if case_weight(ds, c) > 0.0
+                    && let Some(k) = case_key(ds, fv, c, include_missing)
+                    && !keys.contains(&k)
+                {
+                    keys.push(k);
+                }
+            }
+            keys.sort_by(|a, b| a.cmp_key(b));
+            let f_lbl = var_display(ds, fv);
+            let mut chart = Chart::new(
+                ChartKind::Boxplot,
+                format!("Boxplot of {y_lbl} by {f_lbl}"),
+                f_lbl,
+                y_lbl,
+            );
+            for key in &keys {
+                let glbl = match key {
+                    CatKey::Num(x) => numeric_label(ds, fv, *x),
+                    CatKey::Str(s) => string_label(ds, fv, s),
+                };
+                let grp_cases: Vec<usize> = (0..ds.n_cases())
+                    .filter(|&c| case_key(ds, fv, c, include_missing).as_ref() == Some(key))
+                    .collect();
+                let sorted = sorted_weighted_vals(ds, y_var, &grp_cases, include_missing);
+                if !sorted.is_empty() {
+                    chart = chart.with_series(crate::examine::boxplot_series(glbl, &sorted));
+                }
+            }
+            if chart.series.is_empty() {
+                return Err(Error::semantic("GRAPH /BOXPLOT: no valid cases"));
+            }
+            Ok(chart)
+        }
+    }
+}
+
+fn build_qqplot_chart(ds: &Dataset, tokens: &[Token], include_missing: bool) -> Result<Chart> {
+    let var =
+        first_var(ds, tokens).ok_or_else(|| Error::semantic("GRAPH /QQPLOT: variable required"))?;
+    if num_column(ds, var).is_none() {
+        return Err(Error::semantic("GRAPH /QQPLOT: variable must be numeric"));
+    }
+    let all_cases: Vec<usize> = (0..ds.n_cases()).collect();
+    let sorted = sorted_weighted_vals(ds, var, &all_cases, include_missing);
+    if sorted.is_empty() {
+        return Err(Error::semantic("GRAPH /QQPLOT: no valid cases"));
+    }
+    let lbl = var_display(ds, var);
+    let series = crate::examine::qqplot_series(lbl.clone(), &sorted);
+    Ok(Chart::new(
+        ChartKind::QqPlot,
+        format!("Normal Q-Q Plot of {lbl}"),
+        "Expected Normal",
+        lbl,
+    )
+    .with_series(series))
 }

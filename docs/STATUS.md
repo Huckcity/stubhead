@@ -34,9 +34,9 @@ Corpus: 340 system/portable files (PSPP, ReadStat, Dataverse, Zenodo, GitHub sam
 * Output (`crates/output`): SVG renderer (Bar, Line, Histogram, Scatter, Boxplot, Normal Q-Q), HTML with inline SVG, `.spv` read/write including lossless chart members, XLSX workbooks with chart source sheets, pure-Rust PDF 1.4 report exporter with vector charts, CSV.
 * CLI & Native Desktop (`crates/cli`, `desktop/`): `savdump`, `vars`, `run` (`--csv`/`--html`/`--xlsx`/`--spv`/`--pdf`/`--data`), `spv`, `licence`, plus Tauri v2 desktop app (`desktop/src-tauri/` + `desktop/ui/`) sharing the same Rust engine and offline `SBH1` licence path.
 * Signed Releases (`.github/workflows/release.yml`): tag-only (`v*`) GitHub-hosted builds for 5 CLI targets + 3-OS Tauri desktop installers with macOS Developer ID signing & Apple notarisation (`MAC_CSC_LINK`, `APPLE_*`) and Windows Azure Trusted Signing (`AZURE_*`, `TRUSTED_SIGNING_*`).
-* Plugins & SDKs: Python SPSS extension bundle (`plugins/python/`), VS Code `.sps` extension (`plugins/vscode/`, v0.3.0 with icon & `.vsix`), JetBrains IntelliJ plugin scaffold (`plugins/jetbrains/`).
+* Plugins & SDKs: Python SPSS extension bundle (`plugins/python/`), VS Code `.sps` extension published to Visual Studio Marketplace (`stubhead.stubhead-sps` `0.3.0`, `https://marketplace.visualstudio.com/items?itemName=stubhead.stubhead-sps`, `stubhead.com` DNS TXT verified), JetBrains IntelliJ plugin scaffold (`plugins/jetbrains/`).
 * Hosted Workbench & Enterprise Billing (`site/`): Ed25519 `SBH1` keys; live Stripe Pro/Team/Site (`ALLOW_LIVE=1` + `livemode` guard); durable SQLite store (`bun:sqlite` on `/data/stubhead.db`); webhook issuance, renewal, refund/cancellation revocation, seat-limit enforcement, tenant-isolated Saved Projects (`/api/projects`), Batch API (`/api/batch`), Site-tier OIDC PKCE+RS256 SSO (`/api/sso/*`), transactional receipt & licence emails (`site/email.ts`), and `/download`, `/support`, `/compare`, `/migrate`, `/terms`, `/privacy`, `/refunds`.
 
-## Remaining operator-only item
+## Remaining operator-only items
 
-* Create publisher ID `stubhead` on Visual Studio Marketplace (`https://marketplace.visualstudio.com/manage/createpublisher` — gated by reCAPTCHA), then upload `plugins/vscode/stubhead-sps-0.3.0.vsix` and verify `stubhead.com` DNS TXT.
+* None — all M1–M4 milestones, live domain/billing, signed macOS/Windows releases, and VS Code Marketplace listing are complete.

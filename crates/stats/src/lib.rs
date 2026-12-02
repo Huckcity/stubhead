@@ -1,8 +1,9 @@
 //! Statistical procedures.
 //!
-//! `dispatch` maps a parsed command to an M1 procedure. Procedures read the
-//! active dataset and push tables into the session's output; they never mutate
-//! case data (temporary transformations belong to the syntax engine).
+//! `dispatch` maps a parsed command to a statistical procedure. Procedures read
+//! the active dataset and push tables/charts into the session's output; they
+//! never mutate case data (temporary transformations belong to the syntax
+//! engine).
 
 use stubhead_core::{Command, Result, Session, Token, TokenKind};
 
@@ -11,7 +12,15 @@ mod crosstabs;
 mod data;
 mod descriptives;
 mod dist;
+mod examine;
+mod factor;
 mod frequencies;
+mod glm;
+mod graph;
+mod linalg;
+mod logistic;
+mod means;
+mod oneway;
 mod regression;
 mod ttest;
 
@@ -53,6 +62,34 @@ pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
         }
         "REGRESSION" => {
             regression::run(session, command)?;
+            Ok(true)
+        }
+        "MEANS" => {
+            means::run(session, command)?;
+            Ok(true)
+        }
+        "ONEWAY" => {
+            oneway::run(session, command)?;
+            Ok(true)
+        }
+        "EXAMINE" => {
+            examine::run(session, command)?;
+            Ok(true)
+        }
+        "GLM" | "UNIANOVA" => {
+            glm::run(session, command)?;
+            Ok(true)
+        }
+        "LOGISTIC" | "LOGISTIC REGRESSION" => {
+            logistic::run(session, command)?;
+            Ok(true)
+        }
+        "FACTOR" => {
+            factor::run(session, command)?;
+            Ok(true)
+        }
+        "GRAPH" => {
+            graph::run(session, command)?;
             Ok(true)
         }
         "CTABLES" => {

@@ -8,29 +8,47 @@
 
 use std::path::Path;
 
-use stubhead_core::{Cell, Error, Result};
+use stubhead_core::{Cell, Chart, ChartKind, Error, Result, Table};
 
-use crate::doc::Document;
+use crate::charts::chart_kind_label;
+use crate::doc::{DocItem, Document};
 use crate::xml::{escape_attr, escape_text};
 use crate::zip::ZipWriter;
 
 const DECIMAL_FORMATS: u8 = 11; // decimals 0..=10
 const FIRST_NUMFMT_ID: u32 = 164;
 
-/// Encodes the document's tables as an XLSX workbook.
+/// Encodes the document's tables and chart data sheets as an XLSX workbook.
 pub fn write_xlsx(doc: &Document) -> Result<Vec<u8>> {
     let mut sheets: Vec<Sheet> = Vec::new();
-    for table in doc.tables() {
-        let name = unique_sheet_name(&sheets, &table.title);
-        sheets.push(Sheet {
-            name,
-            table: table.clone(),
-        });
+    for item in &doc.items {
+        match item {
+            DocItem::Table(table) => {
+                let name = unique_sheet_name(&sheets, &table.title);
+                sheets.push(Sheet {
+                    name,
+                    table: table.clone(),
+                });
+            }
+            DocItem::Chart(chart) => {
+                let raw_name = if chart.title.is_empty() {
+                    "Chart".to_string()
+                } else {
+                    format!("Chart - {}", chart.title)
+                };
+                let name = unique_sheet_name(&sheets, &raw_name);
+                sheets.push(Sheet {
+                    name,
+                    table: chart_to_table(chart),
+                });
+            }
+            _ => {}
+        }
     }
     if sheets.is_empty() {
         sheets.push(Sheet {
             name: "Sheet1".to_string(),
-            table: stubhead_core::Table::new("", Vec::new()),
+            table: Table::new("", Vec::new()),
         });
     }
 
@@ -61,7 +79,220 @@ pub fn write_xlsx_file(path: impl AsRef<Path>, doc: &Document) -> Result<()> {
 
 struct Sheet {
     name: String,
-    table: stubhead_core::Table,
+    table: Table,
+}
+
+fn infer_decimals(v: f64) -> u8 {
+    if v.is_finite() && (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        0
+    } else {
+        2
+    }
+}
+
+fn num_cell(v: f64) -> Cell {
+    if v.is_finite() {
+        Cell::Num(v, infer_decimals(v))
+    } else {
+        Cell::Empty
+    }
+}
+
+fn chart_to_table(chart: &Chart) -> Table {
+    let kind_label = chart_kind_label(&chart.kind);
+    let title = if chart.title.is_empty() {
+        format!("{kind_label} Chart")
+    } else {
+        chart.title.clone()
+    };
+
+    let x_hdr = if chart.x_label.is_empty() {
+        match chart.kind {
+            ChartKind::Bar => "Category",
+            ChartKind::Histogram => "Bin",
+            ChartKind::Line | ChartKind::Scatter => "X",
+        }
+        .to_string()
+    } else {
+        chart.x_label.clone()
+    };
+    let y_hdr = if chart.y_label.is_empty() {
+        match chart.kind {
+            ChartKind::Histogram => "Count",
+            _ => "Value",
+        }
+        .to_string()
+    } else {
+        chart.y_label.clone()
+    };
+
+    let mut table = match chart.kind {
+        ChartKind::Bar => {
+            let mut cols = vec![x_hdr];
+            for (i, s) in chart.series.iter().enumerate() {
+                if !s.name.is_empty() {
+                    cols.push(s.name.clone());
+                } else if chart.series.len() == 1 {
+                    cols.push(y_hdr.clone());
+                } else {
+                    cols.push(format!("Series {}", i + 1));
+                }
+            }
+            let mut t = Table::new(title, cols);
+            let n_rows = chart
+                .series
+                .iter()
+                .map(|s| s.categories.len().max(s.y.len()))
+                .max()
+                .unwrap_or(0);
+            for r in 0..n_rows {
+                let cat = chart
+                    .series
+                    .iter()
+                    .find_map(|s| s.categories.get(r).filter(|c| !c.is_empty()).cloned())
+                    .unwrap_or_else(|| (r + 1).to_string());
+                let mut row = Vec::with_capacity(1 + chart.series.len());
+                row.push(Cell::Text(cat));
+                for s in &chart.series {
+                    match s.y.get(r) {
+                        Some(&v) => row.push(num_cell(v)),
+                        None => row.push(Cell::Empty),
+                    }
+                }
+                t.push_row(row);
+            }
+            t
+        }
+        ChartKind::Histogram => {
+            let has_x = chart.series.first().is_some_and(|s| !s.x.is_empty());
+            let mut cols = vec![x_hdr];
+            if has_x {
+                cols.push("Midpoint".to_string());
+            }
+            cols.push(y_hdr);
+            let mut t = Table::new(title, cols);
+            if let Some(s) = chart.series.first() {
+                let n = s.y.len().max(s.categories.len()).max(s.x.len());
+                for r in 0..n {
+                    let bin = s
+                        .categories
+                        .get(r)
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| (r + 1).to_string());
+                    let mut row = vec![Cell::Text(bin)];
+                    if has_x {
+                        row.push(s.x.get(r).copied().map_or(Cell::Empty, num_cell));
+                    }
+                    row.push(s.y.get(r).copied().map_or(Cell::Empty, num_cell));
+                    t.push_row(row);
+                }
+            }
+            t
+        }
+        ChartKind::Line => {
+            let numeric_x = chart.series.iter().all(|s| s.categories.is_empty())
+                && chart.series.iter().any(|s| !s.x.is_empty());
+            if numeric_x {
+                if chart.series.len() <= 1 {
+                    let mut t = Table::new(title, vec![x_hdr, y_hdr]);
+                    if let Some(s) = chart.series.first() {
+                        let n = s.x.len().min(s.y.len());
+                        for r in 0..n {
+                            t.push_row(vec![num_cell(s.x[r]), num_cell(s.y[r])]);
+                        }
+                    }
+                    t
+                } else {
+                    let mut t = Table::new(title, vec!["Series".to_string(), x_hdr, y_hdr]);
+                    for (si, s) in chart.series.iter().enumerate() {
+                        let name = if s.name.is_empty() {
+                            format!("Series {}", si + 1)
+                        } else {
+                            s.name.clone()
+                        };
+                        let n = s.x.len().min(s.y.len());
+                        for r in 0..n {
+                            t.push_row(vec![
+                                Cell::Text(name.clone()),
+                                num_cell(s.x[r]),
+                                num_cell(s.y[r]),
+                            ]);
+                        }
+                    }
+                    t
+                }
+            } else {
+                let mut cols = vec![x_hdr];
+                for (i, s) in chart.series.iter().enumerate() {
+                    if !s.name.is_empty() {
+                        cols.push(s.name.clone());
+                    } else if chart.series.len() == 1 {
+                        cols.push(y_hdr.clone());
+                    } else {
+                        cols.push(format!("Series {}", i + 1));
+                    }
+                }
+                let mut t = Table::new(title, cols);
+                let n_rows = chart
+                    .series
+                    .iter()
+                    .map(|s| s.categories.len().max(s.y.len()))
+                    .max()
+                    .unwrap_or(0);
+                for r in 0..n_rows {
+                    let cat = chart
+                        .series
+                        .iter()
+                        .find_map(|s| s.categories.get(r).filter(|c| !c.is_empty()).cloned())
+                        .unwrap_or_else(|| (r + 1).to_string());
+                    let mut row = Vec::with_capacity(1 + chart.series.len());
+                    row.push(Cell::Text(cat));
+                    for s in &chart.series {
+                        row.push(s.y.get(r).copied().map_or(Cell::Empty, num_cell));
+                    }
+                    t.push_row(row);
+                }
+                t
+            }
+        }
+        ChartKind::Scatter => {
+            if chart.series.len() <= 1 {
+                let mut t = Table::new(title, vec![x_hdr, y_hdr]);
+                if let Some(s) = chart.series.first() {
+                    let n = s.x.len().min(s.y.len());
+                    for r in 0..n {
+                        t.push_row(vec![num_cell(s.x[r]), num_cell(s.y[r])]);
+                    }
+                }
+                t
+            } else {
+                let mut t = Table::new(title, vec!["Series".to_string(), x_hdr, y_hdr]);
+                for (si, s) in chart.series.iter().enumerate() {
+                    let name = if s.name.is_empty() {
+                        format!("Series {}", si + 1)
+                    } else {
+                        s.name.clone()
+                    };
+                    let n = s.x.len().min(s.y.len());
+                    for r in 0..n {
+                        t.push_row(vec![
+                            Cell::Text(name.clone()),
+                            num_cell(s.x[r]),
+                            num_cell(s.y[r]),
+                        ]);
+                    }
+                }
+                t
+            }
+        }
+    };
+
+    table.footnotes.push(format!("Chart kind: {kind_label}"));
+    if let Some(sub) = chart.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        table.footnotes.push(format!("Subtitle: {sub}"));
+    }
+    table
 }
 
 fn content_types(sheets: &[Sheet]) -> String {
@@ -408,5 +639,29 @@ mod tests {
         let archive = ZipArchive::read(&bytes).unwrap();
         let workbook = std::str::from_utf8(archive.get("xl/workbook.xml").unwrap()).unwrap();
         assert!(workbook.contains("a_b_c__d_"));
+    }
+
+    #[test]
+    fn workbook_exports_chart_data_sheets() {
+        use stubhead_core::ChartSeries;
+        let chart = Chart::new(ChartKind::Bar, "Group Means", "Group", "Mean")
+            .with_subtitle("n = 40")
+            .with_series(ChartSeries {
+                name: "Score".into(),
+                categories: vec!["Control".into(), "Treatment".into()],
+                x: vec![],
+                y: vec![10.5, 14.25],
+            });
+        let doc = doc().with(DocItem::Chart(chart));
+        let bytes = write_xlsx(&doc).unwrap();
+        let archive = ZipArchive::read(&bytes).unwrap();
+        assert!(archive.contains("xl/worksheets/sheet1.xml"));
+        assert!(archive.contains("xl/worksheets/sheet2.xml"));
+        let sheet2 = std::str::from_utf8(archive.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        assert!(sheet2.contains("Group Means"));
+        assert!(sheet2.contains("Control"));
+        assert!(sheet2.contains("<v>10.5</v>"));
+        assert!(sheet2.contains("<v>14.25</v>"));
+        assert!(sheet2.contains("Chart kind: Bar"));
     }
 }

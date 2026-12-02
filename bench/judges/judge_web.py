@@ -1038,16 +1038,17 @@ def run_suite(json_out: str | None) -> int:
             cmp_html = cmp_raw.decode("utf-8", errors="replace")
             cmp_lower = cmp_html.lower()
             required_scoreboard_tokens = [
-                "186",
-                "216",
+                "340",
+                "252",
                 "373",
-                "57.9%",
-                "1,657",
-                "35",
+                "67.6%",
+                "1,885",
+                "44",
                 "62",
                 "117",
                 "37",
-                "65,172",
+                "22",
+                "77,040",
                 "bench/scoreboard.py",
                 "github.com/Huckcity/stubhead",
                 "Where IBM SPSS still has more",

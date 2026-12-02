@@ -1038,6 +1038,7 @@ impl<'a> Runtime<'a> {
                 | "MIXED"
                 | "CSDESCRIPTIVES"
                 | "ROC"
+                | "PARTIAL"
                 | "SAVE"
                 | "XSAVE"
                 | "EXPORT"
@@ -1321,6 +1322,7 @@ fn canonical_command_name(name: &str) -> &str {
         "MIXED",
         "CSDESCRIPTIVES",
         "ROC",
+        "PARTIAL",
         "MRSETS",
         "SYSFILE",
         "IMPORT",

@@ -29,13 +29,17 @@ pub use xlsx::{write_xlsx, write_xlsx_file};
 /// SPSS prints numbers without a leading zero (`.50`, `-.03`) and system
 /// missing as `.`.
 pub fn spss_number(value: f64, decimals: u8) -> String {
-    if value.is_nan() {
+    if !value.is_finite() {
         return ".".to_string();
     }
     let d = decimals as usize;
     let factor = 10f64.powi(d as i32);
     let scaled = (value * factor).abs();
-    let rounded = (scaled + 0.5).floor() / factor * value.signum();
+    let rounded = if scaled.is_finite() {
+        (scaled + 0.5).floor() / factor * value.signum()
+    } else {
+        value
+    };
     let mut body = format!("{:.*}", d, rounded.abs());
     if rounded.is_sign_negative() && rounded != 0.0 {
         body.insert(0, '-');

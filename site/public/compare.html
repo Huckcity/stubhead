@@ -133,7 +133,7 @@
                 <li><strong>Legacy point-and-click GUI dialogs:</strong> analysts who never touch <code>.sps</code> syntax and rely on decades of desktop menu wizards and interactive chart editing will still prefer the IBM desktop client.</li>
                 <li><strong>Specialized add-on modules:</strong> Stubhead does not include IBM AMOS (structural equation modelling), Exact Tests, Neural Networks, Forecasting, or specialized niche add-ons.</li>
                 <li><strong>Long-tail legacy macros &amp; scripting:</strong> decades-old SPSS macro libraries, Sax Basic scripts, and GUI-embedded Python/R extensions that manipulate desktop Viewer windows remain IBM-only.</li>
-                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 216 / 373 tests (57.9%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
+                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 252 / 373 tests (67.6%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
               </ul>
             </article>
           </div>
@@ -163,29 +163,29 @@
                   <tr>
                     <th scope="row"><code>sav-vs-pyreadstat</code></th>
                     <td><code>.sav</code> / <code>.zsav</code> / <code>.por</code> files checked against <code>pyreadstat</code></td>
-                    <td class="num">186</td>
-                    <td class="num">186</td>
+                    <td class="num">340</td>
+                    <td class="num">340</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>pspp-conformance</code></th>
                     <td>GNU PSPP Autotest suite</td>
-                    <td class="num">216</td>
+                    <td class="num">252</td>
                     <td class="num">373</td>
-                    <td class="num"><strong>57.9%</strong></td>
+                    <td class="num"><strong>67.6%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>stats-scipy</code></th>
-                    <td>18 statistical procedures verified against <code>SciPy</code>, <code>statsmodels</code> &amp; <code>lifelines</code></td>
-                    <td class="num">1,657</td>
-                    <td class="num">1,657</td>
+                    <td>19 statistical procedures + NIST StRD verified against <code>SciPy</code>, <code>statsmodels</code> &amp; <code>lifelines</code></td>
+                    <td class="num">1,885</td>
+                    <td class="num">1,885</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>ctables-banner</code></th>
-                    <td><code>CTABLES</code> &amp; <code>MRSETS</code> banner &amp; significance tests</td>
-                    <td class="num">35</td>
-                    <td class="num">35</td>
+                    <td><code>CTABLES</code> &amp; <code>MRSETS</code> multi-banner &amp; significance tests</td>
+                    <td class="num">44</td>
+                    <td class="num">44</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
@@ -210,10 +210,17 @@
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
+                    <th scope="row"><code>desktop-tauri</code></th>
+                    <td>Native Tauri v2 desktop engine, offline <code>SBH1</code> gating &amp; signed release config</td>
+                    <td class="num">22</td>
+                    <td class="num">22</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
                     <th scope="row"><code>e2e-descriptives</code></th>
-                    <td>End-to-end descriptive statistics corpus</td>
-                    <td class="num">65,172</td>
-                    <td class="num">65,172</td>
+                    <td>End-to-end descriptive statistics corpus across 278 <code>.sav</code> files</td>
+                    <td class="num">77,040</td>
+                    <td class="num">77,040</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                 </tbody>

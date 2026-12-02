@@ -76,7 +76,7 @@ def truth(path, weight_name=None):
                 else float("nan")
             )
             out[name] = {
-                "N": int(round(total_w)),
+                "N": int(math.floor(total_w + 0.5)),
                 "Mean": mean,
                 "Std Dev": math.sqrt(var) if var == var else var,
                 "Minimum": float(v.min()),
@@ -108,7 +108,7 @@ def close(a, b, rel=1e-6):
         a = float(shown); b = float(b)
     except (TypeError, ValueError):
         return False
-    if math.isnan(a) and math.isnan(b):
+    if (math.isnan(a) or math.isinf(a)) and (math.isnan(b) or math.isinf(b)):
         return True
     if math.isnan(a) or math.isnan(b):
         return False

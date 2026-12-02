@@ -56,14 +56,14 @@ def resolve_savdump():
     if cli:
         mode = "cli" if Path(cli).name.startswith("stubhead") else "raw"
         return (mode, cli)
-    found = _example("savdump", "STUBHEAD_SAVDUMP_BIN")
-    if found:
-        return found
     exe = ".exe" if os.name == "nt" else ""
     for target in _target_dirs():
         cli = target / "release" / f"stubhead{exe}"
         if cli.exists():
             return ("cli", str(cli))
+    found = _example("savdump", "STUBHEAD_SAVDUMP_BIN")
+    if found:
+        return found
     build_examples()
     found = _example("savdump", "STUBHEAD_SAVDUMP_BIN")
     if not found:

@@ -440,6 +440,9 @@ fn spss_round(value: f64, decimals: u8) -> f64 {
     }
     let scale = 10.0f64.powi(decimals as i32);
     let scaled = value * scale;
+    if !scaled.is_finite() {
+        return value;
+    }
     let rounded = if scaled >= 0.0 {
         (scaled + 0.5).floor()
     } else {

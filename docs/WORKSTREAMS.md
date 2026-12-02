@@ -5,16 +5,16 @@ Owner model: one agent owns one directory and its judge. The orchestrator owns
 
 | Workstream | Owns | Judge | Current number | Target |
 |---|---|---|---|---|
-| w1 sav-io | `crates/sav`, `bench/judges/judge_sav.py`, `bench/corpus/sav` | pyreadstat/ReadStat | 186/186 read and round-trip (10 unreadable skipped) | 300-file corpus (M4) |
-| w2 syntax | `crates/syntax` | PSPP Autotest | 216/373 (57.9%) | ≥ 65% (M4) |
-| w3 stats | `crates/stats`, `bench/judges/judge_stats.py` | SciPy/statsmodels/lifelines | 1,657/1,657 cells (100.0%, 18 procedures) | M4: additional specialized procedures |
-| w3b ctables | `crates/ctables`, `bench/judges/judge_ctables.py` | numpy/scipy + PSPP | 35/35 cases (100.0%, incl. MRSETS) | M4: stacked significance formatting |
-| w4 output | `crates/output`, `bench/judges/judge_spv.py`, `bench/judges/judge_charts.py`, `bench/judges/judge_pdf.py` | SPV + Chromium + openpyxl + pypdf | 62/62 SPV + 117/117 Charts + 37/37 PDF (100.0%) | M4: custom report themes |
-| w5 web | `site`, `plugins/`, `bench/judges/judge_web.py` | HTTP e2e + Python SDK | 28/28 (100.0%), live at `https://stubhead.com` | M4: Tauri desktop, SSO, receipt emails |
+| w1 sav-io | `crates/sav`, `bench/judges/judge_sav.py`, `bench/generate_m4_corpus.py` | pyreadstat/ReadStat | 340/340 read & round-trip (100.0%; 10 unreadable skipped) | M4 target met (≥ 300) |
+| w2 syntax | `crates/syntax` | PSPP Autotest | 252/373 (67.6%) | M4 target met (≥ 65%) |
+| w3 stats | `crates/stats`, `bench/judges/judge_stats.py` | SciPy/statsmodels/lifelines/NIST | 1,885/1,885 cells (100.0%, 19 procedures + NIST StRD) | M4 target met |
+| w3b ctables | `crates/ctables`, `bench/judges/judge_ctables.py` | numpy/scipy + PSPP | 44/44 cases (100.0%, multi-banner APA + bases) | M4 target met |
+| w4 output | `crates/output`, `bench/judges/judge_spv.py`, `bench/judges/judge_charts.py`, `bench/judges/judge_pdf.py` | SPV + Chromium + openpyxl + pypdf | 62/62 SPV + 117/117 Charts + 37/37 PDF (100.0%) | M4 target met |
+| w4 desktop | `desktop/`, `.github/workflows/release.yml`, `bench/judges/judge_desktop.py` | Tauri backend + workflow check | 22/22 (100.0%, signed macOS/Windows CI ready) | M4 target met |
+| w5 web | `site`, `plugins/`, `bench/judges/judge_web.py` | HTTP e2e + OIDC IdP + email sink + Python SDK | 42/42 (100.0%), live at `https://stubhead.com` | M4 target met |
 
-## Orchestrator queue (M4)
+## Post-M4 backlog
 
-1. Desktop Tauri wrapper sharing the `stubhead` CLI/engine and offline `SBH1` licences.
-2. Corpus top-up to 300+ files + extended fuzzing per parser (`sav`, `por`, `spv`, `syntax`).
-3. Code-signed macOS/Windows releases (tag-only CI) and VS Code / Open VSX / JetBrains marketplace publishing.
-4. Site-tier SSO + transactional receipt emails + PSPP conformance ≥ 65%.
+1. Publish `stubhead.stubhead-sps` `0.3.0` to Visual Studio Marketplace after creating publisher `stubhead` (reCAPTCHA).
+2. Expand JetBrains plugin packaging with Gradle wrapper and publish to JetBrains Marketplace (`JETBRAINS_TOKEN`).
+3. Growth & search conversion pass once `v0.4.0` signed desktop installers and `/download` are indexed.

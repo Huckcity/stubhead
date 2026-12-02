@@ -408,6 +408,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stubhead-ctables"
+version = "0.1.0"
+dependencies = [
+ "stubhead-core",
+ "thiserror",
+]
+
+[[package]]
 name = "stubhead-licence"
 version = "0.1.0"
 dependencies = [
@@ -445,6 +453,7 @@ name = "stubhead-stats"
 version = "0.1.0"
 dependencies = [
  "stubhead-core",
+ "stubhead-ctables",
  "thiserror",
 ]
 

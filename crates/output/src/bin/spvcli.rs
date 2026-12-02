@@ -143,6 +143,9 @@ impl From<&Document> for Spec {
                         .collect(),
                     footnotes: table.footnotes.clone(),
                 },
+                DocItem::Chart(chart) => SpecItem::Text {
+                    text: format!("Chart: {}", chart.title),
+                },
                 DocItem::PageBreak => SpecItem::PageBreak,
             })
             .collect();

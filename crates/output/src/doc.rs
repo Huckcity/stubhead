@@ -4,7 +4,7 @@
 //! output engine uses [`Document`] for the full viewer document and can convert
 //! to and from a plain `Vec<OutputItem>` for sinks that only know the core IR.
 
-use stubhead_core::{OutputItem, Table};
+use stubhead_core::{Chart, OutputItem, Table};
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Heading {
@@ -20,6 +20,7 @@ pub enum DocItem {
     Heading(Heading),
     Text(String),
     Table(Table),
+    Chart(Chart),
     PageBreak,
 }
 
@@ -74,6 +75,7 @@ impl Document {
         for item in items {
             doc.items.push(match item {
                 OutputItem::Table(t) => DocItem::Table(t.clone()),
+                OutputItem::Chart(c) => DocItem::Chart(c.clone()),
                 OutputItem::Text(s) => DocItem::Text(s.clone()),
                 OutputItem::PageBreak => DocItem::PageBreak,
             });
@@ -87,6 +89,7 @@ impl Document {
         for item in &self.items {
             match item {
                 DocItem::Table(t) => out.push(OutputItem::Table(t.clone())),
+                DocItem::Chart(c) => out.push(OutputItem::Chart(c.clone())),
                 DocItem::Text(s) => out.push(OutputItem::Text(s.clone())),
                 DocItem::PageBreak => out.push(OutputItem::PageBreak),
                 DocItem::Heading(_) => {}

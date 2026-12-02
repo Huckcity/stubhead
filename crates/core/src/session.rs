@@ -3,7 +3,7 @@
 //! Procedures and transformations both operate on a `Session`; that keeps the
 //! syntax engine and the statistics engine decoupled.
 
-use crate::{Dataset, OutputItem, Result, Table};
+use crate::{Chart, Dataset, OutputItem, Result, Table};
 
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
@@ -49,6 +49,10 @@ impl Session {
 
     pub fn table(&mut self, table: Table) {
         self.output.push(OutputItem::Table(table));
+    }
+
+    pub fn chart(&mut self, chart: Chart) {
+        self.output.push(OutputItem::Chart(chart));
     }
 
     pub fn text(&mut self, text: impl Into<String>) {

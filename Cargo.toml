@@ -5,6 +5,7 @@ members = [
     "crates/sav",
     "crates/syntax",
     "crates/stats",
+    "crates/ctables",
     "crates/output",
     "crates/cli",
     "crates/licence",
@@ -20,6 +21,7 @@ stubhead-core = { path = "crates/core" }
 stubhead-sav = { path = "crates/sav" }
 stubhead-syntax = { path = "crates/syntax" }
 stubhead-stats = { path = "crates/stats" }
+stubhead-ctables = { path = "crates/ctables" }
 stubhead-output = { path = "crates/output" }
 stubhead-licence = { path = "crates/licence" }
 thiserror = "2"

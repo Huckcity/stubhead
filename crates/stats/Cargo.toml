@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 stubhead-core = { workspace = true }
+stubhead-ctables = { workspace = true }
 thiserror.workspace = true

@@ -16,6 +16,6 @@ pub use model::{
     Alignment, Column, ColumnValues, Dataset, Dictionary, Measure, MissingRules, Role, Value,
     ValueLabelSet, VarType, Variable,
 };
-pub use output::{Cell, OutputItem, OutputSink, Table, VecSink};
+pub use output::{Cell, Chart, ChartKind, ChartSeries, OutputItem, OutputSink, Table, VecSink};
 pub use session::{Session, Settings};
 pub use syntax::{Command, Token, TokenKind};

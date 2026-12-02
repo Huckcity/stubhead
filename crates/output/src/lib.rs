@@ -71,6 +71,11 @@ pub fn items_to_csv(items: &[OutputItem]) -> String {
                 out.push_str(s);
                 out.push('\n');
             }
+            OutputItem::Chart(c) => {
+                out.push_str("Chart: ");
+                out.push_str(&c.title);
+                out.push('\n');
+            }
             OutputItem::PageBreak => {}
         }
     }

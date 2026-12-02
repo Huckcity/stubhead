@@ -39,9 +39,68 @@ impl Table {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChartKind {
+    Bar,
+    Line,
+    Histogram,
+    Scatter,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ChartSeries {
+    pub name: String,
+    /// Category or bin labels (used for Bar, Line, Histogram); empty for Scatter.
+    pub categories: Vec<String>,
+    /// X coordinates (Scatter, numeric Line, or Histogram bin midpoints).
+    pub x: Vec<f64>,
+    /// Y coordinates (counts, percentages, means, or scatter Y values).
+    pub y: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chart {
+    pub kind: ChartKind,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub x_label: String,
+    pub y_label: String,
+    pub series: Vec<ChartSeries>,
+}
+
+impl Chart {
+    pub fn new(
+        kind: ChartKind,
+        title: impl Into<String>,
+        x_label: impl Into<String>,
+        y_label: impl Into<String>,
+    ) -> Self {
+        Chart {
+            kind,
+            title: title.into(),
+            subtitle: None,
+            x_label: x_label.into(),
+            y_label: y_label.into(),
+            series: Vec::new(),
+        }
+    }
+
+    pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub fn with_series(mut self, series: ChartSeries) -> Self {
+        self.series.push(series);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutputItem {
     Table(Table),
+    /// Structured chart specification rendered as SVG / HTML / SPV chart member.
+    Chart(Chart),
     /// Free text, e.g. log lines (`Table: Reading free-form data from INLINE.`)
     Text(String),
     /// Page break / new output page.

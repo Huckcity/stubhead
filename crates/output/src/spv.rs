@@ -240,6 +240,7 @@ fn build_tree(doc: &Document) -> Result<Vec<Block>> {
             DocItem::Table(table) => {
                 children_at_mut(&mut root, &path).push(Block::Table(table.clone()));
             }
+            DocItem::Chart(_) => {}
             DocItem::PageBreak => {
                 children_at_mut(&mut root, &path).push(Block::PageBreak);
             }

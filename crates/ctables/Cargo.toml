@@ -1,0 +1,9 @@
+[package]
+name = "stubhead-ctables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stubhead-core = { workspace = true }
+thiserror.workspace = true

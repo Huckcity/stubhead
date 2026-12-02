@@ -77,6 +77,11 @@ pub fn items_to_html(items: &[OutputItem]) -> String {
                 out.push_str(&html_escape(text));
                 out.push_str("</pre>\n");
             }
+            OutputItem::Chart(chart) => {
+                out.push_str("<figure class=\"sh-chart\"><figcaption>");
+                out.push_str(&html_escape(&chart.title));
+                out.push_str("</figcaption></figure>\n");
+            }
             OutputItem::PageBreak => out.push_str("<div class=\"sh-page-break\"></div>\n"),
         }
     }
@@ -101,6 +106,11 @@ pub fn document_to_html(doc: &Document) -> String {
                 body.push_str("</pre>\n");
             }
             DocItem::Table(table) => body.push_str(&table_to_html(table)),
+            DocItem::Chart(chart) => {
+                body.push_str("<figure class=\"sh-chart\"><figcaption>");
+                body.push_str(&html_escape(&chart.title));
+                body.push_str("</figcaption></figure>\n");
+            }
             DocItem::PageBreak => body.push_str("<div class=\"sh-page-break\"></div>\n"),
         }
     }

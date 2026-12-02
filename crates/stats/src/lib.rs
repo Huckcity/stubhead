@@ -55,6 +55,10 @@ pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
             regression::run(session, command)?;
             Ok(true)
         }
+        "CTABLES" => {
+            stubhead_ctables::run(session, command)?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

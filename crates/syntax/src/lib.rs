@@ -22,8 +22,10 @@ pub mod format;
 pub mod impls;
 pub mod matrix;
 pub mod matrix_lang;
+pub mod mrsets;
 pub mod npar;
 pub mod quick_cluster;
+pub mod spreadsheet;
 pub mod tokenizer;
 
 use expr::{Eval, Expr, Val};
@@ -35,6 +37,8 @@ pub fn run(session: &mut Session, source: &str) -> Result<()> {
     let commands = split_commands(lexed.tokens);
     let mut rt = Runtime::new(session, lexed.blocks);
     rt.emit_dnl = lexed.dnl_preamble;
+    rt.source_lines = lexed.source_lines;
+    rt.source_name = infer_cli_source_name();
     rt.exec_commands(&commands)?;
     rt.finish()?;
     if rt.emit_dnl {
@@ -43,6 +47,28 @@ pub fn run(session: &mut Session, source: &str) -> Result<()> {
             .insert(0, OutputItem::Text("dnl".to_string()));
     }
     Ok(())
+}
+
+fn infer_cli_source_name() -> String {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("run")
+        && let Some(path) = args.get(2)
+    {
+        return std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path)
+            .to_string();
+    }
+    String::new()
+}
+
+pub(crate) fn csv_escape_diag(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
 }
 
 /// Split a token stream into commands.  A `BEGIN DATA` block is its own
@@ -197,6 +223,10 @@ pub enum Instr {
     Print {
         parts: Vec<PrintPart>,
     },
+    PrintSpace {
+        expr: Expr,
+        line: u32,
+    },
     Leave {
         vars: Vec<String>,
     },
@@ -269,6 +299,8 @@ pub struct Macro {
     pub name: String,
     pub params: Vec<MacroParam>,
     pub body: String,
+    pub start_line: u32,
+    pub end_line: u32,
 }
 
 pub struct MacroParam {
@@ -303,6 +335,7 @@ pub struct Runtime<'a> {
     pub has_data_source: bool,
     pub macro_bodies: HashMap<String, Vec<Token>>,
     pub prog_scratch: HashMap<String, Val>,
+    pub scratch_vars: Vec<String>,
     pub settings: HashMap<String, String>,
     pub settings_stack: Vec<HashMap<String, String>>,
     pub handles: HashMap<String, FileHandle>,
@@ -319,6 +352,9 @@ pub struct Runtime<'a> {
     pub default_format: Format,
     pub leadzero: bool,
     pub custom_currency: [String; 5],
+    pub source_name: String,
+    pub source_lines: Vec<String>,
+    pub pending_warnings: Vec<String>,
 }
 
 impl<'a> Runtime<'a> {
@@ -335,6 +371,7 @@ impl<'a> Runtime<'a> {
             has_data_source: false,
             macro_bodies: HashMap::new(),
             prog_scratch: HashMap::new(),
+            scratch_vars: Vec::new(),
             settings: {
                 let mut m = HashMap::new();
                 m.insert("MEXPAND".to_string(), "ON".to_string());
@@ -364,7 +401,55 @@ impl<'a> Runtime<'a> {
                 "-,,, ".to_string(),
                 "-,,, ".to_string(),
             ],
+            source_name: String::new(),
+            source_lines: Vec::new(),
+            pending_warnings: Vec::new(),
         }
+    }
+
+    /// Emit a PSPP-formatted diagnostic (`file:line: severity: msg`), CSV-quoted if needed.
+    pub fn emit_diag(&mut self, line: u32, severity: &str, msg: &str) {
+        let prefix = if self.source_name.is_empty() || line == 0 {
+            String::new()
+        } else {
+            format!("{}:{line}: ", self.source_name)
+        };
+        let full = format!("{prefix}{severity}: {msg}");
+        self.session.emit(OutputItem::Text(csv_escape_diag(&full)));
+    }
+
+    /// Emit a PSPP-formatted diagnostic with line+column span and caret underline.
+    pub fn emit_diag_span(
+        &mut self,
+        line: u32,
+        col_start: usize,
+        col_end: usize,
+        severity: &str,
+        msg: &str,
+    ) {
+        let loc = if self.source_name.is_empty() || line == 0 {
+            String::new()
+        } else if col_start == col_end {
+            format!("{}:{line}.{col_start}: ", self.source_name)
+        } else {
+            format!("{}:{line}.{col_start}-{line}.{col_end}: ", self.source_name)
+        };
+        let mut full = format!("{loc}{severity}: {msg}");
+        if line >= 1
+            && let Some(src_line) = self.source_lines.get((line - 1) as usize)
+        {
+            let width = col_end.saturating_sub(col_start) + 1;
+            let indent = " ".repeat(col_start.saturating_sub(1));
+            let underline = if width <= 1 {
+                "^".to_string()
+            } else {
+                format!("^{}", "~".repeat(width - 1))
+            };
+            full.push_str(&format!(
+                "\n{line:>5} | {src_line}\n      | {indent}{underline}"
+            ));
+        }
+        self.session.emit(OutputItem::Text(csv_escape_diag(&full)));
     }
 
     pub fn data(&self) -> &Dataset {
@@ -387,6 +472,12 @@ impl<'a> Runtime<'a> {
 
     /// Apply all queued transformations, reading data first if needed.
     pub fn flush(&mut self) -> Result<()> {
+        if !self.pending_warnings.is_empty() {
+            let drained = std::mem::take(&mut self.pending_warnings);
+            for w in drained {
+                self.session.emit(OutputItem::Text(w));
+            }
+        }
         if !self.materialized {
             self.read_source()?;
             self.materialized = true;
@@ -420,18 +511,32 @@ impl<'a> Runtime<'a> {
                 // source; each data-reading command consumes the next one.
                 let idx = self.block_cursor;
                 self.block_cursor += 1;
-                let lines = self
+                let (lines, start_line) = self
                     .blocks
                     .get(idx)
-                    .map(|b| b.lines.clone())
+                    .map(|b| (b.lines.clone(), b.start_line))
                     .unwrap_or_default();
                 let reader = self.last_reader.clone().ok_or_else(|| {
                     Error::semantic("DATA LIST has no field specification".to_string())
                 })?;
                 let mut data = Dataset::default();
                 std::mem::swap(&mut data, self.data_mut());
-                read_records(&mut data, &reader, &lines, self.decimal)?;
+                let mut warnings = Vec::new();
+                read_records(
+                    &mut data,
+                    &reader,
+                    &lines,
+                    self.decimal,
+                    &self.source_name,
+                    start_line,
+                    true,
+                    &mut warnings,
+                )?;
                 *self.data_mut() = data;
+                infer_unknown_measures(self.data_mut());
+                for w in warnings {
+                    self.session.emit(OutputItem::Text(w));
+                }
             }
             Source::TextFile { path, .. } => {
                 let text = std::fs::read(&path).map_err(|e| Error::Io {
@@ -447,8 +552,22 @@ impl<'a> Runtime<'a> {
                 })?;
                 let mut data = Dataset::default();
                 std::mem::swap(&mut data, self.data_mut());
-                read_records(&mut data, &reader, &lines, self.decimal)?;
+                let mut warnings = Vec::new();
+                read_records(
+                    &mut data,
+                    &reader,
+                    &lines,
+                    self.decimal,
+                    &path,
+                    1,
+                    false,
+                    &mut warnings,
+                )?;
                 *self.data_mut() = data;
+                infer_unknown_measures(self.data_mut());
+                for w in warnings {
+                    self.session.emit(OutputItem::Text(w));
+                }
             }
             Source::None | Source::Loaded => {}
         }
@@ -723,6 +842,57 @@ impl<'a> Runtime<'a> {
                     line
                 };
                 self.session.emit(OutputItem::Text(out_line));
+                Ok(())
+            }
+            Instr::PrintSpace { expr, line } => {
+                let val = {
+                    let data: &Dataset = self.data();
+                    Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: false,
+                    }
+                    .eval(expr)
+                };
+                let msg = match val {
+                    Val::Sysmis => Some(
+                        "EXECUTE: The expression on PRINT SPACE evaluated to the system-missing value."
+                            .to_string(),
+                    ),
+                    Val::Num(x) if x.is_nan() => Some(
+                        "EXECUTE: The expression on PRINT SPACE evaluated to the system-missing value."
+                            .to_string(),
+                    ),
+                    Val::Num(x) if x < 0.0 => {
+                        let rendered = if x.fract() == 0.0 && x.abs() < 1e15 {
+                            format!("{}", x as i64)
+                        } else {
+                            format!("{x}")
+                        };
+                        Some(format!(
+                            "EXECUTE: The expression on PRINT SPACE evaluated to {rendered}."
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = msg {
+                    if let Some(src_line) = self.source_lines.get(line.saturating_sub(1) as usize)
+                        && let Some(sp) = src_line.to_ascii_uppercase().find("SPACE")
+                    {
+                        let after = sp + 5;
+                        let rest = &src_line[after..];
+                        let trimmed_start = rest.len() - rest.trim_start().len();
+                        let col_start = after + trimmed_start + 1;
+                        let body = rest[trimmed_start..].trim_end();
+                        let body = body.strip_suffix('.').unwrap_or(body).trim_end();
+                        let col_end = col_start + body.len().saturating_sub(1);
+                        self.emit_diag_span(*line, col_start, col_end, "warning", &msg);
+                    } else {
+                        self.emit_diag(*line, "warning", &msg);
+                    }
+                }
                 Ok(())
             }
             Instr::AutoCode(_) | Instr::Leave { .. } => Ok(()),
@@ -1472,23 +1642,115 @@ pub fn retain_cases(data: &mut Dataset, keep: &[bool]) {
 // ---------------------------------------------------------------------------
 // Data reading
 
+fn infer_unknown_measures(data: &mut Dataset) {
+    for (idx, var) in data.dict.vars.iter_mut().enumerate() {
+        if var.measure != stubhead_core::Measure::Unknown {
+            continue;
+        }
+        if !var.is_numeric() {
+            var.measure = stubhead_core::Measure::Nominal;
+            continue;
+        }
+        if matches!(
+            var.print_format.kind,
+            FormatKind::Dollar
+                | FormatKind::Cca
+                | FormatKind::Ccb
+                | FormatKind::Ccc
+                | FormatKind::Ccd
+                | FormatKind::Cce
+                | FormatKind::Date
+                | FormatKind::Adate
+                | FormatKind::Edate
+                | FormatKind::SDate
+                | FormatKind::JDate
+                | FormatKind::QYr
+                | FormatKind::MoYr
+                | FormatKind::WkYr
+                | FormatKind::DateTime
+                | FormatKind::YmdHms
+                | FormatKind::Time
+                | FormatKind::DTime
+                | FormatKind::MTime
+        ) {
+            var.measure = stubhead_core::Measure::Scale;
+            continue;
+        }
+        let mut distinct: Vec<i64> = Vec::new();
+        let mut is_scale = false;
+        if let Some(col) = data.columns.get(idx)
+            && let ColumnValues::Num(vals) = &col.values
+        {
+            for &x in vals {
+                if x.is_nan() {
+                    continue;
+                }
+                if x < 0.0 || x.fract() != 0.0 || !x.is_finite() {
+                    is_scale = true;
+                    break;
+                }
+                let xi = x as i64;
+                if !distinct.contains(&xi) {
+                    distinct.push(xi);
+                    if distinct.len() >= 24 {
+                        is_scale = true;
+                        break;
+                    }
+                }
+            }
+        }
+        var.measure = if is_scale {
+            stubhead_core::Measure::Scale
+        } else {
+            stubhead_core::Measure::Nominal
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_records(
     data: &mut Dataset,
     reader: &Reader,
     lines: &[String],
     decimal: char,
+    source_name: &str,
+    start_line: u32,
+    is_inline: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
     match reader {
-        Reader::Delimited(delim) => read_delimited(data, delim, lines, decimal),
-        Reader::Fixed(fields) => read_fixed(data, fields, lines, decimal),
+        Reader::Delimited(delim) => read_delimited(
+            data,
+            delim,
+            lines,
+            decimal,
+            source_name,
+            start_line,
+            is_inline,
+            warnings,
+        ),
+        Reader::Fixed(fields) => read_fixed(
+            data,
+            fields,
+            lines,
+            decimal,
+            source_name,
+            start_line,
+            warnings,
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_delimited(
     data: &mut Dataset,
     delim: &Delimited,
     lines: &[String],
     decimal: char,
+    source_name: &str,
+    start_line: u32,
+    is_inline: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
     let mut cases: Vec<Vec<Option<String>>> = Vec::new();
     let mut current: Vec<Option<String>> = Vec::new();
@@ -1501,10 +1763,39 @@ fn read_delimited(
         if line_no < delim.skip {
             continue;
         }
+        let src_line = start_line + line_no as u32;
         if line.trim().is_empty() {
+            if delim.span || !is_inline {
+                continue;
+            }
+            if nvars > 0 && !data.dict.vars.is_empty() {
+                if nvars > 1 {
+                    let vname = &data.dict.vars[0].name;
+                    let prefix = if source_name.is_empty() || start_line == 0 {
+                        String::new()
+                    } else {
+                        format!("{source_name}:{src_line}: ")
+                    };
+                    let msg = format!(
+                        "{prefix}warning: Missing value(s) for all variables from {vname} onward.  These will be filled with the system-missing value or blanks, as appropriate."
+                    );
+                    warnings.push(csv_escape_diag(&msg));
+                }
+                cases.push(vec![None; nvars]);
+            }
             continue;
         }
-        let mut fields = split_delimited(line, delim);
+        let (mut fields, missing_delim) = split_delimited_with_warn(line, delim);
+        if missing_delim {
+            let prefix = if source_name.is_empty() || start_line == 0 {
+                String::new()
+            } else {
+                format!("{source_name}:{src_line}: ")
+            };
+            warnings.push(csv_escape_diag(&format!(
+                "{prefix}warning: Missing delimiter following quoted string."
+            )));
+        }
         if delim.span {
             for field in fields {
                 current.push(field);
@@ -1513,6 +1804,18 @@ fn read_delimited(
                 }
             }
         } else {
+            if is_inline && fields.len() + 1 < nvars && fields.len() < data.dict.vars.len() {
+                let vname = &data.dict.vars[fields.len()].name;
+                let prefix = if source_name.is_empty() || start_line == 0 {
+                    String::new()
+                } else {
+                    format!("{source_name}:{src_line}: ")
+                };
+                let msg = format!(
+                    "{prefix}warning: Missing value(s) for all variables from {vname} onward.  These will be filled with the system-missing value or blanks, as appropriate."
+                );
+                warnings.push(csv_escape_diag(&msg));
+            }
             fields.resize(nvars, None);
             cases.push(fields);
         }
@@ -1528,7 +1831,11 @@ fn read_delimited(
             let raw = case.get(idx).cloned().flatten();
             match &var.var_type {
                 VarType::Numeric => {
-                    nums.push(parse_number(raw.as_deref(), decimal));
+                    let (v, _) = match raw.as_deref() {
+                        Some(s) => format::parse_formatted_value(s, var.print_format, decimal),
+                        None => (f64::NAN, None),
+                    };
+                    nums.push(v);
                     strs.push(None);
                 }
                 VarType::String(w) => {
@@ -1567,6 +1874,9 @@ fn read_fixed(
     fields: &[FixedField],
     lines: &[String],
     decimal: char,
+    source_name: &str,
+    start_line: u32,
+    warnings: &mut Vec<String>,
 ) -> Result<()> {
     let records = fields.iter().map(|f| f.record).max().unwrap_or(1).max(1);
     let mut line_idx = 0;
@@ -1574,7 +1884,8 @@ fn read_fixed(
         let mut nums = vec![f64::NAN; data.dict.vars.len()];
         let mut strs: Vec<Option<String>> = vec![None; data.dict.vars.len()];
         for field in fields {
-            let record_line = &lines[line_idx + field.record - 1];
+            let rec_offset = line_idx + field.record - 1;
+            let record_line = &lines[rec_offset];
             let chars: Vec<char> = record_line.chars().collect();
             let start = field.column.saturating_sub(1);
             let end = (start + field.width).min(chars.len());
@@ -1586,7 +1897,27 @@ fn read_fixed(
             if let Some(idx) = data.dict.by_name(&field.name) {
                 match data.dict.vars[idx].var_type {
                     VarType::Numeric => {
-                        nums[idx] = parse_number(Some(&text), decimal);
+                        let (val, warn_reason) =
+                            format::parse_formatted_value(&text, field.format, decimal);
+                        if let Some(reason) = warn_reason {
+                            let src_line = start_line + rec_offset as u32;
+                            let col_start = field.column;
+                            let col_end = field.column + field.width.saturating_sub(1);
+                            let prefix = if source_name.is_empty() || start_line == 0 {
+                                String::new()
+                            } else {
+                                format!(
+                                    "{source_name}:{src_line}.{col_start}-{src_line}.{col_end}: "
+                                )
+                            };
+                            let msg = format!(
+                                "{prefix}warning: Data for variable {} is not valid as format {}: {reason}",
+                                field.name,
+                                field.format.name()
+                            );
+                            warnings.push(csv_escape_diag(&msg));
+                        }
+                        nums[idx] = val;
                     }
                     VarType::String(_) => {
                         strs[idx] = Some(text.trim_end().to_string());
@@ -1614,26 +1945,14 @@ fn read_fixed(
     Ok(())
 }
 
-fn parse_number(text: Option<&str>, decimal: char) -> f64 {
-    let text = match text {
-        Some(t) => t,
-        None => return f64::NAN,
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return f64::NAN;
-    }
-    let normalised = if decimal == ',' {
-        trimmed.replace(',', ".")
-    } else {
-        trimmed.to_string()
-    };
-    normalised.parse::<f64>().unwrap_or(f64::NAN)
-}
-
 /// Split a line of delimited data into fields.
 pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
+    split_delimited_with_warn(line, delim).0
+}
+
+fn split_delimited_with_warn(line: &str, delim: &Delimited) -> (Vec<Option<String>>, bool) {
     let mut fields = Vec::new();
+    let mut missing_delim = false;
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     let soft: Vec<char> = delim.soft.chars().collect();
@@ -1668,9 +1987,9 @@ pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
                 i += 1;
             }
             fields.push(Some(field));
-            // Skip anything between the closing quote and the delimiter.
-            while i < chars.len() && !is_hard(chars[i]) && !is_soft(chars[i]) {
-                i += 1;
+            if i < chars.len() && !is_hard(chars[i]) && !is_soft(chars[i]) {
+                missing_delim = true;
+                continue;
             }
             while i < chars.len() && is_soft(chars[i]) {
                 i += 1;
@@ -1709,5 +2028,5 @@ pub fn split_delimited(line: &str, delim: &Delimited) -> Vec<Option<String>> {
     {
         fields.pop();
     }
-    fields
+    (fields, missing_delim)
 }

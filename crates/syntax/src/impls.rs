@@ -362,28 +362,16 @@ impl<'a> Runtime<'a> {
         for name in pending.drain(..) {
             fields.push((name, default_free_input(), def_fmt));
         }
-        // Expand `A TO B` placeholders into variable names.
+        // Expand `A TO B` placeholders into variable names preserving zero-padding.
         let mut expanded: Vec<(String, Format, Format)> = Vec::new();
         for (name, input, output) in fields {
             if name.starts_with('\u{1}') {
                 let parts: Vec<&str> = name.split('\u{1}').filter(|s| !s.is_empty()).collect();
                 if parts.len() == 2 {
-                    // A TO B is not resolvable before the variables exist; the
-                    // caller creates sequential names, so generate the range
-                    // from the trailing number.
-                    let start = trailing_number(parts[0]);
-                    let end = trailing_number(parts[1]);
-                    let prefix: String = parts[0]
-                        .trim_end_matches(|c: char| c.is_ascii_digit())
-                        .to_string();
-                    if let (Some(a), Some(b)) = (start, end)
-                        && a <= b
-                    {
-                        for i in a..=b {
-                            expanded.push((format!("{prefix}{i}"), input, output));
-                        }
-                        continue;
+                    for expanded_name in crate::commands::range_names(parts[0], parts[1]) {
+                        expanded.push((expanded_name, input, output));
                     }
+                    continue;
                 }
             }
             expanded.push((name, input, output));
@@ -464,6 +452,7 @@ impl<'a> Runtime<'a> {
             }
             // Optional format.
             let mut format: Option<Format> = None;
+            let mut format_had_width = false;
             if cur.match_punct('(') {
                 let mut spec = Format::new(FormatKind::F, 1, 0);
                 if let Some(w) = cur.word() {
@@ -472,7 +461,8 @@ impl<'a> Runtime<'a> {
                 while !cur.at_end() && !cur.match_punct(')') {
                     cur.next();
                 }
-                if spec.width == 0 {
+                format_had_width = spec.width > 0;
+                if spec.width == 0 && explicit.is_none() {
                     spec.width = default_input_width(spec.kind).max(1);
                 }
                 format = Some(spec);
@@ -484,7 +474,7 @@ impl<'a> Runtime<'a> {
             for (i, name) in names.iter().enumerate() {
                 let width = match per_total {
                     Some(total) if count > 1 => (total / count).max(1),
-                    Some(total) if base_format.width <= 1 => total.max(1),
+                    Some(total) if !format_had_width || base_format.width <= 1 => total.max(1),
                     _ => base_format.width.max(1) as usize,
                 };
                 let fmt_width = if base_format.width == 0 {
@@ -492,7 +482,7 @@ impl<'a> Runtime<'a> {
                 } else {
                     base_format.width as usize
                 };
-                let use_width = if format.is_some() && base_format.width > 1 {
+                let use_width = if format_had_width && base_format.width > 1 {
                     fmt_width
                 } else {
                     width
@@ -559,7 +549,7 @@ impl<'a> Runtime<'a> {
     pub fn get(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
         if cur.match_id("DATA") {
-            return self.get_data(&mut cur);
+            return self.get_data(cmd, &mut cur);
         }
         cur.match_punct('/');
         if cur.match_id("FILE") || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Str(_))) {
@@ -589,7 +579,7 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn get_data(&mut self, cur: &mut Cur) -> Result<()> {
+    fn get_data(&mut self, cmd: &Command, cur: &mut Cur) -> Result<()> {
         let mut dtype = String::new();
         let mut file_ref: Option<String> = None;
         let mut firstcase: usize = 1;
@@ -597,6 +587,10 @@ impl<'a> Runtime<'a> {
         let mut explicit_delims = false;
         let mut qualifiers = String::from("'\"");
         let mut vars: Vec<(String, Format)> = Vec::new();
+        let mut sheet_index: Option<usize> = None;
+        let mut sheet_name: Option<String> = None;
+        let mut cell_range: Option<((usize, usize), (usize, usize))> = None;
+        let mut readnames = true;
 
         while !cur.at_end() {
             cur.match_punct('/');
@@ -616,6 +610,42 @@ impl<'a> Runtime<'a> {
                         file_ref = Some(s.to_string());
                     } else if let Some(w) = cur.word() {
                         file_ref = Some(w.to_string());
+                    }
+                }
+                "SHEET" => {
+                    if cur.match_id("INDEX") {
+                        cur.match_assign();
+                        if let Some(n) = cur.number() {
+                            sheet_index = Some(n as usize);
+                        }
+                    } else if cur.match_id("NAME") {
+                        cur.match_assign();
+                        if let Some(s) = cur.string() {
+                            sheet_name = Some(s.to_string());
+                        } else if let Some(w) = cur.word() {
+                            sheet_name = Some(w.to_string());
+                        }
+                    }
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                }
+                "CELLRANGE" => {
+                    if cur.match_id("RANGE") {
+                        cur.match_assign();
+                        if let Some(s) = cur.string() {
+                            cell_range = crate::spreadsheet::parse_cell_range(s);
+                        }
+                    } else if cur.match_id("FULL") {
+                        cell_range = None;
+                    }
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                }
+                "READNAMES" => {
+                    if let Some(w) = cur.word() {
+                        readnames = !w.eq_ignore_ascii_case("OFF");
                     }
                 }
                 "FIRSTCASE" => {
@@ -663,12 +693,72 @@ impl<'a> Runtime<'a> {
                         vars.push((name.to_string(), fmt));
                     }
                 }
+                "IMPORTCASE" | "IMPORTCASES" => {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                    if let Some(src_line) =
+                        self.source_lines.get(cmd.line.saturating_sub(1) as usize)
+                        && let Some(pos) = src_line.to_ascii_lowercase().find("importcase")
+                    {
+                        let rest = &src_line[pos..];
+                        let rel_end = rest
+                            .find('/')
+                            .or_else(|| rest.find('.'))
+                            .unwrap_or(rest.len());
+                        let trimmed_len = rest[..rel_end].trim_end().len();
+                        let col_start = pos + 1;
+                        let col_end = pos + trimmed_len.max(1);
+                        self.emit_diag_span(
+                            cmd.line,
+                            col_start,
+                            col_end,
+                            "warning",
+                            "GET DATA: Ignoring obsolete IMPORTCASES subcommand.  (N OF CASES or SAMPLE may be used to substitute.).",
+                        );
+                    } else {
+                        self.emit_diag(
+                            cmd.line,
+                            "warning",
+                            "GET DATA: Ignoring obsolete IMPORTCASES subcommand.  (N OF CASES or SAMPLE may be used to substitute.).",
+                        );
+                    }
+                }
                 _ => {
                     while !cur.at_end() && !cur.peek_punct('/') {
                         cur.next();
                     }
                 }
             }
+        }
+
+        let is_ods = dtype == "ODS"
+            || (dtype == "$1"
+                && file_ref
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".ods")));
+        if is_ods && let Some(path) = file_ref {
+            let resolved = self
+                .handles
+                .get(&path.to_ascii_uppercase())
+                .map(|h| h.path.clone())
+                .unwrap_or(path);
+            let opts = crate::spreadsheet::SpreadsheetOptions {
+                path: resolved,
+                sheet_index,
+                sheet_name,
+                cell_range,
+                readnames,
+            };
+            let (ds, warnings) = crate::spreadsheet::read_ods(&opts)?;
+            let name = self.session.datasets[self.session.active].0.clone();
+            self.session.datasets[self.session.active] = (name, ds);
+            self.source = Source::Loaded;
+            self.materialized = true;
+            self.has_data_source = true;
+            self.instrs.clear();
+            self.pending_warnings = warnings;
+            return Ok(());
         }
 
         if dtype == "TXT" && !vars.is_empty() {
@@ -1015,7 +1105,18 @@ impl<'a> Runtime<'a> {
         }
         let mut cur = Cur::new(&cmd.tokens);
         if cur.match_id("SPACE") {
-            // PRINT SPACE emits blank lines, which the CSV comparison drops.
+            if cur.match_id("OUTFILE") {
+                cur.match_assign();
+                cur.next();
+            }
+            if !cur.at_end()
+                && let Ok(expr) = expr::parse(cur.rest())
+            {
+                self.instrs.push(Instr::PrintSpace {
+                    expr,
+                    line: cmd.line,
+                });
+            }
             return Ok(());
         }
         cur.match_id("EJECT");
@@ -1252,8 +1353,55 @@ impl<'a> Runtime<'a> {
         }
         match kind.as_str() {
             "DICTIONARY" => {
+                if !self.materialized
+                    && matches!(self.source, Source::InlineNext)
+                    && self.ready_blocks.contains(&self.block_cursor)
+                {
+                    self.flush()?;
+                }
                 let indices = vars.unwrap_or_else(|| (0..self.data().dict.vars.len()).collect());
                 self.display_dictionary(&indices);
+                Ok(())
+            }
+            "MACROS" => {
+                let mut list: Vec<(&str, u32, u32)> = self
+                    .macros
+                    .values()
+                    .map(|m| (m.name.as_str(), m.start_line, m.end_line))
+                    .collect();
+                list.sort_by_key(|a| a.0.to_ascii_lowercase());
+                let mut table = Table::new(
+                    "Macros",
+                    vec!["Name".to_string(), "Source Location".to_string()],
+                );
+                let src = self.source_name.clone();
+                for (name, s, e) in list {
+                    let loc = if s == e {
+                        if src.is_empty() {
+                            format!("{s}")
+                        } else {
+                            format!("{src}:{s}")
+                        }
+                    } else if src.is_empty() {
+                        format!("{s}-{e}")
+                    } else {
+                        format!("{src}:{s}-{e}")
+                    };
+                    table.push_row(vec![Cell::Text(name.to_string()), Cell::Text(loc)]);
+                }
+                self.session.emit(OutputItem::Table(table));
+                Ok(())
+            }
+            "SCRATCH" => {
+                if self.scratch_vars.is_empty() {
+                    self.emit_diag(cmd.line, "note", "DISPLAY: No variables to display.");
+                } else {
+                    let mut table = Table::new("Variables", vec!["Name".to_string()]);
+                    for name in &self.scratch_vars {
+                        table.push_row(vec![Cell::Text(name.clone())]);
+                    }
+                    self.session.emit(OutputItem::Table(table));
+                }
                 Ok(())
             }
             "VARIABLES" => {
@@ -1449,7 +1597,15 @@ impl<'a> Runtime<'a> {
         };
         cur.match_assign();
         let expr = expr::parse(cur.rest())?;
-        if self.data().dict.by_name(&target).is_none() {
+        if target.starts_with('#') {
+            if !self
+                .scratch_vars
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&target))
+            {
+                self.scratch_vars.push(target.clone());
+            }
+        } else if self.data().dict.by_name(&target).is_none() {
             let mut var = Variable::new(target.clone(), VarType::Numeric);
             var.print_format = Format::f8_2();
             var.write_format = var.print_format;
@@ -1711,6 +1867,26 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn autorecode(&mut self, cmd: &Command) -> Result<()> {
+        if self.temporary.is_some() {
+            if let Some(src_line) = self.source_lines.get(cmd.line.saturating_sub(1) as usize)
+                && let Some(pos) = src_line.to_ascii_lowercase().find("autorecode")
+            {
+                self.emit_diag_span(
+                    cmd.line,
+                    pos + 1,
+                    pos + 10,
+                    "warning",
+                    "AUTORECODE: AUTORECODE ignores TEMPORARY.  Temporary transformations will be made permanent.",
+                );
+            } else {
+                self.emit_diag(
+                    cmd.line,
+                    "warning",
+                    "AUTORECODE: AUTORECODE ignores TEMPORARY.  Temporary transformations will be made permanent.",
+                );
+            }
+            self.temporary = None;
+        }
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("VARIABLES");
         let mut vars: Vec<String> = Vec::new();
@@ -1966,8 +2142,9 @@ impl<'a> Runtime<'a> {
         };
         for sv in &src.dict.vars {
             if let Some(idx) = self.data().dict.by_name(&sv.name) {
-                let dst = &mut self.data_mut().dict.vars[idx];
-                if dst.var_type.is_numeric() == sv.var_type.is_numeric() {
+                let dst_is_num = self.data().dict.vars[idx].var_type.is_numeric();
+                if dst_is_num == sv.var_type.is_numeric() {
+                    let dst = &mut self.data_mut().dict.vars[idx];
                     if !sv.label.is_empty() {
                         dst.label = sv.label.clone();
                     }
@@ -1979,6 +2156,18 @@ impl<'a> Runtime<'a> {
                     dst.write_format = sv.write_format;
                     dst.measure = sv.measure;
                     dst.alignment = sv.alignment;
+                } else {
+                    let dst_ty = if dst_is_num { "numeric" } else { "string" };
+                    let src_ty = if sv.var_type.is_numeric() {
+                        "numeric"
+                    } else {
+                        "string"
+                    };
+                    let msg = format!(
+                        "APPLY DICTIONARY: Variable {} is {dst_ty} in target file, but {src_ty} in source file.",
+                        sv.name
+                    );
+                    self.emit_diag(cmd.line, "warning", &msg);
                 }
             }
         }
@@ -2973,6 +3162,26 @@ impl<'a> Runtime<'a> {
     // FLIP
 
     pub fn flip(&mut self, cmd: &Command) -> Result<()> {
+        if self.temporary.is_some() {
+            if let Some(src_line) = self.source_lines.get(cmd.line.saturating_sub(1) as usize)
+                && let Some(pos) = src_line.to_ascii_lowercase().find("flip")
+            {
+                self.emit_diag_span(
+                    cmd.line,
+                    pos + 1,
+                    pos + 4,
+                    "warning",
+                    "FLIP: FLIP ignores TEMPORARY.  Temporary transformations will be made permanent.",
+                );
+            } else {
+                self.emit_diag(
+                    cmd.line,
+                    "warning",
+                    "FLIP: FLIP ignores TEMPORARY.  Temporary transformations will be made permanent.",
+                );
+            }
+            self.temporary = None;
+        }
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
         let mut newnames: Option<String> = None;
@@ -2986,6 +3195,9 @@ impl<'a> Runtime<'a> {
             } else {
                 cur.next();
             }
+        }
+        if newnames.is_none() && self.data().dict.by_name("CASE_LBL").is_some() {
+            newnames = Some("CASE_LBL".to_string());
         }
         let data = self.data().clone();
         let n_cases = data.n_cases();
@@ -3060,6 +3272,14 @@ impl<'a> Runtime<'a> {
     }
 }
 
+struct InputProgState {
+    cases: Vec<Vec<crate::expr::Val>>,
+    leave_vars: std::collections::HashSet<String>,
+    streams: HashMap<String, (Vec<String>, usize)>,
+    end_file: bool,
+    explicit_end_case: bool,
+}
+
 impl<'a> Runtime<'a> {
     pub fn input_program(&mut self, commands: &[Command], i: &mut usize) -> Result<()> {
         // A new input program starts a fresh active file with a single
@@ -3083,11 +3303,37 @@ impl<'a> Runtime<'a> {
             }
             j
         };
-        // One-row builder dataset: variables live in the active dataset and
-        // are filled case by case.
-        let mut cases: Vec<Vec<crate::expr::Val>> = Vec::new();
-        let mut idx = *i + 1;
-        self.exec_prog_block(&commands[..end], &mut idx, &mut cases)?;
+        let body = &commands[*i + 1..end];
+        let explicit_end_case = body.iter().any(|c| {
+            c.name == "END" && c.tokens.first().map(|t| t.is_word("CASE")).unwrap_or(false)
+        });
+        let has_data_list = body.iter().any(|c| c.name == "DATA");
+        let mut prog = InputProgState {
+            cases: Vec::new(),
+            leave_vars: std::collections::HashSet::new(),
+            streams: HashMap::new(),
+            end_file: false,
+            explicit_end_case,
+        };
+        let mut outer_guard = 0usize;
+        while !prog.end_file {
+            let mut idx = 0usize;
+            self.exec_prog_block(body, &mut idx, &mut prog)?;
+            if prog.end_file {
+                break;
+            }
+            if !prog.explicit_end_case {
+                self.push_case(&mut prog);
+            }
+            if !has_data_list {
+                break;
+            }
+            outer_guard += 1;
+            if outer_guard > 1_000_000 {
+                break;
+            }
+        }
+        let cases = prog.cases;
         // Materialise the collected cases.
         let dict = self.data().dict.clone();
         let n = cases.len();
@@ -3140,16 +3386,26 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn push_case(&mut self, cases: &mut Vec<Vec<crate::expr::Val>>) {
+    fn push_case(&mut self, prog: &mut InputProgState) {
         let nvars = self.data().dict.vars.len();
         let mut row = Vec::with_capacity(nvars);
         for idx in 0..nvars {
             row.push(value_at(self.data(), idx, 0));
         }
-        cases.push(row);
-        // Reset the builder case to system-missing.
+        prog.cases.push(row);
+        // Reset non-LEAVE variables in the builder case to system-missing.
         ensure_columns(self.data_mut());
-        for col in &mut self.data_mut().columns {
+        let leave_flags: Vec<bool> = self
+            .data()
+            .dict
+            .vars
+            .iter()
+            .map(|v| prog.leave_vars.contains(&v.name.to_ascii_lowercase()))
+            .collect();
+        for (idx, col) in self.data_mut().columns.iter_mut().enumerate() {
+            if leave_flags.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
             match &mut col.values {
                 ColumnValues::Num(v) => {
                     *v = vec![f64::NAN];
@@ -3173,13 +3429,242 @@ impl<'a> Runtime<'a> {
         .eval(expr)
     }
 
+    fn set_prog_var(&mut self, name: &str, value: crate::expr::Val) {
+        if name.starts_with('#') {
+            self.prog_scratch.insert(name.to_ascii_lowercase(), value);
+        } else {
+            let vtype = match &value {
+                crate::expr::Val::Str(s) => VarType::String(s.len().max(8) as u32),
+                _ => VarType::Numeric,
+            };
+            let fmt = match vtype {
+                VarType::Numeric => Some(Format::f8_2()),
+                VarType::String(w) => Some(Format::new(FormatKind::A, w.min(255) as u8, 0)),
+            };
+            self.ensure_variable(name, vtype, fmt);
+            if let Some(idx) = self.data().dict.by_name(name) {
+                set_case_value(self.data_mut(), idx, 0, value);
+            }
+        }
+    }
+
+    fn exec_prog_data_list(&mut self, cmd: &Command, prog: &mut InputProgState) -> Result<()> {
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("LIST");
+        let mut file_ref: Option<String> = None;
+        let mut end_var: Option<String> = None;
+        let mut delimited = false;
+        let mut skip = 0usize;
+        loop {
+            if cur.at_end() {
+                break;
+            }
+            if cur.peek_punct('/') {
+                cur.next();
+                break;
+            }
+            if cur.match_id("FILE") {
+                cur.match_assign();
+                if let Some(s) = cur.string() {
+                    file_ref = Some(s.to_string());
+                } else if let Some(w) = cur.word() {
+                    file_ref = Some(w.to_string());
+                }
+                continue;
+            }
+            if cur.match_id("END") {
+                cur.match_assign();
+                if let Some(w) = cur.word() {
+                    end_var = Some(w.to_string());
+                }
+                continue;
+            }
+            if cur.match_id("ENCODING") {
+                cur.match_assign();
+                let _ = cur.string();
+                continue;
+            }
+            if cur.match_id("FIXED") {
+                continue;
+            }
+            if cur.match_id("FREE") || cur.match_id("LIST") {
+                delimited = true;
+                continue;
+            }
+            if cur.match_id("TABLE") || cur.match_id("NOTABLE") {
+                continue;
+            }
+            if cur.match_id("SKIP") {
+                cur.match_assign();
+                skip = cur.number().unwrap_or(0.0) as usize;
+                continue;
+            }
+            if cur.match_id("RECORDS") {
+                cur.match_assign();
+                let _ = cur.number();
+                continue;
+            }
+            break;
+        }
+
+        // Resolve file path (handle or literal path).
+        let raw_path = file_ref.ok_or_else(|| {
+            Error::semantic("DATA LIST inside INPUT PROGRAM requires FILE".to_string())
+        })?;
+        let path = self
+            .handles
+            .get(&raw_path.to_ascii_uppercase())
+            .map(|h| h.path.clone())
+            .unwrap_or(raw_path);
+
+        // Parse variable definitions and ensure they exist in dictionary without clearing other vars.
+        let fixed_fields = if !delimited {
+            let fields = self.parse_fixed_vars(&mut cur)?;
+            for f in &fields {
+                if self.data().dict.by_name(&f.name).is_none() {
+                    let mut var =
+                        Variable::new(f.name.clone(), crate::commands::var_type_public(f.format));
+                    let out_fmt = output_format_from_input(f.format);
+                    var.print_format = out_fmt;
+                    var.write_format = out_fmt;
+                    if var.var_type.is_string() {
+                        var.measure = Measure::Nominal;
+                        var.alignment = stubhead_core::Alignment::Left;
+                    }
+                    add_variable(self.data_mut(), var, None);
+                }
+            }
+            Some(fields)
+        } else {
+            None
+        };
+        let free_fields = if delimited {
+            let fields = self.parse_free_vars(&mut cur)?;
+            for (name, input, output) in &fields {
+                if self.data().dict.by_name(name).is_none() {
+                    let mut var =
+                        Variable::new(name.clone(), crate::commands::var_type_public(*input));
+                    var.print_format = *output;
+                    var.write_format = *output;
+                    if var.var_type.is_string() {
+                        var.measure = Measure::Nominal;
+                        var.alignment = stubhead_core::Alignment::Left;
+                    }
+                    add_variable(self.data_mut(), var, None);
+                }
+            }
+            Some(fields)
+        } else {
+            None
+        };
+        ensure_columns(self.data_mut());
+
+        // Open file stream once and advance one record per call.
+        if !prog.streams.contains_key(&path) {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| Error::semantic(format!("reading {path}: {e}")))?;
+            let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+            prog.streams.insert(path.clone(), (lines, skip));
+        }
+        let next_line = {
+            let (lines, pos) = prog.streams.get_mut(&path).unwrap();
+            if *pos < lines.len() {
+                let line = lines[*pos].clone();
+                *pos += 1;
+                Some(line)
+            } else {
+                None
+            }
+        };
+
+        let Some(line) = next_line else {
+            if let Some(ev) = end_var {
+                self.set_prog_var(&ev, crate::expr::Val::Num(1.0));
+            } else {
+                prog.end_file = true;
+            }
+            return Ok(());
+        };
+        if let Some(ev) = end_var {
+            self.set_prog_var(&ev, crate::expr::Val::Num(0.0));
+        }
+
+        let parse_num = |raw: &str, kind: FormatKind, dec: char| -> crate::expr::Val {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return crate::expr::Val::Sysmis;
+            }
+            if let Some(v) = crate::format::parse_date_string(trimmed, kind) {
+                return crate::expr::Val::Num(v);
+            }
+            let norm = if dec == ',' {
+                trimmed.replace(',', ".")
+            } else {
+                trimmed.to_string()
+            };
+            match norm.parse::<f64>() {
+                Ok(v) => crate::expr::Val::Num(v),
+                Err(_) => crate::expr::Val::Sysmis,
+            }
+        };
+
+        if let Some(fields) = fixed_fields {
+            let chars: Vec<char> = line.chars().collect();
+            for f in &fields {
+                let Some(var_idx) = self.data().dict.by_name(&f.name) else {
+                    continue;
+                };
+                let start = f.column.saturating_sub(1);
+                let end = (start + f.width).min(chars.len());
+                let text: String = if start < chars.len() {
+                    chars[start..end].iter().collect()
+                } else {
+                    String::new()
+                };
+                let val = if f.format.is_string() {
+                    crate::expr::Val::Str(text.trim_end().to_string())
+                } else {
+                    parse_num(&text, f.format.kind, self.decimal)
+                };
+                set_case_value(self.data_mut(), var_idx, 0, val);
+            }
+        } else if let Some(fields) = free_fields {
+            let delim = Delimited {
+                soft: " \t".to_string(),
+                hard: if self.decimal == ',' {
+                    String::new()
+                } else {
+                    ",".to_string()
+                },
+                quotes: "'\"".to_string(),
+                skip: 0,
+                span: false,
+                nvars: fields.len(),
+            };
+            let tokens = crate::split_delimited(&line, &delim);
+            for (fi, (name, input, _)) in fields.iter().enumerate() {
+                let Some(var_idx) = self.data().dict.by_name(name) else {
+                    continue;
+                };
+                let raw = tokens.get(fi).and_then(|o| o.as_deref()).unwrap_or("");
+                let val = if input.is_string() {
+                    crate::expr::Val::Str(raw.to_string())
+                } else {
+                    parse_num(raw, input.kind, self.decimal)
+                };
+                set_case_value(self.data_mut(), var_idx, 0, val);
+            }
+        }
+        Ok(())
+    }
+
     fn exec_prog_block(
         &mut self,
         commands: &[Command],
         i: &mut usize,
-        cases: &mut Vec<Vec<crate::expr::Val>>,
+        prog: &mut InputProgState,
     ) -> Result<()> {
-        while *i < commands.len() {
+        while *i < commands.len() && !prog.end_file {
             let cmd = commands[*i].clone();
             match cmd.name.as_str() {
                 "END" => {
@@ -3194,67 +3679,239 @@ impl<'a> Runtime<'a> {
                     if cmd
                         .tokens
                         .first()
+                        .map(|t| t.is_word("FILE"))
+                        .unwrap_or(false)
+                    {
+                        prog.end_file = true;
+                        return Ok(());
+                    }
+                    if cmd
+                        .tokens
+                        .first()
                         .map(|t| t.is_word("CASE"))
                         .unwrap_or(false)
                     {
-                        self.push_case(cases);
+                        self.push_case(prog);
+                    }
+                    *i += 1;
+                }
+                "DATA" => {
+                    self.exec_prog_data_list(&cmd, prog)?;
+                    *i += 1;
+                }
+                "NUMERIC" => {
+                    let mut cur = Cur::new(&cmd.tokens);
+                    while !cur.at_end() {
+                        if cur.match_punct('/') || cur.match_punct(',') {
+                            continue;
+                        }
+                        if cur.peek_punct('(') {
+                            let _ = cur.skip_group();
+                            continue;
+                        }
+                        let Some(w) = cur.word() else {
+                            cur.next();
+                            continue;
+                        };
+                        if w.starts_with('#') {
+                            self.prog_scratch
+                                .entry(w.to_ascii_lowercase())
+                                .or_insert(crate::expr::Val::Num(0.0));
+                        } else {
+                            let mut names = vec![w.to_string()];
+                            if cur.match_id("TO")
+                                && let Some(end_w) = cur.word()
+                            {
+                                names = crate::commands::range_names(w, end_w);
+                            }
+                            let fmt = if cur.match_punct('(') {
+                                let f = cur
+                                    .word()
+                                    .and_then(|fw| parse_format_word(fw).ok())
+                                    .unwrap_or(self.default_format);
+                                while !cur.at_end() && !cur.match_punct(')') {
+                                    cur.next();
+                                }
+                                f
+                            } else {
+                                self.default_format
+                            };
+                            for name in names {
+                                self.ensure_variable(&name, VarType::Numeric, Some(fmt));
+                            }
+                        }
+                    }
+                    *i += 1;
+                }
+                "STRING" => {
+                    let mut cur = Cur::new(&cmd.tokens);
+                    while !cur.at_end() {
+                        if cur.match_punct('/') || cur.match_punct(',') {
+                            continue;
+                        }
+                        let mut names: Vec<String> = Vec::new();
+                        while let Some(w) = cur.word() {
+                            if cur.match_id("TO")
+                                && let Some(end_w) = cur.word()
+                            {
+                                names.extend(crate::commands::range_names(w, end_w));
+                            } else {
+                                names.push(w.to_string());
+                            }
+                            cur.match_punct(',');
+                            if cur.peek_punct('(') || cur.peek_punct('/') {
+                                break;
+                            }
+                        }
+                        let fmt = if cur.match_punct('(') {
+                            let f = cur
+                                .word()
+                                .and_then(|fw| parse_format_word(fw).ok())
+                                .unwrap_or(Format::new(FormatKind::A, 8, 0));
+                            while !cur.at_end() && !cur.match_punct(')') {
+                                cur.next();
+                            }
+                            f
+                        } else {
+                            Format::new(FormatKind::A, 8, 0)
+                        };
+                        for name in names {
+                            if name.starts_with('#') {
+                                self.prog_scratch
+                                    .entry(name.to_ascii_lowercase())
+                                    .or_insert(crate::expr::Val::Str(String::new()));
+                            } else {
+                                self.ensure_variable(
+                                    &name,
+                                    VarType::String(fmt.width.max(1) as u32),
+                                    Some(fmt),
+                                );
+                            }
+                        }
+                    }
+                    *i += 1;
+                }
+                "LEAVE" => {
+                    let mut cur = Cur::new(&cmd.tokens);
+                    if let Ok(idxs) = parse_var_list(self.data(), &mut cur, false) {
+                        for idx in idxs {
+                            prog.leave_vars
+                                .insert(self.data().dict.vars[idx].name.to_ascii_lowercase());
+                        }
+                    } else {
+                        let mut cur2 = Cur::new(&cmd.tokens);
+                        while let Some(w) = cur2.word() {
+                            prog.leave_vars.insert(w.to_ascii_lowercase());
+                            cur2.match_punct(',');
+                        }
                     }
                     *i += 1;
                 }
                 "LOOP" => {
-                    let mut cur = Cur::new(&cmd.tokens);
-                    let var = cur.word().unwrap_or("").to_string();
-                    cur.match_assign();
-                    let rest = cur.collect_until_slash();
-                    let to_pos = rest
-                        .iter()
-                        .position(|t| t.is_word("TO"))
-                        .ok_or_else(|| Error::semantic("LOOP requires TO".to_string()))?;
-                    let from = expr::parse(&rest[..to_pos])?;
-                    let mut end_pos = rest.len();
-                    let mut by_pos = None;
-                    if let Some(p) = rest.iter().position(|t| t.is_word("BY")) {
-                        end_pos = p;
-                        by_pos = Some(p);
-                    }
-                    let to = expr::parse(&rest[to_pos + 1..end_pos])?;
-                    let by = match by_pos {
-                        Some(p) => expr::parse(&rest[p + 1..])?,
-                        None => Expr::Num(1.0),
-                    };
                     let body_end = Runtime::find_block_end(commands, *i + 1, "LOOP");
                     let body = commands[*i + 1..body_end].to_vec();
-                    let start = self.eval_prog(&from).as_num();
-                    let stop = self.eval_prog(&to).as_num();
-                    let step = self.eval_prog(&by).as_num();
-                    let step = if step == 0.0 || step.is_nan() {
-                        1.0
-                    } else {
-                        step
-                    };
-                    let mut value = start;
-                    let mut guard = 0;
-                    while (step > 0.0 && value <= stop) || (step < 0.0 && value >= stop) {
-                        if var.starts_with('#') {
-                            self.prog_scratch
-                                .insert(var.clone(), crate::expr::Val::Num(value));
+                    let end_cond: Option<Expr> = commands.get(body_end).and_then(|end_cmd| {
+                        let mut c = Cur::new(&end_cmd.tokens);
+                        c.match_id("LOOP");
+                        if c.match_id("IF") {
+                            expr::parse(c.rest()).ok()
                         } else {
-                            self.ensure_variable(&var, VarType::Numeric, Some(Format::f8_2()));
-                            if let Some(idx) = self.data().dict.by_name(&var) {
-                                set_case_value(
-                                    self.data_mut(),
-                                    idx,
-                                    0,
-                                    crate::expr::Val::Num(value),
-                                );
+                            None
+                        }
+                    });
+                    let mut cur = Cur::new(&cmd.tokens);
+                    if cur.at_end() || cur.match_id("IF") {
+                        let pre_cond =
+                            if cmd.tokens.first().map(|t| t.is_word("IF")).unwrap_or(false) {
+                                Some(expr::parse(cur.rest())?)
+                            } else {
+                                None
+                            };
+                        let mut guard = 0usize;
+                        while !prog.end_file {
+                            if let Some(cond) = &pre_cond
+                                && !expr::truthy(&self.eval_prog(cond))
+                            {
+                                break;
+                            }
+                            let mut j = 0usize;
+                            self.exec_prog_block(&body, &mut j, prog)?;
+                            if prog.end_file {
+                                break;
+                            }
+                            if let Some(ec) = &end_cond
+                                && expr::truthy(&self.eval_prog(ec))
+                            {
+                                break;
+                            }
+                            guard += 1;
+                            if guard > 1_000_000 {
+                                break;
                             }
                         }
-                        let mut j = 0usize;
-                        self.exec_prog_block(&body, &mut j, cases)?;
-                        value += step;
-                        guard += 1;
-                        if guard > 1_000_000 {
-                            break;
+                    } else {
+                        let var = cur.word().unwrap_or("").to_string();
+                        cur.match_assign();
+                        let rest = cur.collect_until_slash();
+                        let if_pos = rest.iter().position(|t| t.is_word("IF"));
+                        let pre_cond = match if_pos {
+                            Some(p) => Some(expr::parse(&rest[p + 1..])?),
+                            None => None,
+                        };
+                        let range_toks = match if_pos {
+                            Some(p) => &rest[..p],
+                            None => &rest[..],
+                        };
+                        let to_pos = range_toks
+                            .iter()
+                            .position(|t| t.is_word("TO"))
+                            .ok_or_else(|| Error::semantic("LOOP requires TO".to_string()))?;
+                        let from = expr::parse(&range_toks[..to_pos])?;
+                        let mut end_pos = range_toks.len();
+                        let mut by_pos = None;
+                        if let Some(p) = range_toks.iter().position(|t| t.is_word("BY")) {
+                            end_pos = p;
+                            by_pos = Some(p);
+                        }
+                        let to = expr::parse(&range_toks[to_pos + 1..end_pos])?;
+                        let by = match by_pos {
+                            Some(p) => expr::parse(&range_toks[p + 1..])?,
+                            None => Expr::Num(1.0),
+                        };
+                        let start = self.eval_prog(&from).as_num();
+                        let stop = self.eval_prog(&to).as_num();
+                        let step = self.eval_prog(&by).as_num();
+                        let step = if step == 0.0 || step.is_nan() {
+                            1.0
+                        } else {
+                            step
+                        };
+                        let mut value = start;
+                        let mut guard = 0usize;
+                        while !prog.end_file
+                            && ((step > 0.0 && value <= stop) || (step < 0.0 && value >= stop))
+                        {
+                            if let Some(cond) = &pre_cond
+                                && !expr::truthy(&self.eval_prog(cond))
+                            {
+                                break;
+                            }
+                            self.set_prog_var(&var, crate::expr::Val::Num(value));
+                            let mut j = 0usize;
+                            self.exec_prog_block(&body, &mut j, prog)?;
+                            if prog.end_file {
+                                break;
+                            }
+                            if let Some(ec) = &end_cond
+                                && expr::truthy(&self.eval_prog(ec))
+                            {
+                                break;
+                            }
+                            value += step;
+                            guard += 1;
+                            if guard > 1_000_000 {
+                                break;
+                            }
                         }
                     }
                     *i = (body_end + 1).min(commands.len());
@@ -3270,19 +3927,25 @@ impl<'a> Runtime<'a> {
                         cur.match_id("IF");
                         let cond = expr::parse(cur.rest())?;
                         let body_end = Runtime::find_block_end(commands, *i + 1, "IF");
-                        // Gather branches.
+                        // Gather branches, tracking nested DO IF depth.
                         let mut branches: Vec<(Option<Expr>, Vec<Command>)> = Vec::new();
                         let mut mode: Option<Expr> = Some(cond);
                         let mut start = *i + 1;
                         let mut j = *i + 1;
+                        let mut depth = 0usize;
                         while j < body_end {
-                            if commands[j].name == "ELSE" {
+                            let csub = commands[j]
+                                .tokens
+                                .first()
+                                .and_then(|t| t.word())
+                                .map(|w| w.to_ascii_uppercase());
+                            if commands[j].name == "DO" && csub.as_deref() == Some("IF") {
+                                depth += 1;
+                            } else if commands[j].name == "END" && csub.as_deref() == Some("IF") {
+                                depth = depth.saturating_sub(1);
+                            } else if depth == 0 && commands[j].name == "ELSE" {
                                 branches.push((mode.take(), commands[start..j].to_vec()));
-                                let is_elseif = commands[j]
-                                    .tokens
-                                    .first()
-                                    .map(|t| t.is_word("IF"))
-                                    .unwrap_or(false);
+                                let is_elseif = csub.as_deref() == Some("IF");
                                 if is_elseif {
                                     let mut c = Cur::new(&commands[j].tokens);
                                     c.match_id("IF");
@@ -3302,7 +3965,7 @@ impl<'a> Runtime<'a> {
                             };
                             if take {
                                 let mut k = 0usize;
-                                self.exec_prog_block(&body, &mut k, cases)?;
+                                self.exec_prog_block(&body, &mut k, prog)?;
                                 break;
                             }
                         }
@@ -3350,7 +4013,7 @@ impl<'a> Runtime<'a> {
                                 }
                             }
                             let mut k = 0usize;
-                            self.exec_prog_block(&substituted, &mut k, cases)?;
+                            self.exec_prog_block(&substituted, &mut k, prog)?;
                         }
                         *i = (body_end + 1).min(commands.len());
                     } else {
@@ -3385,10 +4048,7 @@ impl<'a> Runtime<'a> {
                     cur.match_assign();
                     let e = expr::parse(cur.rest())?;
                     let value = self.eval_prog(&e);
-                    self.ensure_variable(&target, VarType::Numeric, Some(Format::f8_2()));
-                    if let Some(idx) = self.data().dict.by_name(&target) {
-                        set_case_value(self.data_mut(), idx, 0, value);
-                    }
+                    self.set_prog_var(&target, value);
                     *i += 1;
                 }
                 "IF" => {
@@ -3417,12 +4077,10 @@ impl<'a> Runtime<'a> {
                         && let Some(target) = cur.word()
                         && cur.match_assign()
                     {
+                        let target = target.to_string();
                         let e = expr::parse(cur.rest())?;
                         let value = self.eval_prog(&e);
-                        self.ensure_variable(target, VarType::Numeric, Some(Format::f8_2()));
-                        if let Some(idx) = self.data().dict.by_name(target) {
-                            set_case_value(self.data_mut(), idx, 0, value);
-                        }
+                        self.set_prog_var(&target, value);
                     }
                     *i += 1;
                 }
@@ -3462,12 +4120,54 @@ impl<'a> Runtime<'a> {
         let cmd = &normalized_cmd;
         let splits = self.data().dict.split.clone();
         if splits.is_empty() || self.data().n_cases() == 0 {
-            return stubhead_stats::dispatch(self.session, cmd);
+            let out_before = self.session.output.len();
+            let handled = stubhead_stats::dispatch(self.session, cmd)?;
+            if handled {
+                self.postprocess_stats_output(cmd, out_before);
+            }
+            return Ok(handled);
         }
         let runs = split_runs(self.data(), &splits);
         if runs.is_empty() {
-            return stubhead_stats::dispatch(self.session, cmd);
+            let out_before = self.session.output.len();
+            let handled = stubhead_stats::dispatch(self.session, cmd)?;
+            if handled {
+                self.postprocess_stats_output(cmd, out_before);
+            }
+            return Ok(handled);
         }
+        // Detect non-adjacent duplicate split-key runs (PSPP warns up to 5 times).
+        let mut seen_keys: Vec<Vec<String>> = Vec::new();
+        let mut dup_msgs: Vec<String> = Vec::new();
+        for (keys, _) in &runs {
+            if seen_keys.contains(keys) {
+                let pairs: Vec<String> = splits
+                    .iter()
+                    .enumerate()
+                    .map(|(si, &vidx)| {
+                        let var = &self.data().dict.vars[vidx];
+                        let val = keys.get(si).map(String::as_str).unwrap_or("");
+                        let formatted_val = match var.var_type {
+                            VarType::String(w) => format!("{val:<width$}", width = w as usize),
+                            VarType::Numeric => val.to_string(),
+                        };
+                        format!("{} = {formatted_val}", var.name)
+                    })
+                    .collect();
+                dup_msgs.push(format!(
+                    "{}: When SPLIT FILE is in effect, the input data must be sorted by the split variables (for example, using SORT CASES), but multiple runs of cases with the same split values were found separated by cases with different values.  Each run will be analyzed separately.  The duplicate split values are: {}",
+                    cmd.name,
+                    pairs.join(", ")
+                ));
+            } else {
+                seen_keys.push(keys.clone());
+            }
+        }
+        for msg in dup_msgs.iter().take(5) {
+            self.emit_diag(cmd.line, "warning", msg);
+        }
+        let suppressed_dups = dup_msgs.len().saturating_sub(5);
+
         let full = self.data().clone();
         if !self.split_layered {
             for (keys, indices) in &runs {
@@ -3498,6 +4198,17 @@ impl<'a> Runtime<'a> {
                 }
             }
             *self.data_mut() = full;
+            if suppressed_dups > 0 {
+                let plural = if suppressed_dups == 1 { "" } else { "s" };
+                self.emit_diag(
+                    cmd.line,
+                    "warning",
+                    &format!(
+                        "{}: Suppressed {suppressed_dups} additional warning{plural} about duplicate split values.",
+                        cmd.name
+                    ),
+                );
+            }
             return Ok(true);
         }
 
@@ -3531,7 +4242,132 @@ impl<'a> Runtime<'a> {
         for item in merged {
             self.session.emit(item);
         }
+        if suppressed_dups > 0 {
+            let plural = if suppressed_dups == 1 { "" } else { "s" };
+            self.emit_diag(
+                cmd.line,
+                "warning",
+                &format!(
+                    "{}: Suppressed {suppressed_dups} additional warning{plural} about duplicate split values.",
+                    cmd.name
+                ),
+            );
+        }
         Ok(true)
+    }
+
+    fn postprocess_stats_output(&mut self, cmd: &Command, out_before: usize) {
+        if cmd.name.eq_ignore_ascii_case("CROSSTABS") {
+            // Replace empty 0-valid crosstab tables with PSPP's warning.
+            let mut idx = out_before;
+            while idx < self.session.output.len() {
+                let is_empty_xtab = match &self.session.output[idx] {
+                    OutputItem::Table(t) if t.title.contains('×') => {
+                        t.rows.len() == 1
+                            && matches!(t.rows[0].first(), Some(Cell::Text(s)) if s == "Total")
+                            && matches!(t.rows[0].last(), Some(Cell::Num(n, _)) if *n == 0.0)
+                    }
+                    _ => false,
+                };
+                if is_empty_xtab {
+                    let title = match self.session.output.remove(idx) {
+                        OutputItem::Table(t) => t.title,
+                        _ => unreachable!(),
+                    };
+                    let msg = format!(
+                        "CROSSTABS: Crosstabulation {title} contained no non-missing cases."
+                    );
+                    let inserted = if let Some(src_line) =
+                        self.source_lines.get(cmd.line.saturating_sub(1) as usize)
+                        && let Some(eq) = src_line.find('=')
+                    {
+                        let rest = &src_line[eq + 1..];
+                        let lead = rest.len() - rest.trim_start().len();
+                        let col_start = eq + 1 + lead + 1;
+                        let body = rest[lead..].trim_end();
+                        let body = body.strip_suffix('.').unwrap_or(body).trim_end();
+                        let col_end = col_start + body.len().saturating_sub(1);
+                        let loc = if self.source_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{}:{}.{}-{}.{}: ",
+                                self.source_name, cmd.line, col_start, cmd.line, col_end
+                            )
+                        };
+                        let width = col_end.saturating_sub(col_start) + 1;
+                        let indent = " ".repeat(col_start.saturating_sub(1));
+                        let underline = format!("^{}", "~".repeat(width.saturating_sub(1)));
+                        let full = format!(
+                            "{loc}warning: {msg}\n{:>5} | {src_line}\n      | {indent}{underline}",
+                            cmd.line
+                        );
+                        OutputItem::Text(crate::csv_escape_diag(&full))
+                    } else {
+                        OutputItem::Text(crate::csv_escape_diag(&format!("warning: {msg}")))
+                    };
+                    self.session.output.insert(idx, inserted);
+                }
+                idx += 1;
+            }
+        } else if cmd.name.eq_ignore_ascii_case("MEANS") {
+            for it in &mut self.session.output[out_before..] {
+                if let OutputItem::Table(t) = it
+                    && t.title == "Report"
+                {
+                    let sd_cols: Vec<usize> = t
+                        .column_titles
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, title)| (title == "Std. Deviation").then_some(ci))
+                        .collect();
+                    if !sd_cols.is_empty() {
+                        for row in &mut t.rows {
+                            for &ci in &sd_cols {
+                                if let Some(cell) = row.get_mut(ci) {
+                                    let is_nan = match cell {
+                                        Cell::Num(x, _) => x.is_nan(),
+                                        Cell::Text(s) => s.trim() == ".",
+                                        _ => false,
+                                    };
+                                    if is_nan {
+                                        *cell = Cell::Text("NaN".to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let has_report = self.session.output[out_before..].iter().any(
+                |it| matches!(it, OutputItem::Table(t) if t.title != "Case Processing Summary"),
+            );
+            if !has_report {
+                let mut empty_ctrls: Vec<String> = Vec::new();
+                for it in &self.session.output[out_before..] {
+                    if let OutputItem::Table(t) = it
+                        && t.title == "Case Processing Summary"
+                    {
+                        for row in &t.rows {
+                            if let (Some(Cell::Text(label)), Some(Cell::Num(inc, _))) =
+                                (row.first(), row.get(1))
+                                && *inc == 0.0
+                                && let Some((_, ctrls)) = label.split_once(" * ")
+                            {
+                                empty_ctrls.push(ctrls.to_string());
+                            }
+                        }
+                    }
+                }
+                for ctrls in empty_ctrls {
+                    let msg = format!(
+                        "warning: The table \"{ctrls}\" has no non-empty control variables.  No result for this table will be displayed."
+                    );
+                    self.session
+                        .emit(OutputItem::Text(crate::csv_escape_diag(&msg)));
+                }
+            }
+        }
     }
 
     pub fn descriptives_cmd(&mut self, cmd: &Command) -> Result<()> {
@@ -3785,7 +4621,27 @@ impl<'a> Runtime<'a> {
             tokens: cleaned_tokens,
             line: cmd.line,
         };
-        self.dispatch_stats(&cleaned_cmd)?;
+        if listwise && listwise_ok.iter().any(|&ok| !ok) {
+            let saved_full = self.data().clone();
+            let mut masked = saved_full.clone();
+            for &idx in &all_var_indices {
+                if let Some(col) = masked.columns.get_mut(idx)
+                    && let ColumnValues::Num(vals) = &mut col.values
+                {
+                    for (c, &ok) in listwise_ok.iter().enumerate() {
+                        if !ok && c < vals.len() {
+                            vals[c] = f64::NAN;
+                        }
+                    }
+                }
+            }
+            *self.data_mut() = masked;
+            let res = self.dispatch_stats(&cleaned_cmd);
+            *self.data_mut() = saved_full;
+            res?;
+        } else {
+            self.dispatch_stats(&cleaned_cmd)?;
+        }
 
         for (target, zvals) in computed_cols {
             let mut var = Variable::new(target, VarType::Numeric);
@@ -4451,6 +5307,10 @@ fn merge_layered_output(
         table.push_row(var_row);
 
         for row_idx in 0..first_table.rows.len() {
+            let is_stddev_row = matches!(
+                first_table.rows[row_idx].first(),
+                Some(Cell::Text(s)) if s == "Std Dev"
+            );
             let mut merged_row: Vec<Cell> = Vec::with_capacity(total_cols);
             for sc in 0..stub_cols {
                 merged_row.push(
@@ -4463,13 +5323,24 @@ fn merge_layered_output(
             for (_, items) in &per_run {
                 if let OutputItem::Table(t) = &items[0] {
                     for ci in 0..data_cols_per_run {
-                        merged_row.push(
-                            t.rows
-                                .get(row_idx)
-                                .and_then(|r| r.get(stub_cols + ci))
-                                .cloned()
-                                .unwrap_or(Cell::Empty),
-                        );
+                        let cell = t
+                            .rows
+                            .get(row_idx)
+                            .and_then(|r| r.get(stub_cols + ci))
+                            .cloned()
+                            .unwrap_or(Cell::Empty);
+                        let cell = if is_stddev_row {
+                            match cell {
+                                Cell::Num(x, _) if x.is_nan() => Cell::Text("NaN".to_string()),
+                                Cell::Text(ref s) if s.trim() == "." => {
+                                    Cell::Text("NaN".to_string())
+                                }
+                                other => other,
+                            }
+                        } else {
+                            cell
+                        };
+                        merged_row.push(cell);
                     }
                 }
             }

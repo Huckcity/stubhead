@@ -308,6 +308,50 @@ pub fn format_num_with_opts(
         FormatKind::Date | FormatKind::Edate | FormatKind::SDate | FormatKind::DateTime => {
             format_spss_date(value, format.kind, w)
         }
+        FormatKind::Time => format_spss_time(value, w, d),
+        FormatKind::Wkday => {
+            const DAYS: &[&str] = &[
+                "SUNDAY",
+                "MONDAY",
+                "TUESDAY",
+                "WEDNESDAY",
+                "THURSDAY",
+                "FRIDAY",
+                "SATURDAY",
+            ];
+            let idx = value.round() as i64;
+            let text = if (1..=7).contains(&idx) {
+                let s = DAYS[(idx - 1) as usize];
+                s.chars().take(w.max(2)).collect::<String>()
+            } else {
+                ".".to_string()
+            };
+            format!("{text:>w$}")
+        }
+        FormatKind::Month => {
+            const MONTHS: &[&str] = &[
+                "JANUARY",
+                "FEBRUARY",
+                "MARCH",
+                "APRIL",
+                "MAY",
+                "JUNE",
+                "JULY",
+                "AUGUST",
+                "SEPTEMBER",
+                "OCTOBER",
+                "NOVEMBER",
+                "DECEMBER",
+            ];
+            let idx = value.round() as i64;
+            let text = if (1..=12).contains(&idx) {
+                let s = MONTHS[(idx - 1) as usize];
+                s.chars().take(w.max(3)).collect::<String>()
+            } else {
+                ".".to_string()
+            };
+            format!("{text:>w$}")
+        }
         FormatKind::Z => {
             let rounded = round_half_away(value, d);
             let negative = rounded < 0.0;
@@ -396,6 +440,184 @@ fn expand_year(y: i64) -> i64 {
     } else {
         y
     }
+}
+
+/// Parse a value according to its SPSS input format.
+/// Returns `(parsed_f64, optional_pspp_warning_reason)`.
+pub fn parse_formatted_value(raw: &str, fmt: Format, decimal: char) -> (f64, Option<&'static str>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return (f64::NAN, None);
+    }
+    match fmt.kind {
+        FormatKind::Time => {
+            if let Some(secs) = parse_time_string(trimmed) {
+                (secs, None)
+            } else {
+                (f64::NAN, None)
+            }
+        }
+        FormatKind::Wkday => match parse_wkday_string(trimmed) {
+            Some(v) => (v, None),
+            None => (
+                f64::NAN,
+                Some(
+                    "Unrecognized weekday name.  At least the first two letters of an English weekday name must be specified.",
+                ),
+            ),
+        },
+        FormatKind::Month => match parse_month_input_string(trimmed) {
+            Some(v) => (v, None),
+            None => (
+                f64::NAN,
+                Some(
+                    "Unrecognized month format.  Months may be specified as Arabic or Roman numerals or as at least 3 letters of their English names.",
+                ),
+            ),
+        },
+        FormatKind::Date
+        | FormatKind::Adate
+        | FormatKind::Edate
+        | FormatKind::SDate
+        | FormatKind::DateTime => {
+            if let Some(secs) = parse_date_string(trimmed, fmt.kind) {
+                (secs, None)
+            } else {
+                (f64::NAN, None)
+            }
+        }
+        FormatKind::Dollar | FormatKind::Comma | FormatKind::Pct => {
+            let cleaned = trimmed.replace(['$', ',', '%'], "");
+            let v = cleaned.trim().parse::<f64>().unwrap_or(f64::NAN);
+            (v, None)
+        }
+        FormatKind::Dot => {
+            let cleaned = trimmed.replace('.', "").replace(',', ".");
+            let v = cleaned.trim().parse::<f64>().unwrap_or(f64::NAN);
+            (v, None)
+        }
+        _ => {
+            let norm = if decimal == ',' {
+                trimmed.replace(',', ".")
+            } else {
+                trimmed.to_string()
+            };
+            (norm.parse::<f64>().unwrap_or(f64::NAN), None)
+        }
+    }
+}
+
+/// Parse an SPSS `TIME` literal like `12:00`, `-01:30:15.5`, `14:01:00`.
+pub fn parse_time_string(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1.0, r.trim())
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1.0, r.trim())
+    } else {
+        (1.0, s)
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let hh: f64 = parts[0].trim().parse().ok()?;
+    let mm: f64 = parts[1].trim().parse().ok()?;
+    let ss: f64 = if parts.len() == 3 {
+        parts[2].trim().parse().ok()?
+    } else {
+        0.0
+    };
+    if hh < 0.0 || mm < 0.0 || mm >= 60.0 || ss < 0.0 || ss >= 60.0 {
+        return None;
+    }
+    Some(sign * (hh * 3600.0 + mm * 60.0 + ss))
+}
+
+fn format_spss_time(secs: f64, width: usize, decimals: usize) -> String {
+    let neg = secs < 0.0;
+    let abs = secs.abs();
+    let total = round_half_away(abs, decimals);
+    let whole = total.trunc() as i64;
+    let frac = total - (whole as f64);
+    let hh = whole / 3600;
+    let mm = (whole % 3600) / 60;
+    let ss = whole % 60;
+    let sign = if neg { "-" } else { "" };
+    let body = if width >= 8 {
+        if decimals > 0 {
+            let frac_str = format!("{:.*}", decimals, frac);
+            let frac_part = frac_str.strip_prefix('0').unwrap_or(&frac_str);
+            format!("{sign}{hh:02}:{mm:02}:{ss:02}{frac_part}")
+        } else {
+            format!("{sign}{hh:02}:{mm:02}:{ss:02}")
+        }
+    } else {
+        format!("{sign}{hh:02}:{mm:02}")
+    };
+    if body.chars().count() < width {
+        format!("{}{}", " ".repeat(width - body.chars().count()), body)
+    } else {
+        body
+    }
+}
+
+fn parse_wkday_string(raw: &str) -> Option<f64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.len() < 2 || !s.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match &s[..2] {
+        "su" => Some(1.0),
+        "mo" => Some(2.0),
+        "tu" => Some(3.0),
+        "we" => Some(4.0),
+        "th" => Some(5.0),
+        "fr" => Some(6.0),
+        "sa" => Some(7.0),
+        _ => None,
+    }
+}
+
+fn parse_month_input_string(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        if (1..=12).contains(&n) {
+            return Some(n as f64);
+        }
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match lower.as_str() {
+        "i" => return Some(1.0),
+        "ii" => return Some(2.0),
+        "iii" => return Some(3.0),
+        "iv" => return Some(4.0),
+        "v" => return Some(5.0),
+        "vi" => return Some(6.0),
+        "vii" => return Some(7.0),
+        "viii" | "viiii" => return Some(8.0),
+        "ix" => return Some(9.0),
+        "x" => return Some(10.0),
+        "xi" => return Some(11.0),
+        "xii" => return Some(12.0),
+        _ => {}
+    }
+    if lower.len() >= 3
+        && let Some(m) = parse_month_name(&lower)
+    {
+        return Some(m as f64);
+    }
+    None
 }
 
 /// Parse an SPSS date or datetime literal string into seconds since 1582-10-14 00:00:00.

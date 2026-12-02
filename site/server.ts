@@ -1,8 +1,21 @@
 import { Database } from "bun:sqlite";
 import { chmod, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { createHmac, createPrivateKey, randomUUID, sign as signBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, createPrivateKey, randomBytes, randomUUID, sign as signBytes, timingSafeEqual } from "node:crypto";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import {
+  dbConsumeSsoState,
+  dbFindActiveSeatByEmail,
+  dbGetSsoConfigByOrg,
+  dbGetSsoConfigByParent,
+  dbGetSsoConfigBySlug,
+  dbInsertSsoState,
+  dbPruneExpiredSsoStates,
+  dbUpsertSsoConfig,
+  initSsoTables,
+  type SsoConfigRecord,
+} from "./db";
+import { isEmailConfigured, sendLicenceEmail } from "./email";
 
 const SITE_DIR = import.meta.dir;
 const PUBLIC_DIR = resolve(SITE_DIR, "public");
@@ -442,6 +455,7 @@ async function initDatabase(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_batch_jobs_owner ON batch_jobs(owner_email);
   `);
 
+  initSsoTables(db);
   await migrateLegacyLicences();
   await restorePersistedDatasets();
 }
@@ -2250,7 +2264,26 @@ async function processStripeEvent(eventId: string, eventType: string, data: unkn
     if (sessionId && /^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId) && tier && email) {
       const subscriptionId = "subscription" in data ? stripeReference(data.subscription) || undefined : undefined;
       const customerId = "customer" in data ? stripeReference(data.customer) || undefined : undefined;
-      await createLicence(sessionId, email, tier, { subscriptionId, customerId });
+      const existed = dbGetLicenceBySession(sessionId) !== null;
+      const issued = await createLicence(sessionId, email, tier, { subscriptionId, customerId });
+      if (!existed) {
+        try {
+          await sendLicenceEmail({
+            to: issued.email,
+            tier: issued.tier,
+            tierName: plans[issued.tier].name,
+            tierPrice: plans[issued.tier].price,
+            licenceKey: issued.key,
+            expiresAt: issued.expiresAt,
+            sessionId: issued.sessionId,
+            reason: "checkout",
+            publicOrigin: Bun.env.STUBHEAD_PUBLIC_ORIGIN || "https://stubhead.com",
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "unknown error";
+          console.error(`[email] Failed to send checkout receipt for ${issued.sessionId}: ${msg}`);
+        }
+      }
       outcome = "issued";
     }
   } else if (eventType === "invoice.paid" && isObject(data) && data.billing_reason === "subscription_cycle") {
@@ -2486,13 +2519,676 @@ function resend(request: Request, ip: string): Response {
   return licencePage(record, request, "Your licence is here again");
 }
 
+// ── Site-Tier OIDC SSO & Licence Resend API ──────────────────────────────────
+
+const SSO_STATE_TTL_SEC = 10 * 60;
+
+function requestOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const forwardedProto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  const forwardedHost = (request.headers.get("x-forwarded-host") || "").split(",")[0].trim();
+  if (forwardedHost && /^[A-Za-z0-9.:-]+$/.test(forwardedHost)) {
+    const proto = forwardedProto === "https" || forwardedProto === "http" ? forwardedProto : url.protocol.replace(":", "");
+    return `${proto}://${forwardedHost}`;
+  }
+  return url.origin;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+}
+
+function parseOidcUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "https:") return parsed;
+    if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDomain(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^@+/, "").toLowerCase();
+  if (!cleaned || cleaned.length > 253) return null;
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function normalizeSlug(raw: string): string | null {
+  const cleaned = raw.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{1,62}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function deriveSlugFromDomain(domain: string, fallbackId: string): string {
+  const candidate = domain
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (candidate.length >= 2) return candidate;
+  return `org-${fallbackId.replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 12) || "site"}`;
+}
+
+function formatMaskedSsoConfig(config: SsoConfigRecord) {
+  return {
+    configured: true,
+    slug: config.slug,
+    issuer: config.issuer,
+    clientId: config.clientId,
+    clientSecretConfigured: Boolean(config.clientSecret),
+    clientSecret: "••••••••",
+    allowedDomain: config.allowedDomain,
+    enabled: config.enabled,
+    loginUrl: `/api/sso/login?org=${encodeURIComponent(config.slug)}`,
+    updatedAt: config.updatedAt,
+  };
+}
+
+async function requireSiteParent(
+  request: Request,
+): Promise<{ ok: true; claims: VerifiedLicenceClaims; parentSessionId: string; parent: StoredLicence } | { ok: false; response: Response }> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return { ok: false, response: json({ error: auth.error, code: auth.code }, auth.status) };
+  const { claims } = auth;
+  if (claims.isSeat) {
+    return {
+      ok: false,
+      response: json({ error: "OIDC SSO can only be configured by the primary Site licence holder.", code: "SITE_REQUIRED" }, 403),
+    };
+  }
+  if (claims.tier !== "site") {
+    return {
+      ok: false,
+      response: json({ error: "OIDC SSO requires an active Site licence.", code: "SITE_REQUIRED" }, 403),
+    };
+  }
+  const dbParent = (claims.order ? dbGetLicenceBySession(claims.order) : null) || dbGetLicenceByKey(claims.key);
+  if (!dbParent || dbParent.status !== "active" || dbParent.tier !== "site") {
+    return {
+      ok: false,
+      response: json({ error: "An active Site licence record is required to configure SSO.", code: "SITE_REQUIRED" }, 403),
+    };
+  }
+  return { ok: true, claims, parentSessionId: dbParent.sessionId, parent: dbParent };
+}
+
+async function handleGetSsoConfig(request: Request): Promise<Response> {
+  const site = await requireSiteParent(request);
+  if (!site.ok) return site.response;
+
+  const existing = dbGetSsoConfigByParent(db, site.parentSessionId);
+  if (!existing) return json({ configured: false });
+  return json(formatMaskedSsoConfig(existing));
+}
+
+async function handlePutSsoConfig(request: Request): Promise<Response> {
+  const site = await requireSiteParent(request);
+  if (!site.ok) return site.response;
+
+  const parsedBody = await readJsonCapped(request, 32 * 1024);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.data;
+  if (!isObject(body)) return json({ error: "Request body must be a JSON object." }, 400);
+
+  if (typeof body.issuer !== "string" || !body.issuer.trim()) {
+    return json({ error: "Provide a valid OIDC issuer URL." }, 400);
+  }
+  const parsedIssuer = parseOidcUrl(body.issuer);
+  if (!parsedIssuer) {
+    return json({ error: "OIDC issuer must be an https:// URL (or http://localhost for local testing)." }, 400);
+  }
+  const issuer = parsedIssuer.toString().replace(/\/+$/, "");
+
+  if (typeof body.clientId !== "string" || !body.clientId.trim() || body.clientId.trim().length > 256) {
+    return json({ error: "Provide a valid OIDC clientId." }, 400);
+  }
+  const clientId = body.clientId.trim();
+
+  if (typeof body.allowedDomain !== "string") {
+    return json({ error: "Provide a valid allowedDomain (e.g. company.com)." }, 400);
+  }
+  const allowedDomain = normalizeDomain(body.allowedDomain);
+  if (!allowedDomain) {
+    return json({ error: "Provide a valid allowedDomain (e.g. company.com)." }, 400);
+  }
+
+  let enabled = true;
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== "boolean") return json({ error: "enabled must be a boolean." }, 400);
+    enabled = body.enabled;
+  }
+
+  const existing = dbGetSsoConfigByParent(db, site.parentSessionId);
+
+  let clientSecret = existing?.clientSecret || "";
+  if (body.clientSecret !== undefined && body.clientSecret !== null) {
+    if (typeof body.clientSecret !== "string" || body.clientSecret.length > 1024) {
+      return json({ error: "clientSecret must be a string up to 1024 characters." }, 400);
+    }
+    if (body.clientSecret.trim()) {
+      clientSecret = body.clientSecret.trim();
+    }
+  }
+  if (!clientSecret) {
+    return json({ error: "Provide a non-empty OIDC clientSecret." }, 400);
+  }
+
+  let slug: string;
+  if (body.slug !== undefined && body.slug !== null && String(body.slug).trim() !== "") {
+    if (typeof body.slug !== "string") return json({ error: "slug must be a string." }, 400);
+    const normalized = normalizeSlug(body.slug);
+    if (!normalized) {
+      return json({ error: "slug must be 2–63 lowercase letters, digits, dots, underscores, or hyphens." }, 400);
+    }
+    const conflict = dbGetSsoConfigBySlug(db, normalized);
+    if (conflict && conflict.parentSessionId !== site.parentSessionId) {
+      return json({ error: "That organisation slug is already in use.", code: "SLUG_CONFLICT" }, 409);
+    }
+    slug = normalized;
+  } else if (existing) {
+    slug = existing.slug;
+  } else {
+    let candidate = deriveSlugFromDomain(allowedDomain, site.parentSessionId);
+    const conflict = dbGetSsoConfigBySlug(db, candidate);
+    if (conflict && conflict.parentSessionId !== site.parentSessionId) {
+      candidate = `${candidate.slice(0, 48)}-${randomBytes(3).toString("hex")}`;
+    }
+    slug = candidate;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const record: SsoConfigRecord = {
+    parentSessionId: site.parentSessionId,
+    slug,
+    issuer,
+    clientId,
+    clientSecret,
+    allowedDomain,
+    enabled,
+    createdAt: existing?.createdAt ?? nowSec,
+    updatedAt: nowSec,
+  };
+  dbUpsertSsoConfig(db, record);
+  return json(formatMaskedSsoConfig(record));
+}
+
+type OidcDiscoveryDoc = {
+  issuer?: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri?: string;
+};
+
+async function discoverOidc(issuer: string): Promise<OidcDiscoveryDoc> {
+  const discoveryUrl = `${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`;
+  const res = await fetch(discoveryUrl, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`OIDC discovery failed with status ${res.status}`);
+  const parsed: unknown = await res.json();
+  if (
+    !isObject(parsed) ||
+    typeof parsed.authorization_endpoint !== "string" ||
+    typeof parsed.token_endpoint !== "string"
+  ) {
+    throw new Error("OIDC discovery document is missing required endpoints.");
+  }
+  if (!parseOidcUrl(parsed.authorization_endpoint) || !parseOidcUrl(parsed.token_endpoint)) {
+    throw new Error("OIDC discovery endpoints must use valid URLs.");
+  }
+  let jwksUri: string | undefined;
+  if (typeof parsed.jwks_uri === "string" && parsed.jwks_uri.trim()) {
+    if (!parseOidcUrl(parsed.jwks_uri)) throw new Error("OIDC discovery jwks_uri is invalid.");
+    jwksUri = parsed.jwks_uri.trim();
+  }
+  return {
+    issuer: typeof parsed.issuer === "string" ? parsed.issuer : undefined,
+    authorization_endpoint: parsed.authorization_endpoint,
+    token_endpoint: parsed.token_endpoint,
+    jwks_uri: jwksUri,
+  };
+}
+
+async function computePkceChallenge(codeVerifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+  return Buffer.from(digest).toString("base64url");
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(segment, "base64url").toString("utf8"));
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+type IdTokenVerifyResult =
+  | { ok: true; email: string; sub: string }
+  | { ok: false; status: number; code: string; error: string };
+
+async function verifyOidcIdToken(
+  idToken: string,
+  opts: {
+    issuer: string;
+    clientId: string;
+    clientSecret: string;
+    nonce: string;
+    allowedDomain: string;
+    jwksUri?: string;
+  },
+): Promise<IdTokenVerifyResult> {
+  const parts = idToken.trim().split(".");
+  if (parts.length !== 3 || parts.some((p) => !p)) {
+    return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "Malformed ID token." };
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+  if (!header || !payload) {
+    return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "ID token header or payload could not be decoded." };
+  }
+
+  const alg = typeof header.alg === "string" ? header.alg : "";
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signatureBytes = new Uint8Array(Buffer.from(sigB64, "base64url"));
+  if (signatureBytes.byteLength === 0) {
+    return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "Missing ID token signature." };
+  }
+
+  let signatureValid = false;
+  if (alg === "RS256") {
+    if (!opts.jwksUri) {
+      return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "Identity provider did not advertise a jwks_uri for RS256." };
+    }
+    let jwksData: unknown;
+    try {
+      const jwksRes = await fetch(opts.jwksUri, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!jwksRes.ok) throw new Error(`JWKS HTTP ${jwksRes.status}`);
+      jwksData = await jwksRes.json();
+    } catch {
+      return { ok: false, status: 502, code: "JWKS_FETCH_FAILED", error: "Could not fetch identity provider JWKS keys." };
+    }
+    if (!isObject(jwksData) || !Array.isArray(jwksData.keys)) {
+      return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "Identity provider returned an invalid JWKS document." };
+    }
+    const kid = typeof header.kid === "string" && header.kid ? header.kid : null;
+    const rawKeys: unknown[] = jwksData.keys;
+    const candidates = rawKeys.filter((item): item is Record<string, unknown> => {
+      if (!isObject(item)) return false;
+      if (item.kty !== "RSA" || typeof item.n !== "string" || typeof item.e !== "string") return false;
+      if (typeof item.use === "string" && item.use !== "sig") return false;
+      if (kid && item.kid !== kid) return false;
+      return true;
+    });
+    for (const jwk of candidates) {
+      try {
+        const key = await crypto.subtle.importKey(
+          "jwk",
+          { kty: "RSA", n: jwk.n as string, e: jwk.e as string, alg: "RS256", ext: true },
+          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+          false,
+          ["verify"],
+        );
+        if (await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signatureBytes, signingInput)) {
+          signatureValid = true;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } else if (alg === "HS256") {
+    if (!opts.clientSecret) {
+      return { ok: false, status: 401, code: "INVALID_ID_TOKEN", error: "HS256 verification requires a configured clientSecret." };
+    }
+    try {
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(opts.clientSecret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      signatureValid = await crypto.subtle.verify("HMAC", hmacKey, signatureBytes, signingInput);
+    } catch {
+      signatureValid = false;
+    }
+  } else {
+    return { ok: false, status: 401, code: "UNSUPPORTED_ID_TOKEN_ALG", error: `Unsupported ID token algorithm: ${alg || "none"}.` };
+  }
+
+  if (!signatureValid) {
+    return { ok: false, status: 401, code: "INVALID_ID_TOKEN_SIGNATURE", error: "ID token signature verification failed." };
+  }
+
+  const expectedIssuer = opts.issuer.replace(/\/+$/, "");
+  const tokenIssuer = typeof payload.iss === "string" ? payload.iss.replace(/\/+$/, "") : "";
+  if (tokenIssuer !== expectedIssuer) {
+    return { ok: false, status: 401, code: "INVALID_ISSUER", error: "ID token issuer does not match configured OIDC issuer." };
+  }
+
+  const aud = payload.aud;
+  let audValid = false;
+  if (typeof aud === "string") {
+    audValid = aud === opts.clientId;
+  } else if (Array.isArray(aud)) {
+    audValid = aud.includes(opts.clientId) && (aud.length === 1 || payload.azp === opts.clientId);
+  }
+  if (!audValid) {
+    return { ok: false, status: 401, code: "INVALID_AUDIENCE", error: "ID token audience does not match configured clientId." };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= nowSec) {
+    return { ok: false, status: 401, code: "ID_TOKEN_EXPIRED", error: "ID token has expired." };
+  }
+  if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || payload.nbf > nowSec + 60)) {
+    return { ok: false, status: 401, code: "ID_TOKEN_NOT_YET_VALID", error: "ID token is not valid yet." };
+  }
+  if (typeof payload.nonce !== "string" || payload.nonce !== opts.nonce) {
+    return { ok: false, status: 401, code: "INVALID_NONCE", error: "ID token nonce mismatch." };
+  }
+  if (payload.email_verified === false) {
+    return { ok: false, status: 403, code: "EMAIL_UNVERIFIED", error: "SSO account email is not verified." };
+  }
+  if (!isValidEmail(payload.email)) {
+    return { ok: false, status: 403, code: "MISSING_EMAIL", error: "ID token did not include a valid email claim." };
+  }
+  const email = payload.email.trim().toLowerCase();
+  const emailDomain = email.slice(email.lastIndexOf("@") + 1).toLowerCase();
+  if (emailDomain !== opts.allowedDomain.toLowerCase()) {
+    return {
+      ok: false,
+      status: 403,
+      code: "DOMAIN_NOT_ALLOWED",
+      error: `Email domain "${emailDomain}" is not permitted for this organisation.`,
+    };
+  }
+  const sub = typeof payload.sub === "string" && payload.sub ? payload.sub : email;
+  return { ok: true, email, sub };
+}
+
+async function handleSsoLogin(request: Request, ip: string): Promise<Response> {
+  if (!rateAllowed(ip, "sso_login", 30)) {
+    return json({ error: "Too many SSO login attempts. Try again in a minute." }, 429);
+  }
+  const org = (new URL(request.url).searchParams.get("org") || "").trim();
+  if (!org) return json({ error: "An org query parameter is required." }, 400);
+
+  const config = dbGetSsoConfigByOrg(db, org);
+  if (!config) return json({ error: "No SSO configuration found for that organisation." }, 404);
+  if (!config.enabled) return json({ error: "SSO is disabled for this organisation.", code: "SSO_DISABLED" }, 403);
+
+  const parent = dbGetLicenceBySession(config.parentSessionId);
+  if (!parent || parent.status !== "active" || parent.tier !== "site") {
+    return json({ error: "The Site licence for this organisation is not active.", code: "LICENCE_REVOKED" }, 403);
+  }
+
+  let discovery: OidcDiscoveryDoc;
+  try {
+    discovery = await discoverOidc(config.issuer);
+  } catch {
+    return json({ error: "Could not reach the configured OIDC identity provider.", code: "DISCOVERY_FAILED" }, 502);
+  }
+
+  const state = randomBytes(32).toString("base64url");
+  const nonce = randomBytes(32).toString("base64url");
+  const codeVerifier = randomBytes(32).toString("base64url");
+  const codeChallenge = await computePkceChallenge(codeVerifier);
+  const redirectUri = `${requestOrigin(request)}/api/sso/callback`;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  dbInsertSsoState(db, {
+    state,
+    parentSessionId: config.parentSessionId,
+    nonce,
+    codeVerifier,
+    redirectUri,
+    expiresAt: nowSec + SSO_STATE_TTL_SEC,
+    usedAt: null,
+    createdAt: nowSec,
+  });
+
+  const authUrl = new URL(discovery.authorization_endpoint);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("client_id", config.clientId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("scope", "openid email profile");
+  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("nonce", nonce);
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: authUrl.toString(),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+async function handleSsoCallback(request: Request, ip: string): Promise<Response> {
+  if (!rateAllowed(ip, "sso_callback", 60)) {
+    return json({ error: "Too many SSO callback requests. Try again in a minute." }, 429);
+  }
+  const params = new URL(request.url).searchParams;
+  const idpError = params.get("error");
+  if (idpError) {
+    return json({ error: `Identity provider rejected login (${idpError}).`, code: "IDP_ERROR" }, 400);
+  }
+  const code = (params.get("code") || "").trim();
+  const state = (params.get("state") || "").trim();
+  if (!code || !state) {
+    return json({ error: "Missing OIDC code or state parameter.", code: "INVALID_SSO_CALLBACK" }, 400);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stateRow = dbConsumeSsoState(db, state, nowSec);
+  if (!stateRow) {
+    return json({ error: "Invalid, expired, or already-used SSO state.", code: "INVALID_SSO_STATE" }, 400);
+  }
+
+  const config = dbGetSsoConfigByParent(db, stateRow.parentSessionId);
+  if (!config || !config.enabled) {
+    return json({ error: "SSO is not enabled for this organisation.", code: "SSO_DISABLED" }, 403);
+  }
+
+  const parent = dbGetLicenceBySession(stateRow.parentSessionId);
+  if (!parent || parent.status !== "active" || parent.tier !== "site") {
+    return json({ error: "The Site licence for this organisation is not active.", code: "LICENCE_REVOKED" }, 403);
+  }
+
+  let discovery: OidcDiscoveryDoc;
+  try {
+    discovery = await discoverOidc(config.issuer);
+  } catch {
+    return json({ error: "Could not reach the configured OIDC identity provider.", code: "DISCOVERY_FAILED" }, 502);
+  }
+
+  let tokenPayload: unknown;
+  try {
+    const formBody = new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: stateRow.redirectUri,
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      code_verifier: stateRow.codeVerifier,
+    });
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: formBody.toString(),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!tokenRes.ok) {
+      return json({ error: "Token exchange with identity provider failed.", code: "TOKEN_EXCHANGE_FAILED" }, 401);
+    }
+    tokenPayload = await tokenRes.json();
+  } catch {
+    return json({ error: "Could not complete OIDC token exchange.", code: "TOKEN_EXCHANGE_FAILED" }, 502);
+  }
+
+  if (!isObject(tokenPayload) || typeof tokenPayload.id_token !== "string" || !tokenPayload.id_token.trim()) {
+    return json({ error: "Identity provider did not return an id_token.", code: "MISSING_ID_TOKEN" }, 401);
+  }
+
+  const verified = await verifyOidcIdToken(tokenPayload.id_token, {
+    issuer: config.issuer,
+    clientId: config.clientId,
+    clientSecret: config.clientSecret,
+    nonce: stateRow.nonce,
+    allowedDomain: config.allowedDomain,
+    jwksUri: discovery.jwks_uri,
+  });
+  if (!verified.ok) {
+    return json({ error: verified.error, code: verified.code }, verified.status);
+  }
+
+  // Reuse existing active Site seat for this email, or mint a new unlimited internal seat key.
+  let seatKey: string;
+  let seatExpiresAt: number;
+  const existingSeat = dbFindActiveSeatByEmail(db, parent.sessionId, verified.email, nowSec + 3600);
+  if (existingSeat) {
+    seatKey = existingSeat.key;
+    seatExpiresAt = existingSeat.expiresAt;
+  } else {
+    const seatId = randomUUID();
+    const seatPayload: LicencePayload = {
+      email: verified.email,
+      exp: parent.expiresAt,
+      iat: nowSec,
+      order: `seat:${parent.sessionId}:${seatId}`,
+      product: "stubhead",
+      seats: 1,
+      tier: "site",
+      v: 1,
+    };
+    try {
+      seatKey = await signAndVerifyLicence(seatPayload);
+    } catch {
+      return json({ error: "Could not issue an internal Site seat key right now." }, 500);
+    }
+    seatExpiresAt = parent.expiresAt;
+    dbInsertTeamSeat({
+      id: seatId,
+      parentSessionId: parent.sessionId,
+      seatEmail: verified.email,
+      key: seatKey,
+      expiresAt: seatExpiresAt,
+      status: "active",
+      createdAt: nowSec,
+      revokedAt: null,
+    });
+  }
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: "/",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Set-Cookie": buildLicenceCookie(seatKey, seatExpiresAt, request),
+    },
+  });
+}
+
+async function handleApiLicenceResend(request: Request, ip: string): Promise<Response> {
+  if (!rateAllowed(ip, "api_licence_resend", 10)) {
+    return json({ error: "Too many licence resend requests. Try again in a minute." }, 429);
+  }
+
+  let targetEmail = "";
+  let targetTier: Tier = "pro";
+  let targetKey = "";
+  let targetExpiresAt = 0;
+  let targetSessionId: string | undefined;
+
+  const authKey = extractLicenceKey(request);
+  if (authKey) {
+    const auth = await authenticateRequest(request, 401);
+    if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+    targetEmail = auth.claims.email;
+    targetTier = auth.claims.tier;
+    targetKey = auth.claims.key;
+    targetExpiresAt = auth.claims.expiresAt;
+    if (!auth.claims.isSeat && auth.claims.order) targetSessionId = auth.claims.order;
+  } else {
+    const parsedBody = await readJsonCapped(request, 16 * 1024);
+    if (!parsedBody.ok) return parsedBody.response;
+    const body = parsedBody.data;
+    if (!isObject(body) || typeof body.sessionId !== "string" || !/^cs_(?:test|live)_[A-Za-z0-9]+$/.test(body.sessionId.trim())) {
+      return json({ error: "Provide an active licence key or a valid checkout sessionId." }, 400);
+    }
+    const sessionId = body.sessionId.trim();
+    const record = dbGetLicenceBySession(sessionId);
+    if (!record) return json({ error: "No licence found for that checkout session." }, 404);
+    if (record.status !== "active") {
+      return json({ error: "This licence has been revoked.", code: "LICENCE_REVOKED" }, 403);
+    }
+    if (body.email !== undefined && body.email !== null && String(body.email).trim() !== "") {
+      if (typeof body.email !== "string" || body.email.trim().toLowerCase() !== record.email.toLowerCase()) {
+        return json({ error: "Email address does not match that checkout session." }, 403);
+      }
+    }
+    targetEmail = record.email;
+    targetTier = record.tier;
+    targetKey = record.key;
+    targetExpiresAt = record.expiresAt;
+    targetSessionId = record.sessionId;
+  }
+
+  if (!rateAllowed(`email:${targetEmail.toLowerCase()}`, "api_licence_resend_target", 5)) {
+    return json({ error: "Too many resend emails for this address. Try again in a minute." }, 429);
+  }
+
+  if (!isEmailConfigured()) {
+    return json(
+      { error: "Email delivery is not configured on this deployment yet.", code: "EMAIL_UNCONFIGURED" },
+      503,
+    );
+  }
+
+  try {
+    const result = await sendLicenceEmail({
+      to: targetEmail,
+      tier: targetTier,
+      tierName: plans[targetTier].name,
+      tierPrice: plans[targetTier].price,
+      licenceKey: targetKey,
+      expiresAt: targetExpiresAt,
+      sessionId: targetSessionId,
+      reason: "resend",
+      publicOrigin: Bun.env.STUBHEAD_PUBLIC_ORIGIN || requestOrigin(request),
+    });
+    return json({ sent: result.sent, to: targetEmail, transport: result.transport });
+  } catch {
+    return json({ error: "Could not dispatch the licence email right now." }, 502);
+  }
+}
+
 // ── Legal Pages (ALGD LTD) ───────────────────────────────────────────────────
 
 function legalPage(title: string, eyebrow: string, paragraphs: string[]): Response {
   const body = paragraphs.map((p) => `<p class="licence-intro">${p}</p>`).join("\n");
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(title)} — Stubhead</title><link rel="stylesheet" href="/styles.css"></head>
-<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">${htmlEscape(eyebrow)}</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> LEGAL / ALGD LTD</p><h1>${htmlEscape(title)}.</h1>${body}<p class="licence-note"><a href="/compare">Compare</a> · <a href="/migrate">Migrate</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="${BILLING_PORTAL_URL}" rel="noopener">Billing portal</a></p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
+<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">${htmlEscape(eyebrow)}</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> LEGAL / ALGD LTD</p><h1>${htmlEscape(title)}.</h1>${body}<p class="licence-note"><a href="/compare">Compare</a> · <a href="/migrate">Migrate</a> · <a href="/download">Download</a> · <a href="/support">Support</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="${BILLING_PORTAL_URL}" rel="noopener">Billing portal</a></p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
@@ -2600,6 +3296,12 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if ((pathname === "/migrate" || pathname === "/migrate/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("migrate.html");
   }
+  if ((pathname === "/download" || pathname === "/download/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("download.html");
+  }
+  if ((pathname === "/support" || pathname === "/support/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("support.html");
+  }
   if ((pathname === "/terms" || pathname === "/terms/") && (request.method === "GET" || request.method === "HEAD")) return termsPage();
   if ((pathname === "/privacy" || pathname === "/privacy/") && (request.method === "GET" || request.method === "HEAD")) return privacyPage();
   if ((pathname === "/refunds" || pathname === "/refunds/") && (request.method === "GET" || request.method === "HEAD")) return refundsPage();
@@ -2629,6 +3331,16 @@ async function handle(request: Request, ip: string): Promise<Response> {
     return handleActivate(request);
   }
   if (pathname === "/api/logout" && request.method === "POST") return handleLogout(request);
+  if (pathname === "/api/licence/resend" && request.method === "POST") return handleApiLicenceResend(request, ip);
+
+  // Site-tier OIDC SSO
+  if (pathname === "/api/sso/config" && request.method === "GET") return handleGetSsoConfig(request);
+  if (pathname === "/api/sso/config" && request.method === "PUT") {
+    if (!rateAllowed(ip, "sso_config", 30)) return json({ error: "Too many SSO configuration requests. Try again in a minute." }, 429);
+    return handlePutSsoConfig(request);
+  }
+  if (pathname === "/api/sso/login" && request.method === "GET") return handleSsoLogin(request, ip);
+  if (pathname === "/api/sso/callback" && request.method === "GET") return handleSsoCallback(request, ip);
 
   // Team seats
   if (pathname === "/api/team/seats" && request.method === "GET") return listTeamSeats(request);
@@ -2679,6 +3391,7 @@ setInterval(() => {
   for (const [key, bucket] of rateBuckets) {
     if (now - bucket.startedAt >= RATE_WINDOW_MS) rateBuckets.delete(key);
   }
+  dbPruneExpiredSsoStates(db, Math.floor(now / 1000));
 }, 60_000).unref();
 
 const port = Number.parseInt(Bun.env.PORT || "3000", 10);

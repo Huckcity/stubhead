@@ -5,21 +5,44 @@
 //!   spvcli read-spv   <in.spv>    <out.json>
 //!   spvcli write-xlsx <spec.json> <out.xlsx>
 //!   spvcli write-html <spec.json> <out.html>
+//!   spvcli svg        <spec.json> <out_dir>
 //!
 //! The JSON spec is the exchange shape: headings, text, tables (with numeric
-//! cells carrying their display decimals), footnotes and page breaks.
+//! cells carrying their display decimals), charts, footnotes and page breaks.
 
 use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
-use stubhead_core::{Cell, Table};
+use stubhead_core::{Cell, Chart, ChartKind, ChartSeries, Table};
 use stubhead_output::{DocItem, Document, Heading};
 
 #[derive(Serialize, Deserialize)]
 struct Spec {
     #[serde(default)]
     items: Vec<SpecItem>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SpecChartKind {
+    Bar,
+    Line,
+    Histogram,
+    Scatter,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpecChartSeries {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    x: Vec<Option<f64>>,
+    #[serde(default)]
+    y: Vec<Option<f64>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +66,18 @@ enum SpecItem {
         rows: Vec<Vec<Option<SpecCell>>>,
         #[serde(default)]
         footnotes: Vec<String>,
+    },
+    Chart {
+        kind: SpecChartKind,
+        title: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        x_label: String,
+        #[serde(default)]
+        y_label: String,
+        #[serde(default)]
+        series: Vec<SpecChartSeries>,
     },
     #[serde(alias = "pagebreak")]
     PageBreak,
@@ -103,6 +138,38 @@ impl From<Spec> for Document {
                     table.footnotes = footnotes;
                     DocItem::Table(table)
                 }
+                SpecItem::Chart {
+                    kind,
+                    title,
+                    subtitle,
+                    x_label,
+                    y_label,
+                    series,
+                } => {
+                    let kind = match kind {
+                        SpecChartKind::Bar => ChartKind::Bar,
+                        SpecChartKind::Line => ChartKind::Line,
+                        SpecChartKind::Histogram => ChartKind::Histogram,
+                        SpecChartKind::Scatter => ChartKind::Scatter,
+                    };
+                    let series = series
+                        .into_iter()
+                        .map(|s| ChartSeries {
+                            name: s.name,
+                            categories: s.categories,
+                            x: s.x.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
+                            y: s.y.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
+                        })
+                        .collect();
+                    DocItem::Chart(Chart {
+                        kind,
+                        title,
+                        subtitle,
+                        x_label,
+                        y_label,
+                        series,
+                    })
+                }
                 SpecItem::PageBreak => DocItem::PageBreak,
             });
         }
@@ -143,8 +210,33 @@ impl From<&Document> for Spec {
                         .collect(),
                     footnotes: table.footnotes.clone(),
                 },
-                DocItem::Chart(chart) => SpecItem::Text {
-                    text: format!("Chart: {}", chart.title),
+                DocItem::Chart(chart) => SpecItem::Chart {
+                    kind: match chart.kind {
+                        ChartKind::Bar => SpecChartKind::Bar,
+                        ChartKind::Line => SpecChartKind::Line,
+                        ChartKind::Histogram => SpecChartKind::Histogram,
+                        ChartKind::Scatter => SpecChartKind::Scatter,
+                    },
+                    title: chart.title.clone(),
+                    subtitle: chart.subtitle.clone(),
+                    x_label: chart.x_label.clone(),
+                    y_label: chart.y_label.clone(),
+                    series: chart
+                        .series
+                        .iter()
+                        .map(|s| SpecChartSeries {
+                            name: s.name.clone(),
+                            categories: s.categories.clone(),
+                            x: s.x
+                                .iter()
+                                .map(|&v| if v.is_finite() { Some(v) } else { None })
+                                .collect(),
+                            y: s.y
+                                .iter()
+                                .map(|&v| if v.is_finite() { Some(v) } else { None })
+                                .collect(),
+                        })
+                        .collect(),
                 },
                 DocItem::PageBreak => SpecItem::PageBreak,
             })
@@ -165,7 +257,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: spvcli write-spv|read-spv|write-xlsx|write-html <in> <out>";
+    let usage = "usage: spvcli write-spv|read-spv|write-xlsx|write-html|svg <in> <out>";
     let Some(command) = args.first() else {
         return Err(usage.to_string());
     };
@@ -191,6 +283,22 @@ fn run(args: &[String]) -> Result<(), String> {
             let spec: Spec = read_json(input)?;
             let doc: Document = spec.into();
             write_bytes(output, stubhead_output::document_to_html(&doc).as_bytes())
+        }
+        "svg" | "charts" => {
+            let spec: Spec = read_json(input)?;
+            let doc: Document = spec.into();
+            let out_dir = Path::new(output);
+            std::fs::create_dir_all(out_dir).map_err(|e| format!("{output}: {e}"))?;
+            let mut chart_index = 0usize;
+            for item in &doc.items {
+                if let DocItem::Chart(chart) = item {
+                    let svg = stubhead_output::chart_to_svg(chart);
+                    let file_path = out_dir.join(format!("chart_{chart_index}.svg"));
+                    write_bytes(&file_path.to_string_lossy(), svg.as_bytes())?;
+                    chart_index += 1;
+                }
+            }
+            Ok(())
         }
         other => Err(format!("unknown command {other:?}\n{usage}")),
     }

@@ -7,6 +7,7 @@
 
 use stubhead_core::{OutputItem, Table};
 
+pub mod charts;
 pub mod doc;
 pub mod html;
 pub mod light;
@@ -15,8 +16,11 @@ pub mod xlsx;
 pub mod xml;
 pub mod zip;
 
+pub use charts::{chart_to_svg, chart_to_svg_sized};
 pub use doc::{DocItem, Document, Heading};
-pub use html::{cell_text, document_to_html, html_escape, items_to_html, table_to_html};
+pub use html::{
+    cell_text, chart_to_html, document_to_html, html_escape, items_to_html, table_to_html,
+};
 pub use spv::{read_spv, read_spv_file, write_spv, write_spv_file};
 pub use xlsx::{write_xlsx, write_xlsx_file};
 

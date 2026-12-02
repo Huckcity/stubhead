@@ -1,7 +1,8 @@
 //! HTML export for the output IR and for whole documents.
 
-use stubhead_core::{Cell, OutputItem, Table};
+use stubhead_core::{Cell, Chart, OutputItem, Table};
 
+use crate::charts::chart_to_svg;
 use crate::doc::{DocItem, Document};
 
 pub fn cell_text(cell: &Cell) -> String {
@@ -66,6 +67,22 @@ pub fn table_to_html(table: &Table) -> String {
     out
 }
 
+/// Renders one chart as an accessible `<figure class="sh-chart">` wrapping an
+/// inline `<svg>` and `<figcaption>`.
+pub fn chart_to_html(chart: &Chart) -> String {
+    let mut out = String::new();
+    out.push_str("<figure class=\"sh-chart\">\n");
+    out.push_str(&chart_to_svg(chart));
+    out.push_str("\n<figcaption>");
+    out.push_str(&html_escape(&chart.title));
+    if let Some(sub) = chart.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(" — ");
+        out.push_str(&html_escape(sub));
+    }
+    out.push_str("</figcaption>\n</figure>\n");
+    out
+}
+
 /// Renders a flat output stream as an HTML fragment.
 pub fn items_to_html(items: &[OutputItem]) -> String {
     let mut out = String::new();
@@ -77,11 +94,7 @@ pub fn items_to_html(items: &[OutputItem]) -> String {
                 out.push_str(&html_escape(text));
                 out.push_str("</pre>\n");
             }
-            OutputItem::Chart(chart) => {
-                out.push_str("<figure class=\"sh-chart\"><figcaption>");
-                out.push_str(&html_escape(&chart.title));
-                out.push_str("</figcaption></figure>\n");
-            }
+            OutputItem::Chart(chart) => out.push_str(&chart_to_html(chart)),
             OutputItem::PageBreak => out.push_str("<div class=\"sh-page-break\"></div>\n"),
         }
     }
@@ -89,7 +102,7 @@ pub fn items_to_html(items: &[OutputItem]) -> String {
 }
 
 /// Renders a whole document as a standalone HTML page, preserving headings,
-/// text, tables, footnotes and page breaks.
+/// text, tables, charts, footnotes and page breaks.
 pub fn document_to_html(doc: &Document) -> String {
     let mut body = String::new();
     for item in &doc.items {
@@ -106,25 +119,25 @@ pub fn document_to_html(doc: &Document) -> String {
                 body.push_str("</pre>\n");
             }
             DocItem::Table(table) => body.push_str(&table_to_html(table)),
-            DocItem::Chart(chart) => {
-                body.push_str("<figure class=\"sh-chart\"><figcaption>");
-                body.push_str(&html_escape(&chart.title));
-                body.push_str("</figcaption></figure>\n");
-            }
+            DocItem::Chart(chart) => body.push_str(&chart_to_html(chart)),
             DocItem::PageBreak => body.push_str("<div class=\"sh-page-break\"></div>\n"),
         }
     }
 
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>Stubhead output</title>\n<style>\n\
-body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #111; }}\n\
-table.sh-table {{ border-collapse: collapse; margin: 1rem 0 2rem; min-width: 40%; }}\n\
+body {{ font-family: system-ui, sans-serif; margin: 1.5rem; color: #1c1917; background: #fff; }}\n\
+table.sh-table {{ border-collapse: collapse; margin: 1rem 0 2rem; min-width: 40%; max-width: 100%; }}\n\
 table.sh-table caption {{ text-align: left; font-weight: 600; padding-bottom: .5rem; }}\n\
 table.sh-table th, table.sh-table td {{ border: 1px solid #bbb; padding: .25rem .5rem; }}\n\
 table.sh-table th {{ background: #f2f2f2; }}\n\
 table.sh-table td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}\n\
 .sh-footnotes {{ font-size: .9rem; color: #333; margin-top: -1.5rem; margin-bottom: 2rem; }}\n\
+.sh-chart {{ margin: 1.5rem 0 2rem; max-width: 760px; }}\n\
+.sh-chart svg {{ display: block; width: 100%; max-width: 100%; height: auto; }}\n\
+.sh-chart figcaption {{ font-size: .9rem; color: #57534e; margin-top: .5rem; }}\n\
 .sh-log {{ font-family: ui-monospace, monospace; white-space: pre-wrap; }}\n\
 .sh-page-break {{ border-top: 1px dashed #999; margin: 2rem 0; }}\n\
 </style>\n</head>\n<body>\n{body}</body>\n</html>\n"
@@ -169,5 +182,31 @@ mod tests {
         assert!(html.contains("<h2>First &amp; best</h2>"));
         assert_eq!(html.matches("<table class=\"sh-table\">").count(), 2);
         assert!(html.contains("log &lt;line&gt;"));
+    }
+
+    #[test]
+    fn html_embeds_svg_chart_and_escapes_title() {
+        use stubhead_core::{ChartKind, ChartSeries};
+        let chart = Chart::new(
+            ChartKind::Bar,
+            "Revenue <script>alert(1)</script>",
+            "Quarter",
+            "USD",
+        )
+        .with_subtitle("2026 & beyond")
+        .with_series(ChartSeries {
+            name: "Actual".into(),
+            categories: vec!["Q1".into(), "Q2".into()],
+            x: vec![],
+            y: vec![120.0, 150.0],
+        });
+        let doc = Document::new().with(DocItem::Chart(chart));
+        let html = document_to_html(&doc);
+        assert!(html.contains("<figure class=\"sh-chart\">"));
+        assert!(html.contains("<svg "));
+        assert!(html.contains("data-value=\"150\""));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("2026 &amp; beyond"));
+        assert!(html.contains(".sh-chart svg"));
     }
 }

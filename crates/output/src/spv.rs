@@ -8,8 +8,9 @@
 
 use std::path::Path;
 
-use stubhead_core::{Error, Result, Table};
+use stubhead_core::{Chart, ChartKind, ChartSeries, Error, Result, Table};
 
+use crate::charts::{chart_kind_str, chart_to_svg};
 use crate::doc::{DocItem, Document};
 use crate::light;
 use crate::xml::{XmlNode, escape_attr, escape_text, html_to_text, parse_xml};
@@ -27,6 +28,7 @@ pub fn write_spv(doc: &Document) -> Result<Vec<u8>> {
     let mut write = SpvWriter {
         zip: ZipWriter::new(Vec::new()),
         table_id: 0,
+        chart_id: 0,
         member: 0,
         first_member: true,
         pending_break: false,
@@ -80,6 +82,7 @@ pub fn write_spv_file(path: impl AsRef<Path>, doc: &Document) -> Result<()> {
 struct SpvWriter {
     zip: ZipWriter<Vec<u8>>,
     table_id: u32,
+    chart_id: u32,
     member: u32,
     first_member: bool,
     pending_break: bool,
@@ -135,6 +138,7 @@ impl SpvWriter {
             Block::Heading { .. } => Ok(Some(self.heading_xml(block)?)),
             Block::Text(text) => Ok(Some(self.container_text("Log", text)?)),
             Block::Table(table) => Ok(Some(self.container_table(table)?)),
+            Block::Chart(chart) => Ok(Some(self.container_chart(chart)?)),
             Block::PageBreak => {
                 self.pending_break = true;
                 Ok(None)
@@ -196,6 +200,102 @@ impl SpvWriter {
         xml.push_str("</dataPath></tableStructure></table></container>");
         Ok(xml)
     }
+
+    fn container_chart(&mut self, chart: &Chart) -> Result<String> {
+        self.chart_id += 1;
+        let id = self.chart_id;
+        let member = format!("{id:010}_chart.xml");
+        let label = if chart.title.is_empty() {
+            "Chart"
+        } else {
+            &chart.title
+        };
+        let chart_xml = encode_chart_xml(chart);
+        self.pending_details
+            .push((member.clone(), chart_xml.into_bytes()));
+
+        let mut xml = self.container_open(label);
+        xml.push_str(&format!(
+            "<graph commandName=\"Stubhead\" VDPId=\"{id:010}\"><path>"
+        ));
+        xml.push_str(&escape_text(&member));
+        xml.push_str("</path></graph></container>");
+        Ok(xml)
+    }
+}
+
+fn encode_chart_xml(chart: &Chart) -> String {
+    let mut xml = String::with_capacity(2048);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    xml.push_str(&format!(
+        "<chart format=\"stubhead-chart-v1\" kind=\"{}\">",
+        chart_kind_str(&chart.kind)
+    ));
+    xml.push_str("<title>");
+    xml.push_str(&escape_text(&chart.title));
+    xml.push_str("</title>");
+    if let Some(sub) = &chart.subtitle {
+        xml.push_str("<subtitle>");
+        xml.push_str(&escape_text(sub));
+        xml.push_str("</subtitle>");
+    }
+    xml.push_str("<xLabel>");
+    xml.push_str(&escape_text(&chart.x_label));
+    xml.push_str("</xLabel><yLabel>");
+    xml.push_str(&escape_text(&chart.y_label));
+    xml.push_str("</yLabel><seriesList>");
+    for s in &chart.series {
+        xml.push_str(&format!("<series name=\"{}\">", escape_attr(&s.name)));
+        xml.push_str("<categories>");
+        for cat in &s.categories {
+            xml.push_str("<cat>");
+            xml.push_str(&escape_text(cat));
+            xml.push_str("</cat>");
+        }
+        xml.push_str("</categories><x>");
+        for &v in &s.x {
+            xml.push_str("<v>");
+            xml.push_str(&encode_f64(v));
+            xml.push_str("</v>");
+        }
+        xml.push_str("</x><y>");
+        for &v in &s.y {
+            xml.push_str("<v>");
+            xml.push_str(&encode_f64(v));
+            xml.push_str("</v>");
+        }
+        xml.push_str("</y></series>");
+    }
+    xml.push_str("</seriesList><svgPayload>");
+    xml.push_str(&chart_to_svg(chart));
+    xml.push_str("</svgPayload></chart>");
+    xml
+}
+
+fn encode_f64(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        }
+    } else {
+        format!("{v}")
+    }
+}
+
+fn decode_f64(s: &str) -> Result<f64> {
+    let trimmed = s.trim();
+    match trimmed {
+        "NaN" | "nan" => Ok(f64::NAN),
+        "inf" | "Infinity" | "+inf" => Ok(f64::INFINITY),
+        "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
+        other => other
+            .parse::<f64>()
+            .map_err(|_| Error::format(0, format!("spv: invalid chart number {other:?}"))),
+    }
 }
 
 enum Block {
@@ -206,6 +306,7 @@ enum Block {
     },
     Text(String),
     Table(Table),
+    Chart(Chart),
     PageBreak,
 }
 
@@ -240,7 +341,9 @@ fn build_tree(doc: &Document) -> Result<Vec<Block>> {
             DocItem::Table(table) => {
                 children_at_mut(&mut root, &path).push(Block::Table(table.clone()));
             }
-            DocItem::Chart(_) => {}
+            DocItem::Chart(chart) => {
+                children_at_mut(&mut root, &path).push(Block::Chart(chart.clone()));
+            }
             DocItem::PageBreak => {
                 children_at_mut(&mut root, &path).push(Block::PageBreak);
             }
@@ -366,8 +469,13 @@ fn walk_structure(
                             .unwrap_or_default();
                         doc.items.push(DocItem::Text(content));
                     }
-                    // Graphs, models, images and trees are not part of the
-                    // table/text IR; skipping them keeps import useful.
+                    "graph" => {
+                        if let Some(chart) = read_chart(child, archive)? {
+                            doc.items.push(DocItem::Chart(chart));
+                        }
+                    }
+                    // Models, images and trees are not part of the IR;
+                    // skipping them keeps import useful.
                     _ => {}
                 }
             }
@@ -405,6 +513,100 @@ fn read_table(node: &XmlNode, archive: &ZipArchive) -> Result<Option<Table>> {
         table.title = subtype.to_string();
     }
     Ok(Some(table))
+}
+
+fn read_chart(node: &XmlNode, archive: &ZipArchive) -> Result<Option<Chart>> {
+    let Some(path_node) = node.child("path") else {
+        return Ok(None);
+    };
+    let path = path_node.deep_text().trim().to_string();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let data = archive
+        .get(&path)
+        .ok_or_else(|| Error::format(0, format!("spv: missing chart member {path}")))?;
+    let root = parse_xml(data)?;
+    if root.name != "chart" || root.attr("format") != Some("stubhead-chart-v1") {
+        // Foreign SPSS ViZML graph member; skip gracefully.
+        return Ok(None);
+    }
+    let kind = match root.attr("kind") {
+        Some("bar") => ChartKind::Bar,
+        Some("line") => ChartKind::Line,
+        Some("histogram") => ChartKind::Histogram,
+        Some("scatter") => ChartKind::Scatter,
+        other => {
+            return Err(Error::format(
+                0,
+                format!("spv: unknown chart kind {other:?} in {path}"),
+            ));
+        }
+    };
+    let title = root
+        .child("title")
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+    let subtitle = root.child("subtitle").map(|n| n.text.clone());
+    let x_label = root
+        .child("xLabel")
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+    let y_label = root
+        .child("yLabel")
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+
+    let mut series = Vec::new();
+    if let Some(series_list) = root.child("seriesList") {
+        for s_node in &series_list.children {
+            if s_node.name != "series" {
+                continue;
+            }
+            let name = s_node.attr("name").unwrap_or("").to_string();
+            let categories = s_node
+                .child("categories")
+                .map(|cats| {
+                    cats.children
+                        .iter()
+                        .filter(|c| c.name == "cat")
+                        .map(|c| c.text.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut x = Vec::new();
+            if let Some(x_node) = s_node.child("x") {
+                for v_node in &x_node.children {
+                    if v_node.name == "v" {
+                        x.push(decode_f64(&v_node.text)?);
+                    }
+                }
+            }
+            let mut y = Vec::new();
+            if let Some(y_node) = s_node.child("y") {
+                for v_node in &y_node.children {
+                    if v_node.name == "v" {
+                        y.push(decode_f64(&v_node.text)?);
+                    }
+                }
+            }
+            series.push(ChartSeries {
+                name,
+                categories,
+                x,
+                y,
+            });
+        }
+    }
+
+    Ok(Some(Chart {
+        kind,
+        title,
+        subtitle,
+        x_label,
+        y_label,
+        series,
+    }))
 }
 
 #[cfg(test)]
@@ -571,5 +773,63 @@ mod tests {
             level: 3,
         }));
         assert!(write_spv(&doc).is_err());
+    }
+
+    #[test]
+    fn spv_charts_round_trip_losslessly() {
+        let bar = Chart::new(ChartKind::Bar, "Sales & <Margins>", "Region", "USD")
+            .with_subtitle("FY 2026")
+            .with_series(ChartSeries {
+                name: "Q1".into(),
+                categories: vec!["North".into(), "South".into()],
+                x: vec![],
+                y: vec![12.5, -3.25],
+            });
+        let scatter = Chart::new(ChartKind::Scatter, "X vs Y", "X", "Y").with_series(ChartSeries {
+            name: "Obs".into(),
+            categories: vec![],
+            x: vec![-2.5, 0.0, 4.75],
+            y: vec![1.0, -3.5, 9.125],
+        });
+        let hist =
+            Chart::new(ChartKind::Histogram, "Dist", "Val", "Count").with_series(ChartSeries {
+                name: "Bins".into(),
+                categories: vec!["0-10".into(), "10-20".into()],
+                x: vec![5.0, 15.0],
+                y: vec![7.0, 14.0],
+            });
+        let line = Chart::new(ChartKind::Line, "Trend", "Day", "Score").with_series(ChartSeries {
+            name: "Run A".into(),
+            categories: vec!["Mon".into(), "Tue".into()],
+            x: vec![1.0, 2.0],
+            y: vec![10.0, 20.0],
+        });
+
+        let doc = Document::new()
+            .with(DocItem::heading(1, "Charts"))
+            .with(DocItem::Chart(bar.clone()))
+            .with(DocItem::Chart(scatter.clone()))
+            .with(DocItem::Chart(hist.clone()))
+            .with(DocItem::Chart(line.clone()));
+
+        let bytes = write_spv(&doc).unwrap();
+        let archive = ZipArchive::read(&bytes).unwrap();
+        assert!(archive.contains("0000000001_chart.xml"));
+        assert!(archive.contains("0000000004_chart.xml"));
+        let chart_xml = std::str::from_utf8(archive.get("0000000001_chart.xml").unwrap()).unwrap();
+        assert!(chart_xml.contains("<svgPayload><svg "));
+
+        let read = read_spv(&bytes).unwrap();
+        assert_eq!(read.items, doc.items);
+    }
+
+    #[test]
+    fn missing_chart_member_is_an_error() {
+        let xml = br#"<heading><label>Output</label><container><label>C</label><graph commandName="Stubhead" VDPId="0000000001"><path>0000000001_chart.xml</path></graph></container></heading>"#;
+        let mut zip = ZipWriter::new(Vec::new());
+        zip.add("outputViewer0000000000.xml", xml).unwrap();
+        zip.add(MANIFEST, b"allowPivoting=true").unwrap();
+        let bytes = zip.finish().unwrap();
+        assert!(read_spv(&bytes).is_err());
     }
 }

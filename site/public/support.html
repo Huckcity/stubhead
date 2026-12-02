@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Stubhead published SLA-free support policy: GitHub Issues for bug reports, Stripe Customer Portal for billing, best-effort email support on UK business days, and security disclosure.">
+    <title>Support Policy — Stubhead</title>
+    <link rel="canonical" href="https://stubhead.com/support">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link" href="/compare">Compare</a>
+          <a class="nav-link" href="/migrate">Migrate</a>
+          <a class="nav-link" href="/download">Download</a>
+          <a class="nav-link is-current" href="/support" aria-current="page">Support</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-secondary" href="mailto:support@stubhead.com">Email support</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="support-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> SUPPORT POLICY / 04</p>
+            <h1 id="support-title">Plain, direct,<br><em>SLA-free support.</em></h1>
+            <p class="hero-deck">We keep Stubhead priced at a fraction of legacy desktop licences by offering transparent, self-serve tooling and best-effort engineering support — with no contractual SLA or enterprise support tier theatre.</p>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>005</strong>
+            <span>BEST-EFFORT / NO SLA</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="posture-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">01 / SUPPORT POSTURE</p>
+            <h2 id="posture-heading">Explicit no-SLA policy</h2>
+          </div>
+          <div class="doc-callout">
+            <p><strong>No contractual SLA:</strong> All Stubhead tiers (Free, Pro, Team, and Site) are provided on a <strong>best-effort, SLA-free basis</strong>. We do not offer a guaranteed response window, 24/7 pager rotation, phone hotline, or custom enterprise SLA addendum. Replies to <a href="mailto:support@stubhead.com">support@stubhead.com</a> are handled on UK business days (Monday–Friday, excluding UK public holidays).</p>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card card-accent">
+              <p class="eyebrow">INCLUDED / HOW TO GET HELP</p>
+              <h3>What is supported</h3>
+              <ul class="doc-list">
+                <li><strong>Bug reports &amp; SPSS compatibility issues:</strong> file a public issue on <a href="https://github.com/Huckcity/stubhead/issues" rel="noopener">GitHub Issues</a> with your <code>stubhead --version</code>, a minimal <code>.sps</code> syntax snippet, and expected vs actual output.</li>
+                <li><strong>Billing, invoices &amp; cancellations:</strong> manage payment methods, download invoices, change plans, or cancel any time directly in the <a href="https://billing.stripe.com/p/login/3cI3cwcS0c3Lbc5ceh9fW00" rel="noopener">Stripe Customer Portal</a>.</li>
+                <li><strong>Licence keys, Team seats &amp; Site SSO:</strong> write to <a href="mailto:support@stubhead.com">support@stubhead.com</a> for lost keys, Team seat questions, or Site-tier OIDC SSO configuration help.</li>
+                <li><strong>Documentation &amp; migration playbooks:</strong> self-serve guides at <a href="/migrate">/migrate</a>, <a href="/download">/download</a>, and <a href="/compare">/compare</a>.</li>
+              </ul>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">BOUNDARIES / OUT OF SCOPE</p>
+              <h3>What is not included</h3>
+              <ul class="doc-list">
+                <li><strong>No guaranteed response or resolution times:</strong> we triage reproducible bugs and billing issues promptly on UK business days, but make no contractual uptime or response-time SLA.</li>
+                <li><strong>No phone or live screen-share support:</strong> all support runs asynchronously via GitHub Issues and email so every answer stays written and reproducible.</li>
+                <li><strong>No bespoke statistical consulting:</strong> we help with Stubhead syntax compatibility and engine bugs, not writing or auditing survey methodology for client deliverables.</li>
+                <li><strong>Service availability refunds:</strong> as stated in our <a href="/refunds">Refund Policy</a>, we refund pro-rata for any month where the hosted service was unavailable for more than 48 hours due to our fault.</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="security-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">02 / SECURITY &amp; ENTITY DETAILS</p>
+            <h2 id="security-heading">Vulnerability disclosure &amp; operator contact</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card card-warn">
+              <p class="eyebrow">SECURITY / RESPONSIBLE DISCLOSURE</p>
+              <h3>Reporting a security vulnerability</h3>
+              <p>If you discover a security vulnerability in the Stubhead CLI, parser, Desktop app, or hosted workbench (such as authentication bypass, sandbox escape, or data exposure), please do <strong>not</strong> open a public GitHub issue.</p>
+              <p>Email <a href="mailto:support@stubhead.com?subject=%5BSecurity%5D%20Stubhead%20vulnerability%20report">support@stubhead.com</a> with <code>[Security]</code> in the subject line and clear reproduction steps. We review security reports ahead of routine feature work and coordinate fixes before public disclosure.</p>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">OPERATOR / ALGD LTD</p>
+              <h3>Company &amp; legal details</h3>
+              <p>Stubhead is operated by <strong>ALGD LTD</strong>, company number <strong>NI744090</strong>, registered office 121 Glencam Road, Omagh, Tyrone, BT79 7HB, United Kingdom.</p>
+              <p>Support and data-protection contact: <a href="mailto:support@stubhead.com">support@stubhead.com</a>.</p>
+              <p class="doc-note">For contractual terms, privacy details, and refund eligibility, see <a href="/terms">Terms of Service</a>, <a href="/privacy">Privacy Policy</a>, and <a href="/refunds">Refund Policy</a>.</p>
+            </article>
+          </div>
+          <div class="doc-cta-row">
+            <a class="button button-primary" href="https://github.com/Huckcity/stubhead/issues" rel="noopener">Open a GitHub Issue</a>
+            <a class="button button-secondary" href="https://billing.stripe.com/p/login/3cI3cwcS0c3Lbc5ceh9fW00" rel="noopener">Open Stripe Customer Portal</a>
+            <a class="button button-quiet" href="mailto:support@stubhead.com">Email support@stubhead.com</a>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/download">Download</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/support">Support</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

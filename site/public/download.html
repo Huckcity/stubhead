@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Download Stubhead CLI and Desktop builds for Linux, macOS, and Windows, plus the VS Code extension, Python SPSS extension SDK, and offline SBH1 activation steps.">
+    <title>Download Stubhead — CLI, Desktop &amp; Extensions</title>
+    <link rel="canonical" href="https://stubhead.com/download">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link" href="/compare">Compare</a>
+          <a class="nav-link" href="/migrate">Migrate</a>
+          <a class="nav-link is-current" href="/download" aria-current="page">Download</a>
+          <a class="nav-link" href="/support">Support</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-primary" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Latest release</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="download-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> DISTRIBUTION / 03</p>
+            <h1 id="download-title">Download Stubhead<br><em>for every workstation.</em></h1>
+            <p class="hero-deck">Single native Rust binaries for Linux, macOS, and Windows, desktop installers, the VS Code syntax extension, and the Python SDK — all working offline with your <code>SBH1</code> key.</p>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>004</strong>
+            <span>CLI · DESKTOP · SDK</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="platforms-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">01 / OFFICIAL RELEASES</p>
+            <h2 id="platforms-heading">CLI binaries &amp; Desktop installers</h2>
+          </div>
+          <div class="doc-callout">
+            <p>All release archives, SHA-256 checksums, and release notes are published directly on <a href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">GitHub Releases (<code>Huckcity/stubhead</code>)</a>. Free tier includes <code>savdump</code>, <code>vars</code>, and 3 procedures; Pro, Team, and Site unlock the full engine offline.</p>
+          </div>
+          <div class="three-col-grid">
+            <article class="doc-card card-accent">
+              <p class="eyebrow">LINUX / X86_64</p>
+              <h3>Linux</h3>
+              <ul class="doc-list">
+                <li><strong>Static musl CLI:</strong> single zero-dependency <code>stubhead</code> binary (<code>x86_64-unknown-linux-musl</code>) for Debian, Ubuntu, Alpine, RHEL, and Docker/CI containers.</li>
+                <li><strong>Desktop app:</strong> portable <code>.AppImage</code> and Debian/Ubuntu <code>.deb</code> package sharing the exact same engine.</li>
+              </ul>
+              <div class="doc-cta-row">
+                <a class="button button-primary button-small" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Download Linux CLI &amp; AppImage/.deb</a>
+              </div>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">MACOS / APPLE SILICON &amp; INTEL</p>
+              <h3>macOS</h3>
+              <ul class="doc-list">
+                <li><strong>Signed &amp; notarised CLI:</strong> native <code>aarch64-apple-darwin</code> (Apple Silicon M-series) and <code>x86_64-apple-darwin</code> (Intel) tarballs.</li>
+                <li><strong>Desktop app:</strong> signed &amp; notarised <code>.dmg</code> disk image — drag Stubhead into Applications with no JVM or Rosetta required.</li>
+              </ul>
+              <div class="doc-cta-row">
+                <a class="button button-secondary button-small" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Download macOS CLI &amp; .dmg</a>
+              </div>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">WINDOWS / X64</p>
+              <h3>Windows</h3>
+              <ul class="doc-list">
+                <li><strong>Signed CLI:</strong> native <code>x86_64-pc-windows-msvc</code> executable ready for PowerShell, cmd, and Windows GitHub Actions runners.</li>
+                <li><strong>Desktop app:</strong> code-signed <code>.msi</code> Windows Installer (for IT/GPO deployment) and <code>.exe</code> setup package.</li>
+              </ul>
+              <div class="doc-cta-row">
+                <a class="button button-secondary button-small" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Download Windows CLI &amp; .msi/.exe</a>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="extensions-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">02 / EDITOR &amp; PYTHON INTEGRATIONS</p>
+            <h2 id="extensions-heading">VS Code extension &amp; Python SPSS SDK</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card">
+              <p class="eyebrow">VS CODE / SYNTAX &amp; RUNNER</p>
+              <h3>VS Code Extension (<code>stubhead.stubhead-sps</code>)</h3>
+              <p>Syntax highlighting, language configuration, and one-click execution for <code>.sps</code> files right inside Visual Studio Code. Install from the release <code>.vsix</code> bundle or source under <code>plugins/vscode/</code>.</p>
+              <pre class="code-block"><code># Install the published .vsix bundle from GitHub Releases
+code --install-extension stubhead-sps.vsix
+
+# Extension identifier
+stubhead.stubhead-sps</code></pre>
+              <div class="doc-cta-row">
+                <a class="button button-secondary button-small" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Get .vsix on GitHub Releases</a>
+                <a class="button button-quiet button-small" href="https://github.com/Huckcity/stubhead/tree/main/plugins/vscode" rel="noopener">plugins/vscode/</a>
+              </div>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">PYTHON / AUTOMATION SDK</p>
+              <h3>Python SPSS Extension SDK (<code>plugins/python/</code>)</h3>
+              <p>Call Stubhead from Python scripts, notebooks, and ETL pipelines to read <code>.sav</code>/<code>.zsav</code>/<code>.por</code> files, run <code>.sps</code> syntax, and extract structured tables from <code>.spv</code> archives.</p>
+              <pre class="code-block"><code># Install from the repository's Python package directory
+pip install ./plugins/python
+
+# Read a .sav dictionary and run syntax from Python
+python3 -c "import stubhead; print(stubhead.vars('survey.sav'))"</code></pre>
+              <div class="doc-cta-row">
+                <a class="button button-secondary button-small" href="https://github.com/Huckcity/stubhead/tree/main/plugins/python" rel="noopener">Browse plugins/python/</a>
+                <a class="button button-quiet button-small" href="/migrate">Read migration guide</a>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="activation-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">03 / OFFLINE LICENSING</p>
+            <h2 id="activation-heading">3-step offline SBH1 activation</h2>
+          </div>
+          <div class="doc-card step-card">
+            <p>Stubhead uses Ed25519-signed <code>SBH1</code> keys verified locally by the binary. Air-gapped workstations, Site-tier on-prem servers, and CI containers never phone home to a licence server.</p>
+            <ol class="doc-list">
+              <li><strong>Install the binary:</strong> unpack the archive for your platform from <a href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">GitHub Releases</a>, place <code>stubhead</code> on your <code>PATH</code>, and confirm <code>stubhead --version</code>.</li>
+              <li><strong>Activate your SBH1 key:</strong> paste the key from your checkout page or receipt email once on a workstation, or export <code>STUBHEAD_LICENCE</code> in CI/Docker.</li>
+              <li><strong>Verify and run:</strong> check local signature status and execute your first syntax script against a <code>.sav</code> dataset.</li>
+            </ol>
+            <pre class="code-block"><code># Step 1: confirm the binary is installed
+stubhead --version
+
+# Step 2: activate your offline SBH1 key (or set STUBHEAD_LICENCE in CI)
+stubhead licence activate "SBH1.eyJ..."
+
+# Step 3: verify status and run a syntax file
+stubhead licence status
+stubhead run analysis.sps --data survey.sav --xlsx tables.xlsx</code></pre>
+            <p class="doc-note">Site-tier (£4,900 / year) customers can also configure organisation-wide OIDC SSO via <code>PUT /api/sso/config</code> so internal analysts sign into the hosted workbench via <code>/api/sso/login?org=&lt;slug&gt;</code> without sharing manual keys. Need help? See our <a href="/support">support policy</a>.</p>
+          </div>
+          <div class="doc-cta-row">
+            <a class="button button-primary" href="https://github.com/Huckcity/stubhead/releases/latest" rel="noopener">Open GitHub Releases</a>
+            <a class="button button-secondary" href="/">Open browser workbench</a>
+            <a class="button button-quiet" href="/support">Read support policy</a>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/download">Download</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/support">Support</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

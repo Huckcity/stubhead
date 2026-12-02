@@ -7,9 +7,11 @@ SQLite durability), and writes a JSON report when `--json <path>` is passed.
 
 Usage: judge_web.py [--json bench/out/web.json]
 """
+import base64
 import hashlib
 import hmac
 import http.client
+import http.server
 import json
 import os
 import re
@@ -18,9 +20,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE_DIR = ROOT / "site"
@@ -30,6 +38,184 @@ DEFAULT_SIGNING_KEY = Path.home() / ".config" / "stubhead" / "licence-signing.pe
 
 PRO_PRICE_ID = "price_1Uhzr4RCupACf0ZEfIdxmOML"
 TEAM_PRICE_ID = "price_1UhzrARCupACf0ZEkruccuTN"
+SITE_PRICE_ID = "price_1UhzrBRCupACf0ZE8ZKwwEl6"
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _int_b64url(value: int) -> str:
+    length = max(1, (value.bit_length() + 7) // 8)
+    return _b64url(value.to_bytes(length, "big"))
+
+
+class MockOidcIdp:
+    """Real local OIDC Provider serving discovery, RSA JWKS, /authorize, and RS256 /token."""
+
+    def __init__(self, expected_client_id: str, expected_client_secret: str) -> None:
+        self.expected_client_id = expected_client_id
+        self.expected_client_secret = expected_client_secret
+        self.kid = "stubhead-judge-rsa-1"
+        self.primary_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.rogue_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub = self.primary_key.public_key().public_numbers()
+        self.jwk = {
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": self.kid,
+            "n": _int_b64url(pub.n),
+            "e": _int_b64url(pub.e),
+        }
+        self.codes: dict[str, dict] = {}
+        self.next_email = "analyst@acme-research.example"
+        self.next_mode = "valid"  # valid | bad_sig | expired
+        self.server: http.server.ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.port = 0
+
+    @property
+    def issuer(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def sign_id_token(self, claims: dict, use_rogue: bool = False) -> str:
+        key = self.rogue_key if use_rogue else self.primary_key
+        header = {"alg": "RS256", "typ": "JWT", "kid": self.kid}
+        h_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        p_b64 = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+        signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+        sig = key.sign(signing_input, asym_padding.PKCS1v15(), hashes.SHA256())
+        return f"{h_b64}.{p_b64}.{_b64url(sig)}"
+
+    def start(self) -> None:
+        idp = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/.well-known/openid-configuration":
+                    self._send_json(
+                        200,
+                        {
+                            "issuer": idp.issuer,
+                            "authorization_endpoint": f"{idp.issuer}/authorize",
+                            "token_endpoint": f"{idp.issuer}/token",
+                            "jwks_uri": f"{idp.issuer}/jwks.json",
+                            "response_types_supported": ["code"],
+                            "id_token_signing_alg_values_supported": ["RS256"],
+                            "code_challenge_methods_supported": ["S256"],
+                        },
+                    )
+                    return
+                if parsed.path == "/jwks.json":
+                    self._send_json(200, {"keys": [idp.jwk]})
+                    return
+                if parsed.path == "/authorize":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    client_id = (qs.get("client_id") or [""])[0]
+                    redirect_uri = (qs.get("redirect_uri") or [""])[0]
+                    state = (qs.get("state") or [""])[0]
+                    nonce = (qs.get("nonce") or [""])[0]
+                    code_challenge = (qs.get("code_challenge") or [""])[0]
+                    code_challenge_method = (qs.get("code_challenge_method") or [""])[0]
+                    if client_id != idp.expected_client_id or code_challenge_method != "S256" or not code_challenge:
+                        self._send_json(400, {"error": "invalid_request"})
+                        return
+                    code = f"code_{uuid.uuid4().hex}"
+                    idp.codes[code] = {
+                        "client_id": client_id,
+                        "redirect_uri": redirect_uri,
+                        "state": state,
+                        "nonce": nonce,
+                        "code_challenge": code_challenge,
+                        "email": idp.next_email,
+                        "mode": idp.next_mode,
+                    }
+                    sep = "&" if "?" in redirect_uri else "?"
+                    location = f"{redirect_uri}{sep}{urllib.parse.urlencode({'code': code, 'state': state})}"
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/token":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8")
+                form = urllib.parse.parse_qs(raw)
+                grant_type = (form.get("grant_type") or [""])[0]
+                code = (form.get("code") or [""])[0]
+                client_id = (form.get("client_id") or [""])[0]
+                client_secret = (form.get("client_secret") or [""])[0]
+                redirect_uri = (form.get("redirect_uri") or [""])[0]
+                code_verifier = (form.get("code_verifier") or [""])[0]
+
+                entry = idp.codes.pop(code, None)
+                if (
+                    grant_type != "authorization_code"
+                    or entry is None
+                    or client_id != idp.expected_client_id
+                    or client_secret != idp.expected_client_secret
+                    or redirect_uri != entry["redirect_uri"]
+                ):
+                    self._send_json(400, {"error": "invalid_grant"})
+                    return
+
+                computed_challenge = _b64url(hashlib.sha256(code_verifier.encode("ascii")).digest())
+                if computed_challenge != entry["code_challenge"]:
+                    self._send_json(400, {"error": "invalid_grant", "error_description": "PKCE mismatch"})
+                    return
+
+                now = int(time.time())
+                mode = entry["mode"]
+                exp = now - 120 if mode == "expired" else now + 300
+                claims = {
+                    "iss": idp.issuer,
+                    "sub": f"user:{entry['email']}",
+                    "aud": idp.expected_client_id,
+                    "iat": now,
+                    "exp": exp,
+                    "nonce": entry["nonce"],
+                    "email": entry["email"],
+                    "email_verified": True,
+                }
+                id_token = idp.sign_id_token(claims, use_rogue=(mode == "bad_sig"))
+                self._send_json(
+                    200,
+                    {
+                        "access_token": f"at_{uuid.uuid4().hex}",
+                        "token_type": "Bearer",
+                        "expires_in": 300,
+                        "id_token": id_token,
+                    },
+                )
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
 
 
 def free_port() -> int:
@@ -194,12 +380,14 @@ def run_suite(json_out: str | None) -> int:
     sav_bytes = DEMO_SAV.read_bytes()
 
     with tempfile.TemporaryDirectory(prefix="stubhead-web-judge-") as data_dir:
+        email_sink_dir = Path(data_dir) / "email-sink"
         env = dict(os.environ)
         env.update(
             {
                 "PORT": str(port),
                 "STUBHEAD_BIN": stubhead_bin,
                 "STUBHEAD_DATA_DIR": data_dir,
+                "STUBHEAD_EMAIL_SINK_DIR": str(email_sink_dir),
                 "STUBHEAD_STRIPE_WEBHOOK_SECRET": webhook_secret,
                 "STUBHEAD_SIGNING_KEY_PATH": signing_key,
             }
@@ -207,6 +395,17 @@ def run_suite(json_out: str | None) -> int:
         env.pop("FLY_APP_NAME", None)
         env.pop("NODE_ENV", None)
         env.pop("STUBHEAD_STRIPE_CLI_FALLBACK", None)
+        env.pop("STUBHEAD_FASTMAIL_TOKEN", None)
+        env.pop("STUBHEAD_EMAIL_WEBHOOK_URL", None)
+
+        def read_sink_emails() -> list[dict]:
+            if not email_sink_dir.exists():
+                return []
+            files = sorted(email_sink_dir.glob("*.json"))
+            out: list[dict] = []
+            for fp in files:
+                out.append(json.loads(fp.read_text(encoding="utf-8")))
+            return out
 
         srv = ServerHandle(bun, env, port)
         try:
@@ -378,12 +577,55 @@ def run_suite(json_out: str | None) -> int:
                 f"wh={st_wh}/{wh_body.get('outcome')} thanks={st_thanks} key={'yes' if pro_a_key else 'no'}",
             )
 
-            # 5. Duplicate webhook event ID -> idempotent duplicate: true
+            # 5. Duplicate webhook event ID -> idempotent duplicate: true + transactional email checks
+            emails_after_first = read_sink_emails()
+            pro_a_receipt = next((e for e in emails_after_first if e.get("to") == pro_a_email), None)
+            judge.check(
+                "email_receipt_sent_on_checkout_webhook",
+                pro_a_receipt is not None
+                and pro_a_key is not None
+                and pro_a_receipt.get("from") == "support@stubhead.com"
+                and pro_a_receipt.get("replyTo") == "support@stubhead.com"
+                and pro_a_key in (pro_a_receipt.get("text") or "")
+                and pro_a_key in (pro_a_receipt.get("html") or "")
+                and re.search(r"\bVAT\b", pro_a_receipt.get("text") or "", flags=re.IGNORECASE) is None
+                and re.search(r"\bVAT\b", pro_a_receipt.get("html") or "", flags=re.IGNORECASE) is None,
+                f"count={len(emails_after_first)} to={pro_a_receipt.get('to') if pro_a_receipt else None}",
+            )
+
             st_dup, dup_body = post_webhook(pro_a_evt)
             judge.check(
                 "webhook_idempotent_duplicate",
                 st_dup == 200 and dup_body.get("duplicate") is True,
                 f"status={st_dup} body={dup_body}",
+            )
+
+            emails_after_dup = read_sink_emails()
+            judge.check(
+                "email_no_duplicate_on_replayed_webhook",
+                len(emails_after_dup) == len(emails_after_first),
+                f"before={len(emails_after_first)} after={len(emails_after_dup)}",
+            )
+
+            # Resend API (sessionId + auth + unknown session 404)
+            st_rs_api, _, rs_api_body = http_json(
+                port, "POST", "/api/licence/resend", {"sessionId": pro_a_session, "email": pro_a_email}
+            )
+            st_rs_miss, _, _ = http_json(
+                port, "POST", "/api/licence/resend", {"sessionId": "cs_test_doesNotExist123"}
+            )
+            emails_after_resend = read_sink_emails()
+            latest_email = emails_after_resend[-1] if emails_after_resend else {}
+            judge.check(
+                "email_resend_api_dispatches_and_validates",
+                st_rs_api == 200
+                and rs_api_body.get("sent") is True
+                and rs_api_body.get("transport") == "sink"
+                and st_rs_miss == 404
+                and len(emails_after_resend) == len(emails_after_dup) + 1
+                and pro_a_key is not None
+                and pro_a_key in (latest_email.get("text") or ""),
+                f"resend={st_rs_api} miss={st_rs_miss} emails={len(emails_after_resend)}",
             )
 
             # 6. Restart server on same temp STUBHEAD_DATA_DIR -> /resend returns exact same key
@@ -881,10 +1123,247 @@ def run_suite(json_out: str | None) -> int:
                 st_lm == 400 and "livemode" in str(lm_body.get("error", "")).lower(),
                 f"status={st_lm} body={lm_body}",
             )
+
+            # 22. M4 Distribution, Download & Support pages + navigation cross-links
+            st_dl, _, dl_raw = http_req(port, "GET", "/download")
+            dl_html = dl_raw.decode("utf-8", errors="replace")
+            dl_tokens = [
+                "https://github.com/Huckcity/stubhead/releases/latest",
+                "Linux",
+                "musl",
+                "AppImage",
+                "macOS",
+                ".dmg",
+                "Windows",
+                ".msi",
+                "stubhead.stubhead-sps",
+                ".vsix",
+                "plugins/python",
+                "stubhead licence activate",
+                "stubhead licence status",
+            ]
+            judge.check(
+                "download_page_releases_plugins_and_activation",
+                st_dl == 200 and all(tok in dl_html for tok in dl_tokens),
+                f"status={st_dl} missing={[t for t in dl_tokens if t not in dl_html]}",
+            )
+
+            st_sup, _, sup_raw = http_req(port, "GET", "/support")
+            sup_html = sup_raw.decode("utf-8", errors="replace")
+            sup_lower = sup_html.lower()
+            sup_ok = (
+                st_sup == 200
+                and "ALGD LTD" in sup_html
+                and "NI744090" in sup_html
+                and "support@stubhead.com" in sup_html
+                and "billing.stripe.com" in sup_html
+                and "github.com/Huckcity/stubhead/issues" in sup_html
+                and "sla-free" in sup_lower
+                and "security" in sup_lower
+                and re.search(r"\bVAT\b", sup_html, flags=re.IGNORECASE) is None
+            )
+            judge.check(
+                "support_page_sla_free_policy_and_legal_entity",
+                sup_ok,
+                f"status={st_sup}",
+            )
+
+            nav_pages = ["/", "/compare", "/migrate", "/download", "/support", "/terms", "/privacy", "/refunds"]
+            nav_missing: list[str] = []
+            for p in nav_pages:
+                st_p, _, raw_p = http_req(port, "GET", p)
+                html_p = raw_p.decode("utf-8", errors="replace")
+                if st_p != 200 or 'href="/download"' not in html_p or 'href="/support"' not in html_p:
+                    nav_missing.append(f"{p}:{st_p}")
+            judge.check(
+                "navigation_links_download_and_support",
+                len(nav_missing) == 0,
+                "all pages link /download and /support" if not nav_missing else f"missing={nav_missing}",
+            )
+
+            # 23. Site-tier OIDC SSO (PKCE S256 + RS256 JWKS + domain/state/sig/exp enforcement)
+            sso_client_id = "stubhead-site-client"
+            sso_client_secret = f"secret_oidc_{uuid.uuid4().hex}"
+            idp = MockOidcIdp(sso_client_id, sso_client_secret)
+            idp.start()
+            try:
+                # Fresh active Pro & Team licences to confirm 403 on /api/sso/config
+                pro_sso_session = f"cs_test_proSso{uuid.uuid4().hex[:10]}"
+                team_sso_session = f"cs_test_teamSso{uuid.uuid4().hex[:10]}"
+                site_session = f"cs_test_site{uuid.uuid4().hex[:12]}"
+                site_customer = f"cus_site_{uuid.uuid4().hex[:8]}"
+                site_sub = f"sub_site_{uuid.uuid4().hex[:8]}"
+                for sid, price_id, mail in [
+                    (pro_sso_session, PRO_PRICE_ID, "pro-sso@example.org"),
+                    (team_sso_session, TEAM_PRICE_ID, "team-sso@example.org"),
+                    (site_session, SITE_PRICE_ID, "admin@acme-research.example"),
+                ]:
+                    post_webhook(
+                        {
+                            "id": f"evt_{sid}",
+                            "type": "checkout.session.completed",
+                            "data": {
+                                "object": {
+                                    "id": sid,
+                                    "payment_status": "paid",
+                                    "customer": site_customer if sid == site_session else f"cus_{sid[-8:]}",
+                                    "subscription": site_sub if sid == site_session else f"sub_{sid[-8:]}",
+                                    "customer_details": {"email": mail},
+                                    "line_items": {"data": [{"quantity": 1, "price": {"id": price_id}}]},
+                                }
+                            },
+                        }
+                    )
+                _, _, pro_sso_html = http_req(port, "GET", f"/thanks?session_id={pro_sso_session}")
+                _, _, team_sso_html = http_req(port, "GET", f"/thanks?session_id={team_sso_session}")
+                _, _, site_html = http_req(port, "GET", f"/thanks?session_id={site_session}")
+                pro_sso_key = extract_key_from_html(pro_sso_html.decode("utf-8", errors="replace")) or ""
+                team_sso_key = extract_key_from_html(team_sso_html.decode("utf-8", errors="replace")) or ""
+                site_key = extract_key_from_html(site_html.decode("utf-8", errors="replace")) or ""
+
+                sso_payload = {
+                    "slug": "acme",
+                    "issuer": idp.issuer,
+                    "clientId": sso_client_id,
+                    "clientSecret": sso_client_secret,
+                    "allowedDomain": "acme-research.example",
+                    "enabled": True,
+                }
+                st_unauth_sso, _, _ = http_json(port, "GET", "/api/sso/config")
+                st_pro_put, _, _ = http_json(
+                    port, "PUT", "/api/sso/config", sso_payload, headers={"Authorization": f"Bearer {pro_sso_key}"}
+                )
+                st_team_put, _, _ = http_json(
+                    port, "PUT", "/api/sso/config", sso_payload, headers={"Authorization": f"Bearer {team_sso_key}"}
+                )
+                st_pro_get, _, _ = http_json(
+                    port, "GET", "/api/sso/config", headers={"Authorization": f"Bearer {pro_sso_key}"}
+                )
+                judge.check(
+                    "sso_config_rejects_pro_and_team_403",
+                    st_unauth_sso == 401 and st_pro_put == 403 and st_team_put == 403 and st_pro_get == 403,
+                    f"unauth={st_unauth_sso} pro_put={st_pro_put} team_put={st_team_put} pro_get={st_pro_get}",
+                )
+
+                hdr_site = {"Authorization": f"Bearer {site_key}"}
+                st_site_put, _, site_put_body = http_json(port, "PUT", "/api/sso/config", sso_payload, headers=hdr_site)
+                st_site_get, _, site_get_body = http_json(port, "GET", "/api/sso/config", headers=hdr_site)
+                judge.check(
+                    "sso_config_put_and_get_masks_secret",
+                    st_site_put == 200
+                    and st_site_get == 200
+                    and site_get_body.get("configured") is True
+                    and site_get_body.get("slug") == "acme"
+                    and site_get_body.get("issuer") == idp.issuer
+                    and site_get_body.get("clientId") == sso_client_id
+                    and site_get_body.get("allowedDomain") == "acme-research.example"
+                    and site_get_body.get("enabled") is True
+                    and sso_client_secret not in json.dumps(site_put_body)
+                    and sso_client_secret not in json.dumps(site_get_body),
+                    f"put={st_site_put} get={st_site_get} secret_leaked={sso_client_secret in json.dumps(site_get_body)}",
+                )
+
+                def drive_sso_login(email: str, mode: str = "valid") -> tuple[int, dict[str, str], bytes, str]:
+                    idp.next_email = email
+                    idp.next_mode = mode
+                    st_login, login_hdrs, _ = http_req(port, "GET", "/api/sso/login?org=acme")
+                    assert st_login == 302, f"expected 302 from /api/sso/login, got {st_login}"
+                    auth_loc = login_hdrs.get("location", "")
+                    auth_parsed = urllib.parse.urlparse(auth_loc)
+                    assert auth_parsed.port == idp.port and auth_parsed.path == "/authorize"
+                    # Hit mock IdP /authorize -> 302 back to Stubhead /api/sso/callback
+                    idp_conn = http.client.HTTPConnection("127.0.0.1", idp.port, timeout=10.0)
+                    try:
+                        idp_conn.request("GET", f"{auth_parsed.path}?{auth_parsed.query}")
+                        idp_resp = idp_conn.getresponse()
+                        idp_resp.read()
+                        cb_loc = idp_resp.getheader("Location") or ""
+                    finally:
+                        idp_conn.close()
+                    cb_parsed = urllib.parse.urlparse(cb_loc)
+                    cb_path = f"{cb_parsed.path}?{cb_parsed.query}"
+                    st_cb, cb_hdrs, cb_raw = http_req(port, "GET", cb_path)
+                    return st_cb, cb_hdrs, cb_raw, cb_path
+
+                # Full happy path + cookie -> /api/me + /api/run on uploaded .sav + seat reuse on second login
+                st_cb1, cb1_hdrs, _, cb1_path = drive_sso_login("analyst@acme-research.example", "valid")
+                sso_cookie_hdr = cb1_hdrs.get("set-cookie", "")
+                sso_cookie = sso_cookie_hdr.split(";")[0]
+                st_sso_me, _, sso_me = http_json(port, "GET", "/api/me", headers={"Cookie": sso_cookie})
+                st_sso_run, _, sso_run = http_json(
+                    port,
+                    "POST",
+                    "/api/run",
+                    {"datasetId": uploaded_id, "syntax": "DESCRIPTIVES VARIABLES=age income."},
+                    headers={"Cookie": sso_cookie},
+                )
+                # Second SSO login for same user should reuse the active seat key
+                st_cb2, cb2_hdrs, _, _ = drive_sso_login("analyst@acme-research.example", "valid")
+                sso_cookie2 = cb2_hdrs.get("set-cookie", "").split(";")[0]
+                judge.check(
+                    "sso_pkce_login_and_callback_issues_cookie_and_runs_sav",
+                    st_cb1 == 302
+                    and cb1_hdrs.get("location") == "/"
+                    and "sh_licence=" in sso_cookie_hdr
+                    and "HttpOnly" in sso_cookie_hdr
+                    and st_sso_me == 200
+                    and sso_me.get("authenticated") is True
+                    and sso_me.get("email") == "analyst@acme-research.example"
+                    and sso_me.get("tier") == "site"
+                    and sso_me.get("isSeat") is True
+                    and st_sso_run == 200
+                    and sso_run.get("exitCode") == 0
+                    and "Descriptive Statistics" in (sso_run.get("csv") or "")
+                    and st_cb2 == 302
+                    and sso_cookie2 == sso_cookie,
+                    f"cb1={st_cb1} me={sso_me.get('email')}/{sso_me.get('tier')} run={st_sso_run}/{sso_run.get('exitCode')} reused={sso_cookie2 == sso_cookie}",
+                )
+
+                # Replayed state -> 400
+                st_replay, _, replay_raw = http_req(port, "GET", cb1_path)
+                judge.check(
+                    "sso_rejects_replayed_state_400",
+                    st_replay == 400 and b"INVALID_SSO_STATE" in replay_raw,
+                    f"status={st_replay}",
+                )
+
+                # Wrong email domain -> 403 and no cookie
+                st_bad_dom, bad_dom_hdrs, bad_dom_raw, _ = drive_sso_login("intruder@other-company.example", "valid")
+                judge.check(
+                    "sso_rejects_wrong_email_domain_403",
+                    st_bad_dom == 403
+                    and b"DOMAIN_NOT_ALLOWED" in bad_dom_raw
+                    and "sh_licence=" not in bad_dom_hdrs.get("set-cookie", ""),
+                    f"status={st_bad_dom}",
+                )
+
+                # Bad RS256 signature and expired ID token -> 401 and no cookie
+                st_bad_sig, bad_sig_hdrs, bad_sig_raw, _ = drive_sso_login("analyst@acme-research.example", "bad_sig")
+                st_exp_tok, exp_tok_hdrs, exp_tok_raw, _ = drive_sso_login("analyst@acme-research.example", "expired")
+                judge.check(
+                    "sso_rejects_bad_signature_and_expired_token_401",
+                    st_bad_sig == 401
+                    and b"INVALID_ID_TOKEN_SIGNATURE" in bad_sig_raw
+                    and "sh_licence=" not in bad_sig_hdrs.get("set-cookie", "")
+                    and st_exp_tok == 401
+                    and b"ID_TOKEN_EXPIRED" in exp_tok_raw
+                    and "sh_licence=" not in exp_tok_hdrs.get("set-cookie", ""),
+                    f"bad_sig={st_bad_sig} expired={st_exp_tok}",
+                )
+            finally:
+                idp.stop()
+
+            # Revoked Pro A licence must also be refused by POST /api/licence/resend (403)
+            st_rs_rev, _, _ = http_json(port, "POST", "/api/licence/resend", {"sessionId": pro_a_session})
+            judge.check(
+                "email_resend_rejects_revoked_licence_403",
+                st_rs_rev == 403,
+                f"status={st_rs_rev}",
+            )
         finally:
             srv.stop()
 
-    # 22. Live-mode guard: live buy.stripe.com URLs without ALLOW_LIVE=1 must refuse to start (exit non-zero)
+    # 24. Live-mode guard: live buy.stripe.com URLs without ALLOW_LIVE=1 must refuse to start (exit non-zero)
     with tempfile.TemporaryDirectory(prefix="stubhead-live-guard-") as live_dir:
         live_env = dict(os.environ)
         live_env.update(
@@ -923,7 +1402,7 @@ def run_suite(json_out: str | None) -> int:
             f"rc={live_proc.returncode}",
         )
 
-    # 23. Python SDK smoke check (plugins/python/tests)
+    # 25. Python SDK smoke check (plugins/python/tests)
     py_env = dict(os.environ)
     py_env["STUBHEAD_BIN"] = stubhead_bin
     existing_pypath = py_env.get("PYTHONPATH", "")
@@ -943,6 +1422,20 @@ def run_suite(json_out: str | None) -> int:
         "python_sdk_unittest_suite",
         py_proc.returncode == 0 and py_ran is not None and int(py_ran.group(1)) >= 1,
         f"rc={py_proc.returncode} {py_ran.group(0) if py_ran else 'no-summary'}",
+    )
+
+    # 26. Frontend app.ts builds cleanly with bun
+    build_proc = subprocess.run(
+        [bun, "build", "--no-bundle", "--target=browser", str(SITE_DIR / "public" / "app.ts")],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    judge.check(
+        "frontend_app_ts_bun_build",
+        build_proc.returncode == 0 and len(build_proc.stdout) > 0,
+        f"rc={build_proc.returncode}",
     )
 
     passed = sum(1 for c in judge.checks if c["passed"])

@@ -37,6 +37,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import numpy as np
+from scipy import stats
 
 BENCH = Path(__file__).resolve().parents[1]
 REPO = BENCH.parent
@@ -372,6 +373,96 @@ def build_fixtures() -> tuple[dict, dict]:
         "series": [{"name": "Lone", "categories": [], "x": [3.5], "y": [-2.25]}],
     }
 
+    # 8. Multi-group Boxplot with negative values and Tukey 1.5x IQR outliers.
+    bp_raw = {
+        "Control": np.concatenate([rng.normal(-5.0, 6.0, 50), np.array([-32.5, 24.0])]),
+        "Treatment A": np.concatenate([rng.normal(12.0, 5.0, 50), np.array([34.5])]),
+        "Treatment B": rng.normal(22.0, 4.5, 50),
+    }
+    bp_series = []
+    bp_truth = []
+    bp_rows = []
+    for gname, arr in bp_raw.items():
+        q1, med, q3 = [float(v) for v in np.percentile(arr, [25, 50, 75])]
+        iqr = q3 - q1
+        lo_fence = q1 - 1.5 * iqr
+        hi_fence = q3 + 1.5 * iqr
+        inliers = arr[(arr >= lo_fence) & (arr <= hi_fence)]
+        outliers = [round(float(v), 4) for v in np.sort(arr[(arr < lo_fence) | (arr > hi_fence)])]
+        w_lo = round(float(np.min(inliers)), 4)
+        w_hi = round(float(np.max(inliers)), 4)
+        q1_r, med_r, q3_r = round(q1, 4), round(med, 4), round(q3, 4)
+        bp_series.append({
+            "name": gname,
+            "categories": [],
+            "x": outliers,
+            "y": [w_lo, q1_r, med_r, q3_r, w_hi],
+        })
+        bp_truth.append((gname, w_lo, q1_r, med_r, q3_r, w_hi, outliers))
+        bp_rows.append([
+            {"text": gname},
+            {"num": w_lo, "decimals": 2},
+            {"num": q1_r, "decimals": 2},
+            {"num": med_r, "decimals": 2},
+            {"num": q3_r, "decimals": 2},
+            {"num": w_hi, "decimals": 2},
+        ])
+    boxplot_table = {
+        "type": "table",
+        "title": "Boxplot Five-Number Summary",
+        "columns": ["Group", "Min Whisker", "Q1", "Median", "Q3", "Max Whisker"],
+        "rows": bp_rows,
+        "footnotes": ["Tukey 1.5x IQR whisker bounds."],
+    }
+    boxplot_chart = {
+        "type": "chart",
+        "kind": "boxplot",
+        "title": "Outcome Distribution by Group",
+        "subtitle": "Includes negative control values and Tukey outliers",
+        "x_label": "Group",
+        "y_label": "Outcome Score",
+        "series": bp_series,
+    }
+
+    # 9. Normal Q-Q Plot computed with scipy.stats.norm.ppf (2 series for legend + dual ref lines).
+    qq_n = 24
+    qq_probs = (np.arange(1, qq_n + 1) - 0.5) / qq_n
+    qq_theo = [round(float(v), 4) for v in stats.norm.ppf(qq_probs)]
+    qq_obs1 = [round(float(v), 4) for v in np.sort(rng.normal(50.0, 8.0, qq_n))]
+    qq_obs2 = [round(float(v), 4) for v in np.sort(rng.normal(62.0, 10.0, qq_n))]
+    qq_table = {
+        "type": "table",
+        "title": "Normal Q-Q Summary",
+        "columns": ["Series", "N", "Mean", "SD"],
+        "rows": [
+            [
+                {"text": "Cohort 1"},
+                {"num": qq_n, "decimals": 0},
+                {"num": float(np.mean(qq_obs1)), "decimals": 2},
+                {"num": float(np.std(qq_obs1, ddof=1)), "decimals": 2},
+            ],
+            [
+                {"text": "Cohort 2"},
+                {"num": qq_n, "decimals": 0},
+                {"num": float(np.mean(qq_obs2)), "decimals": 2},
+                {"num": float(np.std(qq_obs2, ddof=1)), "decimals": 2},
+            ],
+        ],
+        "footnotes": ["Theoretical quantiles from scipy.stats.norm.ppf."],
+    }
+    qq_chart = {
+        "type": "chart",
+        "kind": "qq_plot",
+        "title": "Normal Q-Q Plot of Cohort Scores",
+        "subtitle": "Dashed reference lines through Q1 and Q3",
+        "x_label": "Theoretical Quantiles",
+        "y_label": "Observed Scores",
+        "series": [
+            {"name": "Cohort 1", "categories": [], "x": qq_theo, "y": qq_obs1},
+            {"name": "Cohort 2", "categories": [], "x": qq_theo, "y": qq_obs2},
+        ],
+    }
+
     spec = {
         "items": [
             {"type": "heading", "label": "Charts Verification Report", "command": "GRAPH", "level": 1},
@@ -387,6 +478,10 @@ def build_fixtures() -> tuple[dict, dict]:
             scatter_chart,
             empty_chart,
             single_chart,
+            boxplot_table,
+            boxplot_chart,
+            qq_table,
+            qq_chart,
         ]
     }
     truth = {
@@ -396,6 +491,8 @@ def build_fixtures() -> tuple[dict, dict]:
         "line": (months, [("Cohort A", line_a), ("Cohort B", line_b)]),
         "histogram": (hist_labels, hist_mids, hist_counts_f),
         "scatter": [("Control", sx1, sy1), ("Treatment", sx2, sy2)],
+        "boxplot": bp_truth,
+        "qq_plot": [("Cohort 1", qq_theo, qq_obs1), ("Cohort 2", qq_theo, qq_obs2)],
     }
     return spec, truth
 
@@ -421,7 +518,7 @@ def check_viewbox_bounds(root: ET.Element, label: str) -> None:
     for el in root.iter():
         tag = local(el.tag)
         cls = el.get("class", "")
-        if tag == "rect" and "sh-bar" in cls:
+        if tag == "rect" and ("sh-bar" in cls or "sh-boxplot-box" in cls):
             x = float(el.get("x", "0"))
             y = float(el.get("y", "0"))
             w = float(el.get("width", "0"))
@@ -434,6 +531,15 @@ def check_viewbox_bounds(root: ET.Element, label: str) -> None:
             r = float(el.get("r", "0"))
             if not (vx - eps <= cx - r and cx + r <= x_max + eps and vy - eps <= cy - r and cy + r <= y_max + eps):
                 bad.append(f"circle({cx},{cy},r={r}) outside ({vx},{vy},{vw},{vh})")
+        elif tag == "line" and any(
+            k in cls for k in ("sh-boxplot-whisker", "sh-boxplot-cap", "sh-boxplot-median", "sh-qq-refline")
+        ):
+            for px, py in [
+                (float(el.get("x1", "0")), float(el.get("y1", "0"))),
+                (float(el.get("x2", "0")), float(el.get("y2", "0"))),
+            ]:
+                if not (vx - eps <= px <= x_max + eps and vy - eps <= py <= y_max + eps):
+                    bad.append(f"line({px},{py}) outside ({vx},{vy},{vw},{vh})")
         elif tag == "polyline":
             for pair in (el.get("points") or "").split():
                 px, py = [float(v) for v in pair.split(",")]
@@ -692,6 +798,139 @@ def verify_scatter(
     check("scatter: screen cy is strictly inverted-monotonic with data y", mono_y)
 
 
+def verify_boxplot(
+    root: ET.Element,
+    groups: list[tuple[str, float, float, float, float, float, list[float]]],
+) -> None:
+    check("boxplot: data-chart-kind is boxplot", root.get("data-chart-kind") == "boxplot")
+    box_groups = [
+        el for el in root.iter()
+        if local(el.tag) == "g" and "sh-boxplot-group" in el.get("class", "")
+    ]
+    check("boxplot: group count matches fixture groups", len(box_groups) == len(groups), f"got={len(box_groups)}")
+    if len(box_groups) != len(groups):
+        return
+
+    data_ok = True
+    data_detail = ""
+    geom_ok = True
+    geom_detail = ""
+    tooltip_ok = True
+    outlier_ok = True
+    outlier_detail = ""
+
+    for el, (gname, w_lo, q1, med, q3, w_hi, outliers) in zip(box_groups, groups):
+        got_g = el.get("data-group")
+        got_min = float(el.get("data-min", "nan"))
+        got_q1 = float(el.get("data-q1", "nan"))
+        got_med = float(el.get("data-median", "nan"))
+        got_q3 = float(el.get("data-q3", "nan"))
+        got_max = float(el.get("data-max", "nan"))
+        if (
+            got_g != gname
+            or abs(got_min - w_lo) > 1e-6
+            or abs(got_q1 - q1) > 1e-6
+            or abs(got_med - med) > 1e-6
+            or abs(got_q3 - q3) > 1e-6
+            or abs(got_max - w_hi) > 1e-6
+        ):
+            data_ok = False
+            data_detail = f"{gname}: got ({got_min},{got_q1},{got_med},{got_q3},{got_max}) != ({w_lo},{q1},{med},{q3},{w_hi})"
+
+        if not any(local(c.tag) == "title" and (c.text or "").strip() for c in el):
+            tooltip_ok = False
+
+        box_rect = next((c for c in el if local(c.tag) == "rect" and "sh-boxplot-box" in c.get("class", "")), None)
+        med_line = next((c for c in el if local(c.tag) == "line" and "sh-boxplot-median" in c.get("class", "")), None)
+        hi_cap = next((c for c in el if local(c.tag) == "line" and "sh-boxplot-cap-hi" in c.get("class", "")), None)
+        lo_cap = next((c for c in el if local(c.tag) == "line" and "sh-boxplot-cap-lo" in c.get("class", "")), None)
+        if box_rect is None or med_line is None or hi_cap is None or lo_cap is None:
+            geom_ok = False
+            geom_detail = f"{gname}: missing box/median/whisker elements"
+        else:
+            box_top = float(box_rect.get("y", "0"))
+            box_bot = box_top + float(box_rect.get("height", "0"))
+            med_y = float(med_line.get("y1", "0"))
+            hi_y = float(hi_cap.get("y1", "0"))
+            lo_y = float(lo_cap.get("y1", "0"))
+            # In SVG coordinates (y increases downward): hi_y <= box_top < med_y < box_bot <= lo_y.
+            if not (hi_y <= box_top + 0.1 and box_top < med_y < box_bot and box_bot <= lo_y + 0.1):
+                geom_ok = False
+                geom_detail = f"{gname}: hi={hi_y} top={box_top} med={med_y} bot={box_bot} lo={lo_y}"
+
+        out_circles = [
+            c for c in el
+            if local(c.tag) == "circle" and "sh-boxplot-outlier" in c.get("class", "")
+        ]
+        if len(out_circles) != len(outliers):
+            outlier_ok = False
+            outlier_detail = f"{gname}: got {len(out_circles)} outliers != {len(outliers)}"
+        else:
+            for oc, want_ov in zip(out_circles, outliers):
+                got_ov = float(oc.get("data-outlier", "nan"))
+                if oc.get("data-group") != gname or abs(got_ov - want_ov) > 1e-6:
+                    outlier_ok = False
+                    outlier_detail = f"{gname}: outlier {got_ov} != {want_ov}"
+
+    check("boxplot: group data-min/q1/median/q3/max match numpy truth within 1e-6", data_ok, data_detail)
+    check("boxplot: Q3 box edge above median above Q1, whiskers outside box", geom_ok, geom_detail)
+    check("boxplot: outlier circles and data-outlier attributes match within 1e-6", outlier_ok, outlier_detail)
+    check("boxplot: every box group carries an accessible <title> tooltip", tooltip_ok)
+
+
+def verify_qq_plot(
+    root: ET.Element,
+    series_list: list[tuple[str, list[float], list[float]]],
+) -> None:
+    check("qq_plot: data-chart-kind is qq_plot", root.get("data-chart-kind") == "qq_plot")
+    pts = [el for el in root.iter() if local(el.tag) == "circle" and "sh-qq-point" in el.get("class", "")]
+    reflines = [el for el in root.iter() if local(el.tag) == "line" and "sh-qq-refline" in el.get("class", "")]
+    legend = [el for el in root.iter() if "sh-legend" in el.get("class", "")]
+
+    expected_n = sum(len(xs) for _, xs, _ in series_list)
+    check("qq_plot: point count matches all series quantiles", len(pts) == expected_n, f"got={len(pts)} want={expected_n}")
+    check("qq_plot: dashed reference line rendered for every series", len(reflines) == len(series_list) and all(bool(rl.get("stroke-dasharray")) for rl in reflines), f"lines={len(reflines)}")
+    check("qq_plot: legend rendered for multi-series Q-Q plot", bool(legend))
+
+    expected_rows = [
+        (sname, xv, yv)
+        for sname, xs, ys in series_list
+        for xv, yv in zip(xs, ys)
+    ]
+    data_ok = len(pts) == len(expected_rows)
+    data_detail = ""
+    per_series: dict[str, list[tuple[float, float, float, float]]] = {}
+    for el, (sname, wx, wy) in zip(pts, expected_rows):
+        gs = el.get("data-series")
+        gx = float(el.get("data-x", "nan"))
+        gy = float(el.get("data-y", "nan"))
+        cx = float(el.get("cx", "0"))
+        cy = float(el.get("cy", "0"))
+        if gs != sname or abs(gx - wx) > 1e-6 or abs(gy - wy) > 1e-6:
+            data_ok = False
+            data_detail = f"got ({gs!r}, {gx}, {gy}) != ({sname!r}, {wx}, {wy})"
+        per_series.setdefault(sname, []).append((wx, wy, cx, cy))
+    check("qq_plot: every point data-series/data-x/data-y matches scipy.stats.norm.ppf within 1e-6", data_ok, data_detail)
+
+    mono_ok = True
+    for sname, rows in per_series.items():
+        by_x = sorted(rows, key=lambda t: t[0])
+        if not all(by_x[i][2] < by_x[i + 1][2] for i in range(len(by_x) - 1) if by_x[i + 1][0] - by_x[i][0] > 1e-6):
+            mono_ok = False
+        if not all(by_x[i][3] >= by_x[i + 1][3] - 0.1 for i in range(len(by_x) - 1) if by_x[i + 1][1] - by_x[i][1] > 1e-6):
+            mono_ok = False
+    check("qq_plot: sorted points advance left-to-right and bottom-to-top", mono_ok)
+
+    # Reference lines should have positive slope (upward left-to-right -> y2 < y1 in SVG coords).
+    ref_ok = bool(reflines) and all(
+        float(rl.get("x2", "0")) > float(rl.get("x1", "0"))
+        and float(rl.get("y2", "0")) < float(rl.get("y1", "0"))
+        and float(rl.get("data-slope", "0")) > 0.0
+        for rl in reflines
+    )
+    check("qq_plot: dashed reference lines slope positively upward inside plot", ref_ok)
+
+
 # ---------------------------------------------------------------------------
 # Headless Chrome rendering verification
 
@@ -881,6 +1120,16 @@ def check_xlsx_charts(spec: dict, spec_path: Path, tmp: Path) -> None:
     data_items = [i for i in spec["items"] if i["type"] in ("table", "chart")]
     sheets_ok = len(wb.sheetnames) == len(data_items)
     detail = ""
+    kind_labels = {
+        "bar": "Bar",
+        "line": "Line",
+        "histogram": "Histogram",
+        "scatter": "Scatter",
+        "boxplot": "Boxplot",
+        "qq_plot": "Q-Q Plot",
+    }
+    bp_sheet_ok = False
+    qq_sheet_ok = False
     for item, sheet_name in zip(data_items, wb.sheetnames):
         if item["type"] != "chart":
             continue
@@ -896,7 +1145,7 @@ def check_xlsx_charts(spec: dict, spec_path: Path, tmp: Path) -> None:
             for cell in row
             if cell.value is not None
         ]
-        kind_tag = f"Chart kind: {item['kind'].capitalize()}"
+        kind_tag = f"Chart kind: {kind_labels[item['kind']]}"
         if kind_tag not in all_vals:
             sheets_ok = False
             detail = f"{sheet_name}: missing {kind_tag!r}"
@@ -908,7 +1157,16 @@ def check_xlsx_charts(spec: dict, spec_path: Path, tmp: Path) -> None:
                     sheets_ok = False
                     detail = f"{sheet_name}: missing numeric value {yv}"
                     break
+        headers = [ws.cell(row=2, column=c).value for c in range(1, ws.max_column + 1)]
+        if item["kind"] == "boxplot":
+            bp_sheet_ok = headers == ["Group", "Min Whisker", "Q1", "Median", "Q3", "Max Whisker", "Outliers"]
+        elif item["kind"] == "qq_plot":
+            qq_sheet_ok = (
+                "Theoretical Quantile" in headers and "Observed Value" in headers
+            )
     check("xlsx: chart data sheets contain titles, chart kinds, and exact numeric values", sheets_ok, detail)
+    check("xlsx: boxplot sheet exports tidy five-number summary and outliers columns", bp_sheet_ok)
+    check("xlsx: Q-Q plot sheet exports Theoretical Quantile and Observed Value columns", qq_sheet_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -1001,6 +1259,14 @@ def main(argv: list[str]) -> int:
             if r6 is not None:
                 pts = [el for el in r6.iter() if local(el.tag) == "circle" and "sh-scatter-point" in el.get("class", "")]
                 check("edge[single]: renders exact single scatter point", len(pts) == 1)
+
+            r7 = check_svg_basics(svg_dir / "chart_7.svg", "boxplot-multi")
+            if r7 is not None:
+                verify_boxplot(r7, truth["boxplot"])
+
+            r8 = check_svg_basics(svg_dir / "chart_8.svg", "qq-plot-multi")
+            if r8 is not None:
+                verify_qq_plot(r8, truth["qq_plot"])
 
         # 2. Render standalone HTML and verify escaping + headless Chrome screenshots.
         html_path = tmp / "report.html"

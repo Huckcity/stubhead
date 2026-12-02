@@ -5,6 +5,7 @@
 //!   spvcli read-spv   <in.spv>    <out.json>
 //!   spvcli write-xlsx <spec.json> <out.xlsx>
 //!   spvcli write-html <spec.json> <out.html>
+//!   spvcli write-pdf  <spec.json> <out.pdf>
 //!   spvcli svg        <spec.json> <out_dir>
 //!
 //! The JSON spec is the exchange shape: headings, text, tables (with numeric
@@ -263,7 +264,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: spvcli write-spv|read-spv|write-xlsx|write-html|svg <in> <out>";
+    let usage = "usage: spvcli write-spv|read-spv|write-xlsx|write-html|write-pdf|svg <in> <out>";
     let Some(command) = args.first() else {
         return Err(usage.to_string());
     };
@@ -289,6 +290,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let spec: Spec = read_json(input)?;
             let doc: Document = spec.into();
             write_bytes(output, stubhead_output::document_to_html(&doc).as_bytes())
+        }
+        "write-pdf" => {
+            let spec: Spec = read_json(input)?;
+            let doc: Document = spec.into();
+            stubhead_output::write_pdf_file(output, &doc).map_err(|e| e.to_string())
         }
         "svg" | "charts" => {
             let spec: Spec = read_json(input)?;

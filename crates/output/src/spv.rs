@@ -536,6 +536,8 @@ fn read_chart(node: &XmlNode, archive: &ZipArchive) -> Result<Option<Chart>> {
         Some("line") => ChartKind::Line,
         Some("histogram") => ChartKind::Histogram,
         Some("scatter") => ChartKind::Scatter,
+        Some("boxplot") => ChartKind::Boxplot,
+        Some("qq_plot") => ChartKind::QqPlot,
         other => {
             return Err(Error::format(
                 0,
@@ -804,18 +806,45 @@ mod tests {
             x: vec![1.0, 2.0],
             y: vec![10.0, 20.0],
         });
+        let boxplot = Chart::new(ChartKind::Boxplot, "Spread", "Group", "Value")
+            .with_series(ChartSeries {
+                name: "Control".into(),
+                categories: vec![],
+                x: vec![-5.0, 42.5],
+                y: vec![1.0, 8.0, 14.0, 21.0, 30.0],
+            })
+            .with_series(ChartSeries {
+                name: "Treatment".into(),
+                categories: vec![],
+                x: vec![],
+                y: vec![3.0, 11.0, 17.5, 25.0, 34.0],
+            });
+        let qq = Chart::new(
+            ChartKind::QqPlot,
+            "Normal Q-Q",
+            "Theoretical Quantiles",
+            "Observed Values",
+        )
+        .with_series(ChartSeries {
+            name: "Residuals".into(),
+            categories: vec![],
+            x: vec![-1.28, -0.52, 0.0, 0.52, 1.28],
+            y: vec![-2.1, -0.8, 0.1, 0.9, 2.3],
+        });
 
         let doc = Document::new()
             .with(DocItem::heading(1, "Charts"))
             .with(DocItem::Chart(bar.clone()))
             .with(DocItem::Chart(scatter.clone()))
             .with(DocItem::Chart(hist.clone()))
-            .with(DocItem::Chart(line.clone()));
+            .with(DocItem::Chart(line.clone()))
+            .with(DocItem::Chart(boxplot.clone()))
+            .with(DocItem::Chart(qq.clone()));
 
         let bytes = write_spv(&doc).unwrap();
         let archive = ZipArchive::read(&bytes).unwrap();
         assert!(archive.contains("0000000001_chart.xml"));
-        assert!(archive.contains("0000000004_chart.xml"));
+        assert!(archive.contains("0000000006_chart.xml"));
         let chart_xml = std::str::from_utf8(archive.get("0000000001_chart.xml").unwrap()).unwrap();
         assert!(chart_xml.contains("<svgPayload><svg "));
 

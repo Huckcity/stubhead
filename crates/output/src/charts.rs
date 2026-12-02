@@ -1,10 +1,11 @@
 //! Publication-grade SVG chart renderer for the core [`Chart`] IR.
 //!
-//! Renders all four [`ChartKind`] variants (`Bar`, `Line`, `Histogram`,
-//! `Scatter`) into standalone, XML-valid, accessible SVG strings styled with
-//! Stubhead's editorial warm-paper palette.  Every plotted data element carries
-//! `data-*` attributes and `<title>` tooltips so downstream tools and judges
-//! can inspect or verify values directly against source tables.
+//! Renders all six [`ChartKind`] variants (`Bar`, `Line`, `Histogram`,
+//! `Scatter`, `Boxplot`, `QqPlot`) into standalone, XML-valid, accessible SVG
+//! strings styled with Stubhead's editorial warm-paper palette.  Every plotted
+//! data element carries `data-*` attributes and `<title>` tooltips so
+//! downstream tools and judges can inspect or verify values directly against
+//! source tables.
 
 use std::fmt::Write as _;
 
@@ -33,6 +34,21 @@ const PALETTE: &[&str] = &[
     "#9b2c2c", // brick crimson
     "#2c7a7b", // pine cyan
 ];
+
+pub(crate) const PALETTE_RGB: &[(f64, f64, f64)] = &[
+    (0.122, 0.306, 0.373), // #1f4e5f deep slate teal
+    (0.761, 0.349, 0.204), // #c25934 burnt terracotta
+    (0.231, 0.478, 0.341), // #3b7a57 forest sage
+    (0.486, 0.322, 0.584), // #7c5295 muted plum
+    (0.722, 0.525, 0.043), // #b8860b ochre gold
+    (0.169, 0.424, 0.690), // #2b6cb0 steel blue
+    (0.608, 0.173, 0.173), // #9b2c2c brick crimson
+    (0.173, 0.478, 0.482), // #2c7a7b pine cyan
+];
+
+pub(crate) fn palette_rgb(index: usize) -> (f64, f64, f64) {
+    PALETTE_RGB[index % PALETTE_RGB.len()]
+}
 
 const FONT_STACK: &str =
     "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -82,7 +98,8 @@ pub fn chart_to_svg_sized(chart: &Chart, width: u32, height: u32) -> String {
         .subtitle
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let show_legend = chart.series.len() > 1 && chart.kind != ChartKind::Histogram;
+    let show_legend =
+        chart.series.len() > 1 && !matches!(chart.kind, ChartKind::Histogram | ChartKind::Boxplot);
 
     // Header: title and optional subtitle.
     let _ = write!(
@@ -108,9 +125,9 @@ pub fn chart_to_svg_sized(chart: &Chart, width: u32, height: u32) -> String {
         ChartKind::Bar => render_bar(&mut svg, chart, w, h, top),
         ChartKind::Line => render_line(&mut svg, chart, w, h, top),
         ChartKind::Histogram => render_histogram(&mut svg, chart, w, h, top),
-        ChartKind::Scatter | ChartKind::Boxplot | ChartKind::QqPlot => {
-            render_scatter(&mut svg, chart, w, h, top)
-        }
+        ChartKind::Scatter => render_scatter(&mut svg, chart, w, h, top),
+        ChartKind::Boxplot => render_boxplot(&mut svg, chart, w, h, top),
+        ChartKind::QqPlot => render_qq_plot(&mut svg, chart, w, h, top),
     }
 
     svg.push_str("</svg>");
@@ -221,14 +238,14 @@ impl PlotArea {
     }
 }
 
-struct NiceScale {
-    min: f64,
-    max: f64,
-    ticks: Vec<f64>,
+pub(crate) struct NiceScale {
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) ticks: Vec<f64>,
 }
 
 impl NiceScale {
-    fn new(
+    pub(crate) fn new(
         raw_min: f64,
         raw_max: f64,
         target_ticks: usize,
@@ -1174,6 +1191,475 @@ fn render_scatter(svg: &mut String, chart: &Chart, w: f64, h: f64, top: f64) {
 }
 
 // ---------------------------------------------------------------------------
+// 5. Boxplot
+
+pub(crate) struct BoxGroup {
+    pub(crate) label: String,
+    pub(crate) min_w: f64,
+    pub(crate) q1: f64,
+    pub(crate) median: f64,
+    pub(crate) q3: f64,
+    pub(crate) max_w: f64,
+    pub(crate) outliers: Vec<f64>,
+}
+
+fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (n - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+pub(crate) fn extract_boxplot_groups(chart: &Chart) -> Vec<BoxGroup> {
+    let mut groups = Vec::new();
+    for (idx, s) in chart.series.iter().enumerate() {
+        let label = if !s.name.is_empty() {
+            s.name.clone()
+        } else if let Some(cat) = s.categories.first().filter(|c| !c.is_empty()) {
+            cat.clone()
+        } else {
+            format!("Group {}", idx + 1)
+        };
+
+        let summary = if s.y.len() >= 5 && s.y[..5].iter().all(|v| v.is_finite()) {
+            Some((s.y[0], s.y[1], s.y[2], s.y[3], s.y[4]))
+        } else {
+            let mut vals: Vec<f64> = s.y.iter().copied().filter(|v| v.is_finite()).collect();
+            if vals.is_empty() {
+                None
+            } else {
+                vals.sort_by(|a, b| a.total_cmp(b));
+                Some((
+                    vals[0],
+                    quantile_sorted(&vals, 0.25),
+                    quantile_sorted(&vals, 0.50),
+                    quantile_sorted(&vals, 0.75),
+                    vals[vals.len() - 1],
+                ))
+            }
+        };
+
+        let Some((min_w, q1, median, q3, max_w)) = summary else {
+            continue;
+        };
+
+        let outliers: Vec<f64> = s.x.iter().copied().filter(|v| v.is_finite()).collect();
+        groups.push(BoxGroup {
+            label,
+            min_w,
+            q1,
+            median,
+            q3,
+            max_w,
+            outliers,
+        });
+    }
+    groups
+}
+
+fn render_boxplot(svg: &mut String, chart: &Chart, w: f64, h: f64, top: f64) {
+    let groups = extract_boxplot_groups(chart);
+    if groups.is_empty() {
+        draw_empty_state(svg, chart, w, h, top);
+        return;
+    }
+
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for g in &groups {
+        for v in [g.min_w, g.q1, g.median, g.q3, g.max_w]
+            .into_iter()
+            .chain(g.outliers.iter().copied())
+        {
+            if v.is_finite() {
+                y_min = y_min.min(v);
+                y_max = y_max.max(v);
+            }
+        }
+    }
+
+    if !y_min.is_finite() || !y_max.is_finite() {
+        draw_empty_state(svg, chart, w, h, top);
+        return;
+    }
+
+    let labels: Vec<String> = groups.iter().map(|g| g.label.clone()).collect();
+    let angled = groups.len() > 6 || labels.iter().any(|c| c.chars().count() > 12);
+    let bottom_margin = if angled {
+        if chart.x_label.is_empty() { 76.0 } else { 92.0 }
+    } else if chart.x_label.is_empty() {
+        40.0
+    } else {
+        56.0
+    };
+
+    let y_scale = NiceScale::new(y_min, y_max, 5, false, 0.08);
+    let left = left_margin_for_y_ticks(&y_scale, !chart.y_label.is_empty());
+    let plot = PlotArea {
+        left,
+        top,
+        right: w - 24.0,
+        bottom: (h - bottom_margin).max(top + 40.0),
+    };
+
+    draw_y_grid_and_axis(svg, plot, &y_scale, &chart.y_label);
+
+    let band_w = plot.width() / (groups.len() as f64);
+    let centers: Vec<f64> = (0..groups.len())
+        .map(|i| plot.left + (i as f64 + 0.5) * band_w)
+        .collect();
+    draw_categorical_x_axis(svg, plot, &labels, &centers, angled, &chart.x_label, h);
+
+    let box_w = (band_w * 0.46).clamp(14.0, 64.0);
+    let cap_w = (box_w * 0.5).clamp(8.0, 36.0);
+
+    svg.push_str("<g class=\"sh-boxplots\">");
+    for (gi, g) in groups.iter().enumerate() {
+        let color = palette_color(gi);
+        let cx = centers[gi];
+        let x_box = cx - box_w * 0.5;
+        let x_cap_l = cx - cap_w * 0.5;
+        let x_cap_r = cx + cap_w * 0.5;
+
+        let y_min_px = plot.y_to_px(g.min_w, &y_scale);
+        let y_q1_px = plot.y_to_px(g.q1, &y_scale);
+        let y_med_px = plot.y_to_px(g.median, &y_scale);
+        let y_q3_px = plot.y_to_px(g.q3, &y_scale);
+        let y_max_px = plot.y_to_px(g.max_w, &y_scale);
+
+        let box_top = y_q3_px.min(y_q1_px);
+        let box_bot = y_q3_px.max(y_q1_px);
+        let box_h = (box_bot - box_top).max(1.0);
+
+        let tip = format!(
+            "{}: min={}, Q1={}, median={}, Q3={}, max={}",
+            g.label,
+            fmt_tick(g.min_w),
+            fmt_tick(g.q1),
+            fmt_tick(g.median),
+            fmt_tick(g.q3),
+            fmt_tick(g.max_w),
+        );
+
+        let _ = write!(
+            svg,
+            "<g class=\"sh-boxplot-group\" data-group=\"{}\" data-min=\"{}\" data-q1=\"{}\" data-median=\"{}\" data-q3=\"{}\" data-max=\"{}\"><title>{}</title>",
+            escape_attr(&g.label),
+            fmt_data_num(g.min_w),
+            fmt_data_num(g.q1),
+            fmt_data_num(g.median),
+            fmt_data_num(g.q3),
+            fmt_data_num(g.max_w),
+            escape_text(&tip),
+        );
+        // Upper whisker stem (max_w down to Q3).
+        let _ = write!(
+            svg,
+            "<line class=\"sh-boxplot-whisker sh-boxplot-whisker-hi\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"1.5\"/>",
+            fmt_coord(cx),
+            fmt_coord(y_max_px),
+            fmt_coord(cx),
+            fmt_coord(box_top),
+        );
+        // Lower whisker stem (Q1 down to min_w).
+        let _ = write!(
+            svg,
+            "<line class=\"sh-boxplot-whisker sh-boxplot-whisker-lo\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"1.5\"/>",
+            fmt_coord(cx),
+            fmt_coord(box_bot),
+            fmt_coord(cx),
+            fmt_coord(y_min_px),
+        );
+        // Upper whisker end cap.
+        let _ = write!(
+            svg,
+            "<line class=\"sh-boxplot-cap sh-boxplot-cap-hi\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"1.5\"/>",
+            fmt_coord(x_cap_l),
+            fmt_coord(y_max_px),
+            fmt_coord(x_cap_r),
+            fmt_coord(y_max_px),
+        );
+        // Lower whisker end cap.
+        let _ = write!(
+            svg,
+            "<line class=\"sh-boxplot-cap sh-boxplot-cap-lo\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"1.5\"/>",
+            fmt_coord(x_cap_l),
+            fmt_coord(y_min_px),
+            fmt_coord(x_cap_r),
+            fmt_coord(y_min_px),
+        );
+        // IQR box (Q1 to Q3).
+        let _ = write!(
+            svg,
+            "<rect class=\"sh-boxplot-box\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{color}\" fill-opacity=\"0.22\" stroke=\"{color}\" stroke-width=\"1.75\" rx=\"2\"/>",
+            fmt_coord(x_box),
+            fmt_coord(box_top),
+            fmt_coord(box_w),
+            fmt_coord(box_h),
+        );
+        // Bold median line.
+        let _ = write!(
+            svg,
+            "<line class=\"sh-boxplot-median\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"2.75\"/>",
+            fmt_coord(x_box),
+            fmt_coord(y_med_px),
+            fmt_coord(x_box + box_w),
+            fmt_coord(y_med_px),
+        );
+        // Outliers.
+        for &ov in &g.outliers {
+            let oy = plot.y_to_px(ov, &y_scale);
+            let otip = format!("{} outlier: {}", g.label, fmt_tick(ov));
+            let _ = write!(
+                svg,
+                "<circle class=\"sh-point sh-boxplot-outlier\" cx=\"{}\" cy=\"{}\" r=\"3.5\" fill=\"{BG_PAPER}\" stroke=\"{color}\" stroke-width=\"1.5\" data-group=\"{}\" data-outlier=\"{}\"><title>{}</title></circle>",
+                fmt_coord(cx),
+                fmt_coord(oy),
+                escape_attr(&g.label),
+                fmt_data_num(ov),
+                escape_text(&otip),
+            );
+        }
+        svg.push_str("</g>");
+    }
+    svg.push_str("</g>");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Normal Q-Q plot
+
+/// Computes `(slope, intercept)` for a Q-Q reference line through `(Q1_x, Q1_y)`
+/// and `(Q3_x, Q3_y)`, falling back to `(mean, sd)` or a 45-degree line for
+/// degenerate inputs.
+pub(crate) fn qq_reference_line(xs: &[f64], ys: &[f64]) -> Option<(f64, f64)> {
+    let n = xs.len().min(ys.len());
+    let mut fx = Vec::with_capacity(n);
+    let mut fy = Vec::with_capacity(n);
+    for i in 0..n {
+        if xs[i].is_finite() && ys[i].is_finite() {
+            fx.push(xs[i]);
+            fy.push(ys[i]);
+        }
+    }
+    if fx.is_empty() {
+        return None;
+    }
+    if fx.len() == 1 {
+        return Some((1.0, fy[0] - fx[0]));
+    }
+    fx.sort_by(|a, b| a.total_cmp(b));
+    fy.sort_by(|a, b| a.total_cmp(b));
+
+    let qx1 = quantile_sorted(&fx, 0.25);
+    let qx3 = quantile_sorted(&fx, 0.75);
+    let qy1 = quantile_sorted(&fy, 0.25);
+    let qy3 = quantile_sorted(&fy, 0.75);
+
+    if (qx3 - qx1).abs() > 1e-12 {
+        let slope = (qy3 - qy1) / (qx3 - qx1);
+        let intercept = qy1 - slope * qx1;
+        return Some((slope, intercept));
+    }
+
+    let len = fx.len() as f64;
+    let mx = fx.iter().sum::<f64>() / len;
+    let my = fy.iter().sum::<f64>() / len;
+    let vx = fx.iter().map(|v| (v - mx).powi(2)).sum::<f64>();
+    let vy = fy.iter().map(|v| (v - my).powi(2)).sum::<f64>();
+    if vx > 1e-12 {
+        let slope = (vy / vx).sqrt();
+        Some((slope, my - slope * mx))
+    } else {
+        Some((1.0, my - mx))
+    }
+}
+
+/// Clips the infinite line `y = slope * x + intercept` to `[x_min, x_max] x [y_min, y_max]`.
+pub(crate) fn clip_line_to_rect(
+    slope: f64,
+    intercept: f64,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let eps_x = (x_max - x_min).abs().max(1.0) * 1e-9;
+    let eps_y = (y_max - y_min).abs().max(1.0) * 1e-9;
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+
+    let y_at_xmin = slope * x_min + intercept;
+    if y_at_xmin >= y_min - eps_y && y_at_xmin <= y_max + eps_y {
+        pts.push((x_min, y_at_xmin.clamp(y_min, y_max)));
+    }
+    let y_at_xmax = slope * x_max + intercept;
+    if y_at_xmax >= y_min - eps_y && y_at_xmax <= y_max + eps_y {
+        pts.push((x_max, y_at_xmax.clamp(y_min, y_max)));
+    }
+    if slope.abs() > 1e-12 {
+        let x_at_ymin = (y_min - intercept) / slope;
+        if x_at_ymin >= x_min - eps_x && x_at_ymin <= x_max + eps_x {
+            pts.push((x_at_ymin.clamp(x_min, x_max), y_min));
+        }
+        let x_at_ymax = (y_max - intercept) / slope;
+        if x_at_ymax >= x_min - eps_x && x_at_ymax <= x_max + eps_x {
+            pts.push((x_at_ymax.clamp(x_min, x_max), y_max));
+        }
+    }
+
+    if pts.len() < 2 {
+        return None;
+    }
+
+    // Pick the two most distant clipped intersection points.
+    let mut best = (pts[0], pts[1]);
+    let mut best_d2 = -1.0f64;
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[i].0 - pts[j].0;
+            let dy = pts[i].1 - pts[j].1;
+            let d2 = dx * dx + dy * dy;
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best = (pts[i], pts[j]);
+            }
+        }
+    }
+    if best_d2 <= 1e-18 {
+        return None;
+    }
+    let (a, b) = if best.0.0 <= best.1.0 {
+        (best.0, best.1)
+    } else {
+        (best.1, best.0)
+    };
+    Some((a.0, a.1, b.0, b.1))
+}
+
+fn render_qq_plot(svg: &mut String, chart: &Chart, w: f64, h: f64, top: f64) {
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+
+    for s in &chart.series {
+        let n = s.x.len().min(s.y.len());
+        for i in 0..n {
+            let (xv, yv) = (s.x[i], s.y[i]);
+            if xv.is_finite() && yv.is_finite() {
+                x_min = x_min.min(xv);
+                x_max = x_max.max(xv);
+                y_min = y_min.min(yv);
+                y_max = y_max.max(yv);
+            }
+        }
+    }
+
+    if !x_min.is_finite() || !x_max.is_finite() || !y_min.is_finite() || !y_max.is_finite() {
+        draw_empty_state(svg, chart, w, h, top);
+        return;
+    }
+
+    let x_scale = NiceScale::new(x_min, x_max, 6, false, 0.06);
+    let y_scale = NiceScale::new(y_min, y_max, 5, false, 0.08);
+    let left = left_margin_for_y_ticks(&y_scale, true);
+    let bottom_margin = 56.0;
+
+    let plot = PlotArea {
+        left,
+        top,
+        right: w - 24.0,
+        bottom: (h - bottom_margin).max(top + 40.0),
+    };
+
+    let x_label = if chart.x_label.is_empty() {
+        "Theoretical Quantiles"
+    } else {
+        &chart.x_label
+    };
+    let y_label = if chart.y_label.is_empty() {
+        "Observed Values"
+    } else {
+        &chart.y_label
+    };
+
+    draw_y_grid_and_axis(svg, plot, &y_scale, y_label);
+    draw_numeric_x_grid_and_axis(svg, plot, &x_scale, x_label, h, true);
+
+    svg.push_str("<g class=\"sh-qq-plot\">");
+    for (si, s) in chart.series.iter().enumerate() {
+        let color = palette_color(si);
+        let ref_color = if chart.series.len() == 1 {
+            PALETTE[1]
+        } else {
+            color
+        };
+        let series_name = if s.name.is_empty() {
+            format!("Series {}", si + 1)
+        } else {
+            s.name.clone()
+        };
+
+        // Dashed diagonal reference line (through Q1/Q3).
+        if let Some((slope, intercept)) = qq_reference_line(&s.x, &s.y)
+            && let Some((ax, ay, bx, by)) = clip_line_to_rect(
+                slope,
+                intercept,
+                x_scale.min,
+                x_scale.max,
+                y_scale.min,
+                y_scale.max,
+            )
+        {
+            let _ = write!(
+                svg,
+                "<line class=\"sh-qq-refline\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{ref_color}\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\" data-series=\"{}\" data-slope=\"{}\" data-intercept=\"{}\"/>",
+                fmt_coord(plot.x_to_px(ax, &x_scale)),
+                fmt_coord(plot.y_to_px(ay, &y_scale)),
+                fmt_coord(plot.x_to_px(bx, &x_scale)),
+                fmt_coord(plot.y_to_px(by, &y_scale)),
+                escape_attr(&series_name),
+                fmt_data_num(slope),
+                fmt_data_num(intercept),
+            );
+        }
+
+        let n = s.x.len().min(s.y.len());
+        for i in 0..n {
+            let (xv, yv) = (s.x[i], s.y[i]);
+            if !xv.is_finite() || !yv.is_finite() {
+                continue;
+            }
+            let cx = plot.x_to_px(xv, &x_scale);
+            let cy = plot.y_to_px(yv, &y_scale);
+            let tip = if chart.series.len() > 1 || !s.name.is_empty() {
+                format!("{series_name}: ({}, {})", fmt_tick(xv), fmt_tick(yv))
+            } else {
+                format!("({}, {})", fmt_tick(xv), fmt_tick(yv))
+            };
+            let _ = write!(
+                svg,
+                "<circle class=\"sh-point sh-qq-point\" cx=\"{}\" cy=\"{}\" r=\"4.2\" fill=\"{color}\" fill-opacity=\"0.85\" stroke=\"{BG_PAPER}\" stroke-width=\"1.2\" data-series=\"{}\" data-x=\"{}\" data-y=\"{}\"><title>{}</title></circle>",
+                fmt_coord(cx),
+                fmt_coord(cy),
+                escape_attr(&series_name),
+                fmt_data_num(xv),
+                fmt_data_num(yv),
+                escape_text(&tip),
+            );
+        }
+    }
+    svg.push_str("</g>");
+}
+
+// ---------------------------------------------------------------------------
 // Formatting helpers
 
 fn fmt_coord(v: f64) -> String {
@@ -1197,7 +1683,7 @@ fn fmt_data_num(v: f64) -> String {
     format!("{clean}")
 }
 
-fn fmt_tick(v: f64) -> String {
+pub(crate) fn fmt_tick(v: f64) -> String {
     if !v.is_finite() {
         return String::new();
     }
@@ -1314,12 +1800,75 @@ mod tests {
     }
 
     #[test]
+    fn boxplot_renders_boxes_whiskers_medians_and_outliers() {
+        let chart = Chart::new(ChartKind::Boxplot, "Score by Group", "Group", "Score")
+            .with_subtitle("Tukey 1.5x IQR whiskers")
+            .with_series(ChartSeries {
+                name: "Control".into(),
+                categories: vec![],
+                x: vec![-12.5, 48.0],
+                y: vec![-2.0, 10.0, 18.0, 26.0, 38.0],
+            })
+            .with_series(ChartSeries {
+                name: "Treatment".into(),
+                categories: vec![],
+                x: vec![55.0],
+                y: vec![4.0, 15.0, 22.0, 31.0, 42.0],
+            });
+        let svg = chart_to_svg(&chart);
+        let root = parse_xml(svg.as_bytes()).expect("boxplot SVG must be valid XML");
+        assert_eq!(root.name, "svg");
+        assert_eq!(root.attr("data-chart-kind"), Some("boxplot"));
+        assert!(svg.contains("data-group=\"Control\""));
+        assert!(svg.contains("data-min=\"-2\""));
+        assert!(svg.contains("data-q1=\"10\""));
+        assert!(svg.contains("data-median=\"18\""));
+        assert!(svg.contains("data-q3=\"26\""));
+        assert!(svg.contains("data-max=\"38\""));
+        assert!(svg.contains("data-outlier=\"-12.5\""));
+        assert!(svg.contains("data-outlier=\"48\""));
+        assert!(svg.contains("data-outlier=\"55\""));
+        assert!(svg.contains("sh-boxplot-box"));
+        assert!(svg.contains("sh-boxplot-median"));
+        assert!(svg.contains("sh-boxplot-whisker"));
+        assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
+    fn qq_plot_renders_points_and_dashed_reference_line() {
+        let chart = Chart::new(
+            ChartKind::QqPlot,
+            "Normal Q-Q Plot",
+            "Theoretical Quantiles",
+            "Observed Values",
+        )
+        .with_series(ChartSeries {
+            name: "Residuals".into(),
+            categories: vec![],
+            x: vec![-1.5, -0.7, 0.0, 0.7, 1.5],
+            y: vec![-2.8, -1.2, 0.1, 1.4, 3.1],
+        });
+        let svg = chart_to_svg(&chart);
+        let root = parse_xml(svg.as_bytes()).expect("Q-Q plot SVG must be valid XML");
+        assert_eq!(root.name, "svg");
+        assert_eq!(root.attr("data-chart-kind"), Some("qq_plot"));
+        assert!(svg.contains("sh-qq-refline"));
+        assert!(svg.contains("stroke-dasharray=\"6 4\""));
+        assert!(svg.contains("data-series=\"Residuals\""));
+        assert!(svg.contains("data-x=\"-1.5\""));
+        assert!(svg.contains("data-y=\"3.1\""));
+        assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
     fn empty_and_single_point_charts_are_safe() {
         for kind in [
             ChartKind::Bar,
             ChartKind::Line,
             ChartKind::Histogram,
             ChartKind::Scatter,
+            ChartKind::Boxplot,
+            ChartKind::QqPlot,
         ] {
             let empty = Chart::new(kind.clone(), "Empty", "X", "Y");
             let svg = chart_to_svg(&empty);

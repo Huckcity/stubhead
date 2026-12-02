@@ -39,7 +39,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
 .page-shell { width: min(1280px, calc(100% - 64px)); margin: 0 auto; }
 .masthead { min-height: 94px; display: grid; grid-template-columns: 210px minmax(220px, 1fr) auto; align-items: center; gap: 34px; border-bottom: 1px solid var(--rule); }
 .brand { display: inline-flex; align-items: center; gap: 11px; color: var(--ink); text-decoration: none; width: max-content; }
-.brand-stamp { width: 36px; height: 36px; display: grid; place-items: center; border: 1px solid var(--ink); font-family: var(--serif); font-size: 22px; letter-spacing: -3px; line-height: 1; padding-right: 3px; }
+.brand-stamp { width: 36px; height: 36px; display: grid; grid-auto-flow: column; place-content: center; place-items: center; border: 1px solid var(--ink); font-family: var(--serif); font-size: 22px; letter-spacing: -3px; line-height: 1; padding-right: 3px; }
 .brand-stamp span { color: var(--accent); font-family: var(--mono); font-size: 14px; margin-left: 2px; }
 .brand-name { font-family: var(--serif); font-size: 25px; letter-spacing: -.8px; }
 .masthead-note .eyebrow { margin-bottom: 5px; }

@@ -1,6 +1,8 @@
 //! Recursive-descent parser for SPSS `CTABLES` syntax.
 
-use stubhead_core::{Error, FormatKind, Result, Token, TokenKind};
+use stubhead_core::{
+    Error, FormatKind, MrLabelSource, MrSet, MrSetKind, Result, Token, TokenKind, Value,
+};
 
 use crate::ast::*;
 
@@ -56,8 +58,19 @@ pub fn parse(tokens: &[Token]) -> Result<CtablesSpec> {
             "FORMAT" => {
                 parse_format_sub(&body, &mut spec.format)?;
             }
+            "MRSETS" => {
+                parse_mrsets_sub(&body, &mut spec.mrsets_count_duplicates)?;
+            }
+            "MDGROUP" => {
+                let ms = parse_mdgroup(&body)?;
+                spec.inline_mrsets.push(ms);
+            }
+            "MCGROUP" => {
+                let ms = parse_mcgroup(&body)?;
+                spec.inline_mrsets.push(ms);
+            }
             // Recognized but non-blocking layout/options subcommands.
-            "CRITERIA" | "MRSETS" | "OBSERVATION" => {}
+            "CRITERIA" | "OBSERVATION" => {}
             other => {
                 return Err(Error::semantic(format!(
                     "CTABLES: unknown subcommand /{other}"
@@ -228,6 +241,24 @@ impl<'a> Cursor<'a> {
         }
         None
     }
+
+    fn peek_var_or_mrset_name(&self) -> Option<(String, usize)> {
+        if self.is_punct('$')
+            && let Some(TokenKind::Word(w)) = self.peek_at(1).map(|t| &t.kind)
+        {
+            return Some((format!("${w}"), 2));
+        }
+        if let Some(TokenKind::Word(w)) = self.peek().map(|t| &t.kind) {
+            return Some((w.clone(), 1));
+        }
+        None
+    }
+
+    fn next_var_or_mrset_name(&mut self) -> Option<String> {
+        let (name, adv) = self.peek_var_or_mrset_name()?;
+        self.pos += adv;
+        Some(name)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,15 +358,12 @@ fn parse_dim_primary(cur: &mut Cursor<'_>) -> Result<DimExpr> {
         return Ok(inner);
     }
 
-    let name = cur
-        .next_word()
-        .ok_or_else(|| {
-            Error::semantic(format!(
-                "CTABLES /TABLE: expected variable name, got {:?}",
-                cur.peek()
-            ))
-        })?
-        .to_string();
+    let name = cur.next_var_or_mrset_name().ok_or_else(|| {
+        Error::semantic(format!(
+            "CTABLES /TABLE: expected variable or multiple response set name, got {:?}",
+            cur.peek()
+        ))
+    })?;
 
     let (measure_override, stats) = parse_bracket_specs(cur)?;
 
@@ -438,11 +466,24 @@ fn parse_stat_list(tokens: &[Token]) -> Result<Vec<StatSpec>> {
 
         let kind = match word.as_str() {
             "COUNT" => StatKind::Count,
+            "RESPONSES" | "RESPONSE" => StatKind::Responses,
             "COLPCT.COUNT" | "COLPCT" | "LAYERCOLPCT.COUNT" | "LAYERCOLPCT" => StatKind::ColPct,
             "ROWPCT.COUNT" | "ROWPCT" | "LAYERROWPCT.COUNT" | "LAYERROWPCT" => StatKind::RowPct,
             "TABLEPCT.COUNT" | "TABLEPCT" | "SUBTABLEPCT.COUNT" | "SUBTABLEPCT" | "PCT" => {
                 StatKind::TablePct
             }
+            "COLPCT.RESPONSES.COUNT"
+            | "COLPCT.RESPONSES"
+            | "LAYERCOLPCT.RESPONSES.COUNT"
+            | "LAYERCOLPCT.RESPONSES" => StatKind::ColPctResponses,
+            "ROWPCT.RESPONSES.COUNT"
+            | "ROWPCT.RESPONSES"
+            | "LAYERROWPCT.RESPONSES.COUNT"
+            | "LAYERROWPCT.RESPONSES" => StatKind::RowPctResponses,
+            "TABLEPCT.RESPONSES.COUNT"
+            | "TABLEPCT.RESPONSES"
+            | "SUBTABLEPCT.RESPONSES.COUNT"
+            | "SUBTABLEPCT.RESPONSES" => StatKind::TablePctResponses,
             "MEAN" => StatKind::Mean,
             "STDDEV" | "SD" => StatKind::StdDev,
             "SEMEAN" => StatKind::SeMean,
@@ -567,7 +608,7 @@ fn parse_categories(tokens: &[Token]) -> Result<CategoriesSpec> {
                     if matches!(tok.kind, TokenKind::Punct('[')) {
                         break;
                     }
-                    if let Some(w) = tok.word() {
+                    if let Some((w, adv)) = cur.peek_var_or_mrset_name() {
                         let up = w.to_ascii_uppercase();
                         if matches!(
                             up.as_str(),
@@ -575,8 +616,8 @@ fn parse_categories(tokens: &[Token]) -> Result<CategoriesSpec> {
                         ) {
                             break;
                         }
-                        spec.variables.push(w.to_string());
-                        cur.next();
+                        spec.variables.push(w);
+                        cur.pos += adv;
                     } else if cur.eat_punct(',') {
                         continue;
                     } else {
@@ -1024,9 +1065,13 @@ fn parse_pproperties(tokens: &[Token]) -> Result<PPropertiesSpec> {
 fn parse_simple_stat_keyword(upper: &str) -> Option<StatKind> {
     match upper {
         "COUNT" => Some(StatKind::Count),
+        "RESPONSES" | "RESPONSE" => Some(StatKind::Responses),
         "COLPCT" | "COLPCT.COUNT" => Some(StatKind::ColPct),
         "ROWPCT" | "ROWPCT.COUNT" => Some(StatKind::RowPct),
         "TABLEPCT" | "TABLEPCT.COUNT" | "PCT" => Some(StatKind::TablePct),
+        "COLPCT.RESPONSES" | "COLPCT.RESPONSES.COUNT" => Some(StatKind::ColPctResponses),
+        "ROWPCT.RESPONSES" | "ROWPCT.RESPONSES.COUNT" => Some(StatKind::RowPctResponses),
+        "TABLEPCT.RESPONSES" | "TABLEPCT.RESPONSES.COUNT" => Some(StatKind::TablePctResponses),
         "MEAN" => Some(StatKind::Mean),
         "STDDEV" | "SD" => Some(StatKind::StdDev),
         "SEMEAN" => Some(StatKind::SeMean),
@@ -1130,12 +1175,13 @@ fn parse_vlabels(tokens: &[Token]) -> Result<VLabelsSpec> {
         match kw.as_str() {
             "VARIABLES" | "VARIABLE" => {
                 cur.eat_punct('=');
-                while let Some(w) = cur.peek().and_then(Token::word) {
+                while let Some((w, adv)) = cur.peek_var_or_mrset_name() {
                     if w.eq_ignore_ascii_case("DISPLAY") {
                         break;
                     }
-                    variables.push(w.to_string());
-                    cur.next();
+                    variables.push(w);
+                    cur.pos += adv;
+                    cur.eat_punct(',');
                 }
             }
             "DISPLAY" => {
@@ -1343,4 +1389,226 @@ fn parse_format_sub(tokens: &[Token], out: &mut FormatSpec) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_mrsets_sub(tokens: &[Token], count_duplicates: &mut bool) -> Result<()> {
+    let mut cur = Cursor::new(tokens);
+    while !cur.at_end() {
+        let Some(kw) = cur.next_word().map(str::to_ascii_uppercase) else {
+            cur.next();
+            continue;
+        };
+        match kw.as_str() {
+            "COUNTDUPLICATES" => {
+                cur.eat_punct('=');
+                let val = cur
+                    .next_word()
+                    .ok_or_else(|| {
+                        Error::semantic("CTABLES /MRSETS COUNTDUPLICATES expects YES or NO")
+                    })?
+                    .to_ascii_uppercase();
+                *count_duplicates = match val.as_str() {
+                    "YES" => true,
+                    "NO" => false,
+                    other => {
+                        return Err(Error::semantic(format!(
+                            "CTABLES /MRSETS COUNTDUPLICATES={other} invalid"
+                        )));
+                    }
+                };
+            }
+            _ => {
+                if cur.eat_punct('=') {
+                    cur.next();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_mrset_name(raw: String) -> String {
+    if raw.starts_with('$') {
+        raw
+    } else {
+        format!("${raw}")
+    }
+}
+
+fn parse_mdgroup(tokens: &[Token]) -> Result<MrSet> {
+    let mut cur = Cursor::new(tokens);
+    let mut name: Option<String> = None;
+    let mut label = String::new();
+    let mut variables: Vec<String> = Vec::new();
+    let mut counted: Option<Value> = None;
+    let mut label_source = MrLabelSource::VarLabels;
+
+    while !cur.at_end() {
+        let Some(kw) = cur.next_word().map(str::to_ascii_uppercase) else {
+            cur.next();
+            continue;
+        };
+        match kw.as_str() {
+            "NAME" => {
+                cur.eat_punct('=');
+                let raw = cur.next_var_or_mrset_name().ok_or_else(|| {
+                    Error::semantic("CTABLES /MDGROUP NAME expects a set name like $brands")
+                })?;
+                name = Some(normalize_mrset_name(raw));
+            }
+            "LABEL" => {
+                cur.eat_punct('=');
+                label = cur
+                    .next_str()
+                    .ok_or_else(|| Error::semantic("CTABLES /MDGROUP LABEL expects a string"))?;
+            }
+            "VARIABLES" | "VARIABLE" => {
+                cur.eat_punct('=');
+                while let Some((w, adv)) = cur.peek_var_or_mrset_name() {
+                    let up = w.to_ascii_uppercase();
+                    if matches!(
+                        up.as_str(),
+                        "NAME"
+                            | "LABEL"
+                            | "VALUE"
+                            | "CATEGORYLABELS"
+                            | "LABELSOURCE"
+                            | "VARIABLES"
+                            | "VARIABLE"
+                    ) {
+                        break;
+                    }
+                    variables.push(w);
+                    cur.pos += adv;
+                    cur.eat_punct(',');
+                }
+            }
+            "VALUE" => {
+                cur.eat_punct('=');
+                if let Some(s) = cur.next_str() {
+                    counted = Some(Value::Str(s));
+                } else if let Some(n) = cur.next_signed_number() {
+                    counted = Some(Value::Num(n));
+                } else {
+                    return Err(Error::semantic(
+                        "CTABLES /MDGROUP VALUE expects a number or string",
+                    ));
+                }
+            }
+            "CATEGORYLABELS" => {
+                cur.eat_punct('=');
+                let val = cur
+                    .next_word()
+                    .ok_or_else(|| {
+                        Error::semantic(
+                            "CTABLES /MDGROUP CATEGORYLABELS expects VARLABELS or COUNTEDVALUES",
+                        )
+                    })?
+                    .to_ascii_uppercase();
+                label_source = match val.as_str() {
+                    "VARLABELS" => MrLabelSource::VarLabels,
+                    "COUNTEDVALUES" => MrLabelSource::CountedValueLabel,
+                    other => {
+                        return Err(Error::semantic(format!(
+                            "CTABLES /MDGROUP CATEGORYLABELS={other} invalid"
+                        )));
+                    }
+                };
+            }
+            "LABELSOURCE" => {
+                cur.eat_punct('=');
+                if let Some(w) = cur.next_word() {
+                    match w.to_ascii_uppercase().as_str() {
+                        "VARLABEL" => label_source = MrLabelSource::VarLabels,
+                        "FIRSTCAT" => label_source = MrLabelSource::CountedValueLabel,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                if cur.eat_punct('=') {
+                    cur.next();
+                }
+            }
+        }
+    }
+
+    let name = name.ok_or_else(|| Error::semantic("CTABLES /MDGROUP requires NAME=$set"))?;
+    if variables.is_empty() {
+        return Err(Error::semantic(format!(
+            "CTABLES /MDGROUP {name} requires VARIABLES=..."
+        )));
+    }
+    let counted = counted
+        .ok_or_else(|| Error::semantic(format!("CTABLES /MDGROUP {name} requires VALUE=...")))?;
+
+    Ok(MrSet {
+        name,
+        label,
+        kind: MrSetKind::Dichotomy {
+            counted,
+            label_source,
+        },
+        variables,
+    })
+}
+
+fn parse_mcgroup(tokens: &[Token]) -> Result<MrSet> {
+    let mut cur = Cursor::new(tokens);
+    let mut name: Option<String> = None;
+    let mut label = String::new();
+    let mut variables: Vec<String> = Vec::new();
+
+    while !cur.at_end() {
+        let Some(kw) = cur.next_word().map(str::to_ascii_uppercase) else {
+            cur.next();
+            continue;
+        };
+        match kw.as_str() {
+            "NAME" => {
+                cur.eat_punct('=');
+                let raw = cur.next_var_or_mrset_name().ok_or_else(|| {
+                    Error::semantic("CTABLES /MCGROUP NAME expects a set name like $top3")
+                })?;
+                name = Some(normalize_mrset_name(raw));
+            }
+            "LABEL" => {
+                cur.eat_punct('=');
+                label = cur
+                    .next_str()
+                    .ok_or_else(|| Error::semantic("CTABLES /MCGROUP LABEL expects a string"))?;
+            }
+            "VARIABLES" | "VARIABLE" => {
+                cur.eat_punct('=');
+                while let Some((w, adv)) = cur.peek_var_or_mrset_name() {
+                    let up = w.to_ascii_uppercase();
+                    if matches!(up.as_str(), "NAME" | "LABEL" | "VARIABLES" | "VARIABLE") {
+                        break;
+                    }
+                    variables.push(w);
+                    cur.pos += adv;
+                    cur.eat_punct(',');
+                }
+            }
+            _ => {
+                if cur.eat_punct('=') {
+                    cur.next();
+                }
+            }
+        }
+    }
+
+    let name = name.ok_or_else(|| Error::semantic("CTABLES /MCGROUP requires NAME=$set"))?;
+    if variables.is_empty() {
+        return Err(Error::semantic(format!(
+            "CTABLES /MCGROUP {name} requires VARIABLES=..."
+        )));
+    }
+
+    Ok(MrSet {
+        name,
+        label,
+        kind: MrSetKind::Category,
+        variables,
+    })
 }

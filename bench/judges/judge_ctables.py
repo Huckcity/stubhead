@@ -161,6 +161,58 @@ def make_survey_df() -> pd.DataFrame:
     # Small-count variable with rare categories for HIDESMALLCOUNTS.
     rare = np.array([1.0] * 180 + [2.0] * 50 + [3.0] * 7 + [4.0] * 3)
 
+    # Multiple-response columns (separate RNG so cases 01-24 stay bit-identical).
+    rng_mr = np.random.default_rng(20261203)
+    aw_1 = np.zeros(n)
+    aw_2 = np.zeros(n)
+    aw_3 = np.zeros(n)
+    aw_4 = np.zeros(n)
+    co_1 = np.zeros(n)
+    co_2 = np.zeros(n)
+    co_3 = np.zeros(n)
+    co_4 = np.zeros(n)
+    for i in range(n):
+        if i % 20 == 0:
+            # 12 respondents with no brand awareness at all (tests unique base < N)
+            continue
+        if region[i] == "North":
+            aw_1[i] = float(rng_mr.random() < 0.82)
+            aw_2[i] = float(rng_mr.random() < 0.70)
+            aw_3[i] = float(rng_mr.random() < 0.30)
+            aw_4[i] = float(rng_mr.random() < 0.25)
+        else:
+            aw_1[i] = float(rng_mr.random() < 0.35)
+            aw_2[i] = float(rng_mr.random() < 0.40)
+            aw_3[i] = float(rng_mr.random() < 0.78)
+            aw_4[i] = float(rng_mr.random() < 0.65)
+        if i % 16 != 0:
+            co_1[i] = float(aw_1[i] == 1.0 and rng_mr.random() < 0.70)
+            co_2[i] = float(aw_2[i] == 1.0 and rng_mr.random() < 0.65)
+            co_3[i] = float(aw_3[i] == 1.0 and rng_mr.random() < 0.60)
+            co_4[i] = float(aw_4[i] == 1.0 and rng_mr.random() < 0.55)
+
+    # MCGROUP: top 3 feature mentions (1..5), with NaNs and deliberate duplicates!
+    top1 = rng_mr.choice([1.0, 2.0, 3.0, 4.0, 5.0], size=n, p=[0.30, 0.25, 0.20, 0.15, 0.10])
+    top2 = rng_mr.choice([1.0, 2.0, 3.0, 4.0, 5.0], size=n, p=[0.20, 0.30, 0.20, 0.15, 0.15])
+    top3 = rng_mr.choice([1.0, 2.0, 3.0, 4.0, 5.0], size=n, p=[0.15, 0.20, 0.25, 0.20, 0.20])
+    # Force explicit duplicates on several rows so COUNTDUPLICATES=YES vs NO differs strongly.
+    for i in range(0, 60, 2):
+        top2[i] = top1[i]
+    # Leave some top3 missing and some completely missing respondents.
+    top3[180:220] = np.nan
+    top1[230:] = np.nan
+    top2[230:] = np.nan
+    top3[230:] = np.nan
+
+    # String MDGROUP: channels used ("Yes" / "No")
+    str_f1 = np.where(rng_mr.random(n) < 0.68, "Yes", "No")
+    str_f2 = np.where(rng_mr.random(n) < 0.55, "Yes", "No")
+    str_f3 = np.where(rng_mr.random(n) < 0.38, "Yes", "No")
+    for i in range(0, n, 24):
+        str_f1[i] = "No"
+        str_f2[i] = "No"
+        str_f3[i] = "No"
+
     return pd.DataFrame(
         {
             "gender": gender,
@@ -173,6 +225,20 @@ def make_survey_df() -> pd.DataFrame:
             "spend": spend,
             "wt": wt,
             "rare": rare,
+            "aw_1": aw_1,
+            "aw_2": aw_2,
+            "aw_3": aw_3,
+            "aw_4": aw_4,
+            "co_1": co_1,
+            "co_2": co_2,
+            "co_3": co_3,
+            "co_4": co_4,
+            "top1": top1,
+            "top2": top2,
+            "top3": top3,
+            "str_f1": str_f1,
+            "str_f2": str_f2,
+            "str_f3": str_f3,
         }
     )
 
@@ -209,7 +275,7 @@ def find_row_by_labels(rows, pairs):
 
 
 # --------------------------------------------------------------------------
-# 24 Independent Oracle Test Cases
+# 35 Independent Oracle Test Cases (24 Core/Banner + 11 MRSETS)
 
 
 def build_cases(df: pd.DataFrame, sav_path: Path, sav_wt_path: Path):
@@ -737,6 +803,462 @@ def build_cases(df: pd.DataFrame, sav_path: Path, sav_wt_path: Path):
     add("23_pspp_ctables_ptile", check_pspp_block("CTABLES PTILE"))
     add("24_pspp_ctables_aempirical", check_pspp_block("CTABLES PTILE and MEDIAN like SPSS"))
 
+    # ------------------------------------------------------------------
+    # Cases 25–35: Multiple Response Sets (MDGROUP & MCGROUP)
+
+    aw_vars = ["aw_1", "aw_2", "aw_3", "aw_4"]
+    aw_labels = {"aw_1": "Apex", "aw_2": "Beacon", "aw_3": "Crest", "aw_4": "Delta"}
+    co_vars = ["co_1", "co_2", "co_3", "co_4"]
+    co_labels = {
+        "co_1": "Consider Apex",
+        "co_2": "Consider Beacon",
+        "co_3": "Consider Crest",
+        "co_4": "Consider Delta",
+    }
+    top_vars = ["top1", "top2", "top3"]
+    top_labels = {1.0: "Price", 2.0: "Quality", 3.0: "Design", 4.0: "Support", 5.0: "Speed"}
+    str_vars = ["str_f1", "str_f2", "str_f3"]
+    str_labels = {"str_f1": "Mobile App", "str_f2": "Web Portal", "str_f3": "API Access"}
+
+    # 25. MDGROUP 1-way counts + % of cases (>100%) + % of responses (=100%) + Total unique base
+    def c25(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.0, RESPONSES F8.0, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2, VALIDN F8.0]\n"
+            "  /CATEGORIES VARIABLES=$brands TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        mat = (df[aw_vars].to_numpy() == 1.0)
+        any_resp = mat.any(axis=1)
+        base_n = float(any_resp.sum())
+        tot_resp = float(mat.sum())
+        assert base_n < len(df), "expected some respondents with 0 awareness"
+
+        c_cnt = col_idx_matching(t["header"], "Count")
+        c_rsp = col_idx_matching(t["header"], "Responses")
+        c_cp = col_idx_matching(t["header"], "Column %")
+        c_crp = col_idx_matching(t["header"], "Column Responses %")
+        c_vn = col_idx_matching(t["header"], "Valid N")
+
+        sum_cp = 0.0
+        sum_crp = 0.0
+        for v in aw_vars:
+            lbl = aw_labels[v]
+            cnt = float((df[v] == 1.0).sum())
+            exp_cp = 100.0 * cnt / base_n
+            exp_crp = 100.0 * cnt / tot_resp
+            sum_cp += exp_cp
+            sum_crp += exp_crp
+            row = find_row_by_cat(t["rows"], lbl)
+            assert approx_eq(row[c_cnt], cnt, 1e-6)
+            assert approx_eq(row[c_rsp], cnt, 1e-6)
+            assert approx_eq(row[c_cp], exp_cp, 0.02)
+            assert approx_eq(row[c_crp], exp_crp, 0.02)
+            assert approx_eq(row[c_vn], cnt, 1e-6)
+
+        assert sum_cp > 100.0, f"expected multi-select COLPCT sum > 100%, got {sum_cp}"
+        assert abs(sum_crp - 100.0) < 1e-9
+        r_tot = find_row_by_cat(t["rows"], "Total")
+        assert approx_eq(r_tot[c_cnt], base_n, 1e-6)
+        assert approx_eq(r_tot[c_rsp], tot_resp, 1e-6)
+        assert approx_eq(r_tot[c_cp], 100.0, 0.01)
+        assert approx_eq(r_tot[c_crp], 100.0, 0.01)
+        assert approx_eq(r_tot[c_vn], base_n, 1e-6)
+
+    add("25_mrset_mdgroup_1way_counts_pcts_total", c25)
+
+    # 26. MDGROUP 2-way banner ($brands BY region) counts + COLPCT.COUNT + COLPCT.RESPONSES.COUNT + ROWPCT + TABLEPCT
+    def c26(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 aw_2 aw_3 aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.0, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2, ROWPCT.COUNT PCT40.2, TABLEPCT.COUNT PCT40.2] BY region\n"
+            "  /CATEGORIES VARIABLES=$brands TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        table_base = float((df[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+        for reg in ["North", "South"]:
+            sub = df[df["region"] == reg]
+            mat = (sub[aw_vars].to_numpy() == 1.0)
+            col_base = float(mat.any(axis=1).sum())
+            col_resp = float(mat.sum())
+            ci_cnt = col_idx_matching(t["header"], reg, "Count")
+            ci_cp = col_idx_matching(t["header"], reg, "Column %")
+            ci_crp = col_idx_matching(t["header"], reg, "Column Responses %")
+            ci_rp = col_idx_matching(t["header"], reg, "Row %")
+            ci_tp = col_idx_matching(t["header"], reg, "Table %")
+            for v in aw_vars:
+                lbl = aw_labels[v]
+                cnt = float((sub[v] == 1.0).sum())
+                row_base = float((df[v] == 1.0).sum())
+                row = find_row_by_cat(t["rows"], lbl)
+                assert approx_eq(row[ci_cnt], cnt, 1e-6)
+                assert approx_eq(row[ci_cp], 100.0 * cnt / col_base, 0.02)
+                assert approx_eq(row[ci_crp], 100.0 * cnt / col_resp, 0.02)
+                assert approx_eq(row[ci_rp], 100.0 * cnt / row_base, 0.02)
+                assert approx_eq(row[ci_tp], 100.0 * cnt / table_base, 0.02)
+            r_tot = find_row_by_cat(t["rows"], "Total")
+            assert approx_eq(r_tot[ci_cnt], col_base, 1e-6)
+            assert approx_eq(r_tot[ci_cp], 100.0, 0.01)
+            assert approx_eq(r_tot[ci_crp], 100.0, 0.01)
+
+    add("26_mrset_mdgroup_2way_banner", c26)
+
+    # 27. MDGROUP sorted descending by count (ORDER=D KEY=COUNT) + custom Total label
+    def c27(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.0]\n"
+            "  /CATEGORIES VARIABLES=$brands ORDER=D KEY=COUNT TOTAL=YES LABEL='Unique Aware Base' POSITION=BEFORE.\n",
+            tmp,
+        )
+        t = tables[0]
+        counts = [(aw_labels[v], float((df[v] == 1.0).sum())) for v in aw_vars]
+        counts.sort(key=lambda x: -x[1])
+        expected_labels = ["Unique Aware Base"] + [lbl for lbl, _ in counts]
+        got_labels = [r[1] for r in t["rows"]]
+        assert got_labels == expected_labels, f"got {got_labels} exp {expected_labels}"
+        ci = col_idx_matching(t["header"], "Count")
+        base_n = float((df[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+        assert approx_eq(t["rows"][0][ci], base_n, 1e-6)
+        for idx, (_, exp_c) in enumerate(counts, start=1):
+            assert approx_eq(t["rows"][idx][ci], exp_c, 1e-6)
+
+    add("27_mrset_mdgroup_sort_desc_custom_total", c27)
+
+    # 28. MCGROUP ($top3 BY gender) with COUNTDUPLICATES=NO (deduplicated per respondent)
+    def c28(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MCGROUP NAME=$top3 LABEL='Top 3 Features' VARIABLES=top1 top2 top3\n"
+            "  /MRSETS COUNTDUPLICATES=NO\n"
+            "  /TABLE $top3 [COUNT F8.0, RESPONSES F8.0, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2] BY gender\n"
+            "  /CATEGORIES VARIABLES=$top3 TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        for g_code, g_lbl in [(1.0, "Male"), (2.0, "Female")]:
+            sub = df[df["gender"] == g_code]
+            vals = sub[top_vars].to_numpy()
+            # Deduplicate per respondent
+            per_code = {k: 0.0 for k in top_labels}
+            base_n = 0.0
+            tot_resp = 0.0
+            for r in vals:
+                valid = {float(x) for x in r if not math.isnan(x)}
+                if valid:
+                    base_n += 1.0
+                    tot_resp += len(valid)
+                    for k in valid:
+                        per_code[k] += 1.0
+            ci_cnt = col_idx_matching(t["header"], g_lbl, "Count")
+            ci_rsp = col_idx_matching(t["header"], g_lbl, "Responses")
+            ci_cp = col_idx_matching(t["header"], g_lbl, "Column %")
+            ci_crp = col_idx_matching(t["header"], g_lbl, "Column Responses %")
+            for code, lbl in top_labels.items():
+                row = find_row_by_cat(t["rows"], lbl)
+                assert approx_eq(row[ci_cnt], per_code[code], 1e-6)
+                assert approx_eq(row[ci_rsp], per_code[code], 1e-6)
+                assert approx_eq(row[ci_cp], 100.0 * per_code[code] / base_n, 0.02)
+                assert approx_eq(row[ci_crp], 100.0 * per_code[code] / tot_resp, 0.02)
+            r_tot = find_row_by_cat(t["rows"], "Total")
+            assert approx_eq(r_tot[ci_cnt], base_n, 1e-6)
+            assert approx_eq(r_tot[ci_rsp], tot_resp, 1e-6)
+            assert approx_eq(r_tot[ci_cp], 100.0, 0.01)
+            assert approx_eq(r_tot[ci_crp], 100.0, 0.01)
+
+    add("28_mrset_mcgroup_countduplicates_no", c28)
+
+    # 29. MCGROUP ($top3 BY gender) with COUNTDUPLICATES=YES (all mentions counted)
+    def c29(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MCGROUP NAME=$top3 LABEL='Top 3 Features' VARIABLES=top1 top2 top3\n"
+            "  /MRSETS COUNTDUPLICATES=YES\n"
+            "  /TABLE $top3 [COUNT F8.0, RESPONSES F8.0, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2] BY gender\n"
+            "  /CATEGORIES VARIABLES=$top3 TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        for g_code, g_lbl in [(1.0, "Male"), (2.0, "Female")]:
+            sub = df[df["gender"] == g_code]
+            vals = sub[top_vars].to_numpy()
+            per_code = {k: 0.0 for k in top_labels}
+            dedup_total = 0.0
+            base_n = 0.0
+            tot_resp = 0.0
+            for r in vals:
+                valid_list = [float(x) for x in r if not math.isnan(x)]
+                if valid_list:
+                    base_n += 1.0
+                    tot_resp += len(valid_list)
+                    dedup_total += len(set(valid_list))
+                    for k in valid_list:
+                        per_code[k] += 1.0
+            assert tot_resp > dedup_total, "expected duplicate mentions in test data"
+            ci_cnt = col_idx_matching(t["header"], g_lbl, "Count")
+            ci_rsp = col_idx_matching(t["header"], g_lbl, "Responses")
+            ci_cp = col_idx_matching(t["header"], g_lbl, "Column %")
+            ci_crp = col_idx_matching(t["header"], g_lbl, "Column Responses %")
+            for code, lbl in top_labels.items():
+                row = find_row_by_cat(t["rows"], lbl)
+                assert approx_eq(row[ci_cnt], per_code[code], 1e-6)
+                assert approx_eq(row[ci_rsp], per_code[code], 1e-6)
+                assert approx_eq(row[ci_cp], 100.0 * per_code[code] / base_n, 0.02)
+                assert approx_eq(row[ci_crp], 100.0 * per_code[code] / tot_resp, 0.02)
+            r_tot = find_row_by_cat(t["rows"], "Total")
+            # Total COUNT must remain unique respondent base while RESPONSES counts all mentions!
+            assert approx_eq(r_tot[ci_cnt], base_n, 1e-6)
+            assert approx_eq(r_tot[ci_rsp], tot_resp, 1e-6)
+            assert approx_eq(r_tot[ci_cp], 100.0, 0.01)
+            assert approx_eq(r_tot[ci_crp], 100.0, 0.01)
+
+    add("29_mrset_mcgroup_countduplicates_yes", c29)
+
+    # 30. Weighted MDGROUP banner table (fractional weights + weight<=0 cases dropped)
+    def c30(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_wt_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.2, RESPONSES F8.2, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2] BY region\n"
+            "  /CATEGORIES VARIABLES=$brands TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        pos = df[df["wt"] > 0]
+        for reg in ["North", "South"]:
+            sub = pos[pos["region"] == reg]
+            w = sub["wt"].to_numpy()
+            mat = (sub[aw_vars].to_numpy() == 1.0)
+            col_base = float(w[mat.any(axis=1)].sum())
+            col_resp = float((mat.sum(axis=1) * w).sum())
+            ci_cnt = col_idx_matching(t["header"], reg, "Count")
+            ci_rsp = col_idx_matching(t["header"], reg, "Responses")
+            ci_cp = col_idx_matching(t["header"], reg, "Column %")
+            ci_crp = col_idx_matching(t["header"], reg, "Column Responses %")
+            for j, v in enumerate(aw_vars):
+                lbl = aw_labels[v]
+                w_cnt = float(w[mat[:, j]].sum())
+                row = find_row_by_cat(t["rows"], lbl)
+                assert approx_eq(row[ci_cnt], w_cnt, 0.02)
+                assert approx_eq(row[ci_rsp], w_cnt, 0.02)
+                assert approx_eq(row[ci_cp], 100.0 * w_cnt / col_base, 0.02)
+                assert approx_eq(row[ci_crp], 100.0 * w_cnt / col_resp, 0.02)
+            r_tot = find_row_by_cat(t["rows"], "Total")
+            assert approx_eq(r_tot[ci_cnt], col_base, 0.02)
+            assert approx_eq(r_tot[ci_rsp], col_resp, 0.02)
+            assert approx_eq(r_tot[ci_cp], 100.0, 0.01)
+            assert approx_eq(r_tot[ci_crp], 100.0, 0.01)
+
+    add("30_mrset_weighted_mdgroup_banner", c30)
+
+    # 31. Stacked stub combining $brands + q_sat BY region + gender
+    def c31(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands + q_sat [COUNT F8.0, COLPCT.COUNT PCT40.1] BY region + gender.\n",
+            tmp,
+        )
+        t = tables[0]
+        for reg in ["North", "South"]:
+            sub = df[df["region"] == reg]
+            base_b = float((sub[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+            ci_c = col_idx_matching(t["header"], reg, "Count")
+            ci_p = col_idx_matching(t["header"], reg, "Column %")
+            r_apex = find_row_by_labels(t["rows"], [(0, "Brand Awareness"), (1, "Apex")])
+            cnt_apex = float((sub["aw_1"] == 1.0).sum())
+            assert approx_eq(r_apex[ci_c], cnt_apex, 1e-6)
+            assert approx_eq(r_apex[ci_p], 100.0 * cnt_apex / base_b, 0.06)
+            r_sat5 = find_row_by_labels(t["rows"], [(0, "Overall Satisfaction"), (1, "Very Satisfied")])
+            cnt_sat5 = float((sub["q_sat"] == 5.0).sum())
+            assert approx_eq(r_sat5[ci_c], cnt_sat5, 1e-6)
+            assert approx_eq(r_sat5[ci_p], 100.0 * cnt_sat5 / len(sub), 0.06)
+        for g_code, g_lbl in [(1.0, "Male"), (2.0, "Female")]:
+            sub = df[df["gender"] == g_code]
+            base_b = float((sub[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+            ci_c = col_idx_matching(t["header"], g_lbl, "Count")
+            ci_p = col_idx_matching(t["header"], g_lbl, "Column %")
+            r_crest = find_row_by_labels(t["rows"], [(0, "Brand Awareness"), (1, "Crest")])
+            cnt_crest = float((sub["aw_3"] == 1.0).sum())
+            assert approx_eq(r_crest[ci_c], cnt_crest, 1e-6)
+            assert approx_eq(r_crest[ci_p], 100.0 * cnt_crest / base_b, 0.06)
+
+    add("31_mrset_stacked_stub_and_banner", c31)
+
+    # 32. Nested banner ($brands BY region > gender) and nested stub (region > $brands BY gender)
+    def c32(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.0, COLPCT.COUNT PCT40.2] BY region > gender\n"
+            "  /TABLE region > $brands [COUNT F8.0] BY gender.\n",
+            tmp,
+        )
+        t_ban, t_stub = tables[0], tables[1]
+        for reg in ["North", "South"]:
+            for g_code, g_lbl in [(1.0, "Male"), (2.0, "Female")]:
+                sub = df[(df["region"] == reg) & (df["gender"] == g_code)]
+                base_n = float((sub[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+                ci_c = col_idx_matching(t_ban["header"], reg, g_lbl, "Count")
+                ci_p = col_idx_matching(t_ban["header"], reg, g_lbl, "Column %")
+                ci_stub = col_idx_matching(t_stub["header"], g_lbl, "Count")
+                for v in aw_vars:
+                    lbl = aw_labels[v]
+                    cnt = float((sub[v] == 1.0).sum())
+                    r_ban = find_row_by_cat(t_ban["rows"], lbl)
+                    assert approx_eq(r_ban[ci_c], cnt, 1e-6)
+                    assert approx_eq(r_ban[ci_p], 100.0 * cnt / base_n, 0.02)
+                    r_st = find_row_by_labels(t_stub["rows"], [(1, reg), (3, lbl)])
+                    assert approx_eq(r_st[ci_stub], cnt, 1e-6)
+
+    add("32_mrset_nested_banner_and_stub", c32)
+
+    # 33. MDGROUP x MDGROUP cross ($awareness BY $consideration)
+    def c33(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$awareness LABEL='Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /MDGROUP NAME=$consideration LABEL='Consideration' VARIABLES=co_1 TO co_4 VALUE=1\n"
+            "  /TABLE $awareness [COUNT F8.0, COLPCT.COUNT PCT40.2, ROWPCT.COUNT PCT40.2, TABLEPCT.COUNT PCT40.2] BY $consideration\n"
+            "  /CATEGORIES VARIABLES=$awareness TOTAL=YES\n"
+            "  /CATEGORIES VARIABLES=$consideration TOTAL=YES.\n",
+            tmp,
+        )
+        t = tables[0]
+        aw_mat = (df[aw_vars].to_numpy() == 1.0)
+        co_mat = (df[co_vars].to_numpy() == 1.0)
+        aw_any = aw_mat.any(axis=1)
+        co_any = co_mat.any(axis=1)
+        grand_base = float((aw_any & co_any).sum())
+
+        for j, cv in enumerate(co_vars):
+            c_lbl = co_labels[cv]
+            col_mask = co_mat[:, j]
+            col_base = float((aw_any & col_mask).sum())
+            ci_cnt = col_idx_matching(t["header"], c_lbl, "Count")
+            ci_cp = col_idx_matching(t["header"], c_lbl, "Column %")
+            ci_rp = col_idx_matching(t["header"], c_lbl, "Row %")
+            ci_tp = col_idx_matching(t["header"], c_lbl, "Table %")
+            for i, av in enumerate(aw_vars):
+                a_lbl = aw_labels[av]
+                row_mask = aw_mat[:, i]
+                row_base = float((row_mask & co_any).sum())
+                cnt = float((row_mask & col_mask).sum())
+                row = find_row_by_cat(t["rows"], a_lbl)
+                assert approx_eq(row[ci_cnt], cnt, 1e-6)
+                assert approx_eq(row[ci_cp], 100.0 * cnt / col_base, 0.02)
+                assert approx_eq(row[ci_rp], 100.0 * cnt / row_base, 0.02)
+                assert approx_eq(row[ci_tp], 100.0 * cnt / grand_base, 0.02)
+            r_tot = find_row_by_cat(t["rows"], "Total")
+            assert approx_eq(r_tot[ci_cnt], col_base, 1e-6)
+            assert approx_eq(r_tot[ci_cp], 100.0, 0.01)
+
+        ci_tot_cnt = col_idx_matching(t["header"], "Consideration: Total", "Count")
+        ci_tot_tp = col_idx_matching(t["header"], "Consideration: Total", "Table %")
+        r_tot = find_row_by_cat(t["rows"], "Total")
+        assert approx_eq(r_tot[ci_tot_cnt], grand_base, 1e-6)
+        assert approx_eq(r_tot[ci_tot_tp], 100.0, 0.01)
+
+    add("33_mrset_by_mrset_cross", c33)
+
+    # 34. MDGROUP with COMPARETEST TYPE=PROP ALPHA=0.05 (verified vs scipy.stats on respondent bases)
+    def c34(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$brands LABEL='Brand Awareness' VARIABLES=aw_1 TO aw_4 VALUE=1\n"
+            "  /TABLE $brands [COUNT F8.0, COLPCT.COUNT PCT40.1] BY region\n"
+            "  /CATEGORIES VARIABLES=$brands TOTAL=YES\n"
+            "  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE.\n",
+            tmp,
+        )
+        assert len(tables) == 2, f"expected main + comparison table, got {len(tables)}"
+        comp = tables[1]
+        assert comp["title"] == "Comparisons of Column Proportions"
+        # Total row must be excluded from comparison table
+        assert len(comp["rows"]) == len(aw_vars), f"expected {len(aw_vars)} rows, got {len(comp['rows'])}"
+
+        sub_n = df[df["region"] == "North"]
+        sub_s = df[df["region"] == "South"]
+        n_north = float((sub_n[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+        n_south = float((sub_s[aw_vars].to_numpy() == 1.0).any(axis=1).sum())
+
+        def sig_pair(c1, n1, c2, n2, alpha=0.05):
+            p1, p2 = c1 / n1, c2 / n2
+            pp = (c1 + c2) / (n1 + n2)
+            se = math.sqrt(pp * (1.0 - pp) * (1.0 / n1 + 1.0 / n2))
+            z = (p1 - p2) / se
+            pval = 2.0 * float(st.norm.sf(abs(z)))
+            return (p1 > p2) and (pval < alpha)
+
+        ci_a = col_idx_matching(comp["header"], "North", "(A)")
+        ci_b = col_idx_matching(comp["header"], "South", "(B)")
+        for v in aw_vars:
+            lbl = aw_labels[v]
+            c_n = float((sub_n[v] == 1.0).sum())
+            c_s = float((sub_s[v] == 1.0).sum())
+            exp_a = "B" if sig_pair(c_n, n_north, c_s, n_south) else ""
+            exp_b = "A" if sig_pair(c_s, n_south, c_n, n_north) else ""
+            row = find_row_by_cat(comp["rows"], lbl)
+            assert row[ci_a] == exp_a, f"{lbl} North(A): got {row[ci_a]!r} exp {exp_a!r}"
+            assert row[ci_b] == exp_b, f"{lbl} South(B): got {row[ci_b]!r} exp {exp_b!r}"
+
+    add("34_mrset_comparetest_prop_ztest", c34)
+
+    # 35. String MDGROUP (VALUE='Yes') in rows and in columns
+    def c35(tmp):
+        tables, _ = run_sps(
+            f"GET FILE='{sav_path}'.\n"
+            "CTABLES\n"
+            "  /MDGROUP NAME=$channels LABEL='Active Channels' VARIABLES=str_f1 TO str_f3 VALUE='Yes'\n"
+            "  /TABLE $channels [COUNT F8.0, COLPCT.COUNT PCT40.2, COLPCT.RESPONSES.COUNT PCT40.2] BY region\n"
+            "  /TABLE region [COUNT F8.0, ROWPCT.COUNT PCT40.2] BY $channels\n"
+            "  /CATEGORIES VARIABLES=$channels TOTAL=YES.\n",
+            tmp,
+        )
+        t_row, t_col = tables[0], tables[1]
+        for reg in ["North", "South"]:
+            sub = df[df["region"] == reg]
+            mat = (sub[str_vars].to_numpy() == "Yes")
+            base_n = float(mat.any(axis=1).sum())
+            tot_resp = float(mat.sum())
+            ci_cnt = col_idx_matching(t_row["header"], reg, "Count")
+            ci_cp = col_idx_matching(t_row["header"], reg, "Column %")
+            ci_crp = col_idx_matching(t_row["header"], reg, "Column Responses %")
+            r_reg = find_row_by_cat(t_col["rows"], reg)
+            for j, v in enumerate(str_vars):
+                lbl = str_labels[v]
+                cnt = float(mat[:, j].sum())
+                r_ch = find_row_by_cat(t_row["rows"], lbl)
+                assert approx_eq(r_ch[ci_cnt], cnt, 1e-6)
+                assert approx_eq(r_ch[ci_cp], 100.0 * cnt / base_n, 0.02)
+                assert approx_eq(r_ch[ci_crp], 100.0 * cnt / tot_resp, 0.02)
+                # Also verify MRSET in columns (region BY $channels)
+                ci_cc = col_idx_matching(t_col["header"], lbl, "Count")
+                ci_cr = col_idx_matching(t_col["header"], lbl, "Row %")
+                assert approx_eq(r_reg[ci_cc], cnt, 1e-6)
+                assert approx_eq(r_reg[ci_cr], 100.0 * cnt / base_n, 0.02)
+            r_tot = find_row_by_cat(t_row["rows"], "Total")
+            assert approx_eq(r_tot[ci_cnt], base_n, 1e-6)
+            ci_ctot = col_idx_matching(t_col["header"], "Active Channels: Total", "Count")
+            assert approx_eq(r_reg[ci_ctot], base_n, 1e-6)
+
+    add("35_mrset_string_mdgroup_and_columns", c35)
+
     return cases
 
 
@@ -766,6 +1288,27 @@ def main(argv):
         "spend": "Monthly Spend",
         "wt": "Survey Weight",
         "rare": "Rare Segment",
+        "aw_1": "Apex",
+        "aw_2": "Beacon",
+        "aw_3": "Crest",
+        "aw_4": "Delta",
+        "co_1": "Consider Apex",
+        "co_2": "Consider Beacon",
+        "co_3": "Consider Crest",
+        "co_4": "Consider Delta",
+        "top1": "First Feature",
+        "top2": "Second Feature",
+        "top3": "Third Feature",
+        "str_f1": "Mobile App",
+        "str_f2": "Web Portal",
+        "str_f3": "API Access",
+    }
+    top_vlabels = {
+        1.0: "Price",
+        2.0: "Quality",
+        3.0: "Design",
+        4.0: "Support",
+        5.0: "Speed",
     }
     val_labels = {
         "gender": {1.0: "Male", 2.0: "Female"},
@@ -787,6 +1330,9 @@ def main(argv):
             99.0: "Refused",
         },
         "q_rec": {1.0: "Yes", 2.0: "No"},
+        "top1": top_vlabels,
+        "top2": top_vlabels,
+        "top3": top_vlabels,
     }
     var_measure = {
         "gender": "nominal",
@@ -799,6 +1345,20 @@ def main(argv):
         "spend": "scale",
         "wt": "scale",
         "rare": "nominal",
+        "aw_1": "nominal",
+        "aw_2": "nominal",
+        "aw_3": "nominal",
+        "aw_4": "nominal",
+        "co_1": "nominal",
+        "co_2": "nominal",
+        "co_3": "nominal",
+        "co_4": "nominal",
+        "top1": "nominal",
+        "top2": "nominal",
+        "top3": "nominal",
+        "str_f1": "nominal",
+        "str_f2": "nominal",
+        "str_f3": "nominal",
     }
 
     with tempfile.TemporaryDirectory() as td:

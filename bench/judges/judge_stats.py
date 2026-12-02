@@ -27,6 +27,9 @@ import pyreadstat
 import scipy.stats as st
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from lifelines import CoxPHFitter, KaplanMeierFitter
+from lifelines.statistics import multivariate_logrank_test
+from lifelines.utils import restricted_mean_survival_time
 from statsmodels.stats.anova import anova_lm
 from statsmodels.stats.inter_rater import cohens_kappa
 from statsmodels.stats.stattools import durbin_watson
@@ -2296,6 +2299,1138 @@ def factor_cases():
 
 
 # --------------------------------------------------------------------------
+# M3: RELIABILITY
+
+
+def _cronbach_alpha(cov_mat):
+    k = cov_mat.shape[0]
+    v_tot = cov_mat.sum()
+    return (k / (k - 1.0)) * (1.0 - np.trace(cov_mat) / v_tot)
+
+
+def reliability_cases():
+    cases = []
+    rng = np.random.default_rng(301)
+    n = 48
+    k = 6
+    latent = rng.normal(0.0, 1.4, n)
+    loadings = np.array([0.85, 0.92, 0.78, 1.05, 0.72, 0.95])
+    offsets = np.array([3.2, 4.1, 2.8, 3.9, 4.5, 3.6])
+    data = {}
+    for j in range(k):
+        col = offsets[j] + loadings[j] * latent + rng.normal(0.0, 0.75, n)
+        data[f"q{j + 1}"] = col.round(3)
+    df = pd.DataFrame(data)
+    # Introduce missingness in 4 rows.
+    df.loc[3, "q2"] = np.nan
+    df.loc[11, "q5"] = np.nan
+    df.loc[24, "q1"] = np.nan
+    df.loc[39, "q6"] = np.nan
+
+    clean = df.dropna().to_numpy(dtype=float)
+    n_valid = clean.shape[0]
+    n_excl = n - n_valid
+    means = clean.mean(axis=0)
+    sds = clean.std(axis=0, ddof=1)
+    cov = np.cov(clean, rowvar=False, ddof=1)
+    corr = np.corrcoef(clean, rowvar=False)
+    alpha = _cronbach_alpha(cov)
+    alpha_std = (k / (k - 1.0)) * (1.0 - k / corr.sum())
+    scale_mean = means.sum()
+    scale_var = cov.sum()
+    scale_sd = math.sqrt(scale_var)
+    smc = 1.0 - 1.0 / np.diag(np.linalg.inv(corr))
+
+    # Two-way mixed consistency ICC
+    grand = clean.mean()
+    row_means = clean.mean(axis=1)
+    col_means = clean.mean(axis=0)
+    ss_b = k * np.sum((row_means - grand) ** 2)
+    ss_w = np.sum((clean - row_means[:, None]) ** 2)
+    ss_j = n_valid * np.sum((col_means - grand) ** 2)
+    ss_e = ss_w - ss_j
+    df_b = n_valid - 1
+    df_e = (n_valid - 1) * (k - 1)
+    ms_b = ss_b / df_b
+    ms_e = ss_e / df_e
+    icc_c1 = (ms_b - ms_e) / (ms_b + (k - 1) * ms_e)
+    icc_ck = (ms_b - ms_e) / ms_b
+    f_c = ms_b / ms_e
+    sig_c = float(st.f.sf(f_c, df_b, df_e))
+    fl_c = f_c / float(st.f.isf(0.025, df_b, df_e))
+    fu_c = f_c * float(st.f.isf(0.025, df_e, df_b))
+    c1_lo = (fl_c - 1.0) / (fl_c + k - 1.0)
+    c1_hi = (fu_c - 1.0) / (fu_c + k - 1.0)
+    ck_lo = (fl_c - 1.0) / fl_c
+    ck_hi = (fu_c - 1.0) / fu_c
+
+    case1 = Case(
+        "reliability_alpha_full",
+        "RELIABILITY",
+        df,
+        (
+            "RELIABILITY /VARIABLES=q1 TO q6 /SCALE('Attitude')=ALL /MODEL=ALPHA "
+            "/STATISTICS=DESCRIPTIVE SCALE CORR COVARIANCE "
+            "/SUMMARY=TOTAL MEANS VARIANCES CORR "
+            "/ICC=MODEL(MIXED) TYPE(CONSISTENCY) CIN(95)."
+        ),
+        meta=dict(variable_format={f"q{j + 1}": "F8.3" for j in range(k)}),
+    )
+    case1.check("Case Processing Summary", ["Valid"], 1, n_valid, "count")
+    case1.check("Case Processing Summary", ["Valid"], 2, 100.0 * n_valid / n)
+    case1.check("Case Processing Summary", ["Excluded"], 1, n_excl, "count")
+    case1.check("Case Processing Summary", ["Total"], 1, n, "count")
+    case1.check("Reliability Statistics", 0, 0, alpha)
+    case1.check("Reliability Statistics", 0, 1, alpha_std)
+    case1.check("Reliability Statistics", 0, 2, k, "count")
+    for j in range(k):
+        case1.check("Item Statistics", [f"q{j + 1}"], 1, float(means[j]))
+        case1.check("Item Statistics", [f"q{j + 1}"], 2, float(sds[j]))
+        case1.check("Item Statistics", [f"q{j + 1}"], 3, n_valid, "count")
+        sub_idx = [m for m in range(k) if m != j]
+        cov_del = cov[np.ix_(sub_idx, sub_idx)]
+        mean_del = scale_mean - means[j]
+        var_del = cov_del.sum()
+        citc = (cov[j, :].sum() - cov[j, j]) / math.sqrt(cov[j, j] * var_del)
+        alpha_del = _cronbach_alpha(cov_del)
+        case1.check("Item-Total Statistics", [f"q{j + 1}"], 1, float(mean_del))
+        case1.check("Item-Total Statistics", [f"q{j + 1}"], 2, float(var_del))
+        case1.check("Item-Total Statistics", [f"q{j + 1}"], 3, float(citc))
+        case1.check("Item-Total Statistics", [f"q{j + 1}"], 4, float(smc[j]))
+        case1.check("Item-Total Statistics", [f"q{j + 1}"], 5, float(alpha_del))
+    for i in range(k):
+        for j in range(i + 1, k):
+            case1.check("Inter-Item Correlation Matrix", [f"q{i + 1}"], j + 1, float(corr[i, j]))
+    case1.check("Scale Statistics", 0, 0, float(scale_mean))
+    case1.check("Scale Statistics", 0, 1, float(scale_var))
+    case1.check("Scale Statistics", 0, 2, float(scale_sd))
+    case1.check("Scale Statistics", 0, 3, k, "count")
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 1, float(icc_c1))
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 2, float(c1_lo))
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 3, float(c1_hi))
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 4, float(f_c))
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 5, df_b, "count")
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 6, df_e, "count")
+    case1.check("Intraclass Correlation Coefficient", ["Single Measures"], 7, sig_c)
+    case1.check("Intraclass Correlation Coefficient", ["Average Measures"], 1, float(icc_ck))
+    case1.check("Intraclass Correlation Coefficient", ["Average Measures"], 2, float(ck_lo))
+    case1.check("Intraclass Correlation Coefficient", ["Average Measures"], 3, float(ck_hi))
+    cases.append(case1)
+
+    # Case 2: Split-Half with unequal split (5 items: 3 vs 2)
+    df5 = df[["q1", "q2", "q3", "q4", "q5"]].dropna().reset_index(drop=True)
+    x5 = df5.to_numpy(dtype=float)
+    c5 = np.cov(x5, rowvar=False, ddof=1)
+    a1 = _cronbach_alpha(c5[:3, :3])
+    a2 = _cronbach_alpha(c5[3:, 3:])
+    v1 = c5[:3, :3].sum()
+    v2 = c5[3:, 3:].sum()
+    c12 = c5[:3, 3:].sum()
+    vt = c5.sum()
+    r12 = c12 / math.sqrt(v1 * v2)
+    sb_eq = 2.0 * r12 / (1.0 + r12)
+    tmp = (1.0 - r12 * r12) * (3.0 * 2.0) / 25.0
+    sb_uneq = (math.sqrt(r12**4 + 4.0 * r12**2 * tmp) - r12**2) / (2.0 * tmp)
+    guttman = 4.0 * c12 / vt
+
+    case2 = Case(
+        "reliability_split_unequal",
+        "RELIABILITY",
+        df5,
+        "RELIABILITY /VARIABLES=q1 q2 q3 q4 q5 /SCALE('Split5')=ALL /MODEL=SPLIT(3).",
+        meta=dict(variable_format={f"q{j}": "F8.3" for j in range(1, 6)}),
+    )
+    case2.check("Reliability Statistics", 0, 3, float(a1))
+    case2.check("Reliability Statistics", 1, 3, 3, "count")
+    case2.check("Reliability Statistics", 2, 3, float(a2))
+    case2.check("Reliability Statistics", 3, 3, 2, "count")
+    case2.check("Reliability Statistics", 4, 3, 5, "count")
+    case2.check("Reliability Statistics", 5, 3, float(r12))
+    case2.check("Reliability Statistics", 6, 3, float(sb_eq))
+    case2.check("Reliability Statistics", 7, 3, float(sb_uneq))
+    case2.check("Reliability Statistics", 8, 3, float(guttman))
+    cases.append(case2)
+
+    # Case 3: One-Way Random & Two-Way Absolute Agreement ICC
+    clean5 = x5
+    n5, k5 = clean5.shape
+    grand5 = clean5.mean()
+    rm5 = clean5.mean(axis=1)
+    cm5 = clean5.mean(axis=0)
+    ssb5 = k5 * np.sum((rm5 - grand5) ** 2)
+    ssw5 = np.sum((clean5 - rm5[:, None]) ** 2)
+    ssj5 = n5 * np.sum((cm5 - grand5) ** 2)
+    sse5 = ssw5 - ssj5
+    msb5 = ssb5 / (n5 - 1)
+    msw5 = ssw5 / (n5 * (k5 - 1))
+    msj5 = ssj5 / (k5 - 1)
+    mse5 = sse5 / ((n5 - 1) * (k5 - 1))
+    icc11 = (msb5 - msw5) / (msb5 + (k5 - 1) * msw5)
+    icc1k = (msb5 - msw5) / msb5
+    f1 = msb5 / msw5
+    sig1 = float(st.f.sf(f1, n5 - 1, n5 * (k5 - 1)))
+
+    case3 = Case(
+        "reliability_icc_oneway",
+        "RELIABILITY",
+        df5,
+        "RELIABILITY /VARIABLES=q1 TO q5 /ICC=MODEL(ONEWAY) CIN(95).",
+        meta=dict(variable_format={f"q{j}": "F8.3" for j in range(1, 6)}),
+    )
+    case3.check("Intraclass Correlation Coefficient", ["Single Measures"], 1, float(icc11))
+    case3.check("Intraclass Correlation Coefficient", ["Single Measures"], 4, float(f1))
+    case3.check("Intraclass Correlation Coefficient", ["Single Measures"], 7, sig1)
+    case3.check("Intraclass Correlation Coefficient", ["Average Measures"], 1, float(icc1k))
+    cases.append(case3)
+
+    icc21 = (msb5 - mse5) / (msb5 + (k5 - 1) * mse5 + (k5 / n5) * (msj5 - mse5))
+    icc2k = (msb5 - mse5) / (msb5 + (msj5 - mse5) / n5)
+    f2 = msb5 / mse5
+    sig2 = float(st.f.sf(f2, n5 - 1, (n5 - 1) * (k5 - 1)))
+
+    case4 = Case(
+        "reliability_icc_absolute",
+        "RELIABILITY",
+        df5,
+        "RELIABILITY /VARIABLES=q1 TO q5 /ICC=MODEL(RANDOM) TYPE(ABSOLUTE) CIN(95).",
+        meta=dict(variable_format={f"q{j}": "F8.3" for j in range(1, 6)}),
+    )
+    case4.check("Intraclass Correlation Coefficient", ["Single Measures"], 1, float(icc21))
+    case4.check("Intraclass Correlation Coefficient", ["Single Measures"], 4, float(f2))
+    case4.check("Intraclass Correlation Coefficient", ["Single Measures"], 7, sig2)
+    case4.check("Intraclass Correlation Coefficient", ["Average Measures"], 1, float(icc2k))
+    cases.append(case4)
+
+    # Case 5: Weighted reliability (case weights > 1)
+    df_w = df5.copy()
+    df_w["wt"] = rng.integers(1, 5, size=len(df_w)).astype(float)
+    w_arr = df_w["wt"].to_numpy()
+    sw = w_arr.sum()
+    x_w = df_w[["q1", "q2", "q3", "q4", "q5"]].to_numpy(dtype=float)
+    mu_w = (w_arr[:, None] * x_w).sum(axis=0) / sw
+    diff_w = x_w - mu_w
+    cov_w = (diff_w.T * w_arr) @ diff_w / (sw - 1.0)
+    sd_w = np.sqrt(np.diag(cov_w))
+    corr_w = cov_w / np.outer(sd_w, sd_w)
+    alpha_w = _cronbach_alpha(cov_w)
+    alpha_std_w = (5.0 / 4.0) * (1.0 - 5.0 / corr_w.sum())
+    case5 = Case(
+        "reliability_weighted",
+        "RELIABILITY",
+        df_w,
+        "RELIABILITY /VARIABLES=q1 TO q5 /STATISTICS=DESCRIPTIVE SCALE /SUMMARY=TOTAL.",
+        weight="wt",
+        meta=dict(variable_format={**{f"q{j}": "F8.3" for j in range(1, 6)}, "wt": "F4.0"}),
+    )
+    case5.check("Case Processing Summary", ["Valid"], 1, int(round(sw)), "count")
+    case5.check("Reliability Statistics", 0, 0, float(alpha_w))
+    case5.check("Reliability Statistics", 0, 1, float(alpha_std_w))
+    case5.check("Scale Statistics", 0, 0, float(mu_w.sum()))
+    case5.check("Scale Statistics", 0, 1, float(cov_w.sum()))
+    for j in range(5):
+        case5.check("Item Statistics", [f"q{j + 1}"], 1, float(mu_w[j]))
+        case5.check("Item Statistics", [f"q{j + 1}"], 2, float(sd_w[j]))
+    cases.append(case5)
+
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M3: KM (Kaplan-Meier Survival Analysis — verified against lifelines)
+
+
+def km_cases():
+    cases = []
+    rng = np.random.default_rng(302)
+
+    # Case 1: Two-group survival with censoring, verified against lifelines
+    n_per = 18
+    t1 = np.round(rng.exponential(scale=8.0, size=n_per) + 1.0, 2)
+    e1 = (rng.random(n_per) < 0.78).astype(float)
+    t2 = np.round(rng.exponential(scale=18.0, size=n_per) + 1.0, 2)
+    e2 = (rng.random(n_per) < 0.67).astype(float)
+    # Guarantee enough events so both groups have finite medians
+    e1[:12] = 1.0
+    e2[:12] = 1.0
+    df = pd.DataFrame(
+        {
+            "time": np.concatenate([t1, t2]),
+            "status": np.concatenate([e1, e2]),
+            "arm": np.concatenate([np.ones(n_per), np.full(n_per, 2.0)]),
+        }
+    )
+
+    case1 = Case(
+        "km_two_group",
+        "KM",
+        df,
+        (
+            "KM time BY arm /STATUS=status(1) "
+            "/COMPARE=LOGRANK BRESLOW TARONE /PERCENTILES /PLOT=SURVIVAL."
+        ),
+        meta=dict(
+            variable_format={"time": "F8.2", "status": "F4.0", "arm": "F4.0"},
+        ),
+    )
+
+    for g_idx, g_val in enumerate([1.0, 2.0]):
+        sub = df[df["arm"] == g_val]
+        kmf = KaplanMeierFitter().fit(sub["time"], sub["status"])
+        n_tot = len(sub)
+        n_ev = int(sub["status"].sum())
+        n_cens = n_tot - n_ev
+        lbl = f"{int(g_val)}"
+        case1.check("Case Processing Summary", [lbl], 1, n_tot, "count")
+        case1.check("Case Processing Summary", [lbl], 2, n_ev, "count")
+        case1.check("Case Processing Summary", [lbl], 3, n_cens, "count")
+        case1.check("Case Processing Summary", [lbl], 4, 100.0 * n_cens / n_tot)
+
+        rmst = float(restricted_mean_survival_time(kmf, t=float(sub["time"].max())))
+        med = float(kmf.median_survival_time_)
+        case1.check("Means and Medians for Survival Time", [lbl], 1, rmst)
+        if math.isfinite(med):
+            case1.check("Means and Medians for Survival Time", [lbl], 5, med)
+
+        # Verify survival probabilities & Greenwood SEs at event times
+        ev_table = kmf.event_table
+        ev_times = ev_table[ev_table["observed"] > 0].index.to_numpy()
+        # Check first 4 event survival values & Greenwood SEs against lifelines
+        # Compute survival table row offset for group g_idx
+        n_steps_prev = 0
+        if g_idx == 1:
+            sub0 = df[df["arm"] == 1.0]
+            # distinct (time, event/censored) rows in group 0
+            for _, grp_t in sub0.groupby("time"):
+                if (grp_t["status"] == 1).any():
+                    n_steps_prev += 1
+                if (grp_t["status"] == 0).any():
+                    n_steps_prev += 1
+        # Map each event time to its exact row index in Survival Table for this group
+        row_cursor = n_steps_prev
+        checked_ev = 0
+        gw_sum = 0.0
+        for t_val, grp_t in sub.groupby("time", sort=True):
+            has_ev = (grp_t["status"] == 1).any()
+            has_ce = (grp_t["status"] == 0).any()
+            if has_ev:
+                s_hat = float(kmf.survival_function_at_times(t_val).iloc[0])
+                at_r = float(ev_table.loc[t_val, "at_risk"])
+                obs_d = float(ev_table.loc[t_val, "observed"])
+                if at_r > obs_d:
+                    gw_sum += obs_d / (at_r * (at_r - obs_d))
+                se_hat = s_hat * math.sqrt(gw_sum) if (s_hat > 0 and at_r > obs_d) else 0.0
+                if checked_ev < 5:
+                    case1.check("Survival Table", row_cursor, 3, s_hat)
+                    case1.check("Survival Table", row_cursor, 4, se_hat)
+                    checked_ev += 1
+                row_cursor += 1
+            if has_ce:
+                row_cursor += 1
+
+    # Compare Log Rank, Breslow, Tarone-Ware directly against lifelines
+    for label, weightings in [
+        ("Log Rank (Mantel-Cox)", None),
+        ("Breslow (Generalized Wilcoxon)", "wilcoxon"),
+        ("Tarone-Ware", "tarone-ware"),
+    ]:
+        res = multivariate_logrank_test(df["time"], df["arm"], df["status"], weightings=weightings)
+        case1.check("Overall Comparisons", [label], 1, float(res.test_statistic))
+        case1.check("Overall Comparisons", [label], 2, 1, "count")
+        case1.check("Overall Comparisons", [label], 3, float(res.p_value))
+    cases.append(case1)
+
+    # Case 2: Three-group survival (2 df) against lifelines
+    t_all = []
+    e_all = []
+    g_all = []
+    for g, scale in [(1.0, 6.0), (2.0, 12.0), (3.0, 22.0)]:
+        ts = np.round(rng.exponential(scale=scale, size=15) + 0.5, 2)
+        es = (rng.random(15) < 0.75).astype(float)
+        es[:10] = 1.0
+        t_all.append(ts)
+        e_all.append(es)
+        g_all.append(np.full(15, g))
+    df3 = pd.DataFrame(
+        {
+            "time": np.concatenate(t_all),
+            "status": np.concatenate(e_all),
+            "grp": np.concatenate(g_all),
+        }
+    )
+    case2 = Case(
+        "km_three_group",
+        "KM",
+        df3,
+        "KM time BY grp /STATUS=status(1) /COMPARE=LOGRANK BRESLOW TARONE.",
+        meta=dict(variable_format={"time": "F8.2", "status": "F4.0", "grp": "F4.0"}),
+    )
+    for g in [1.0, 2.0, 3.0]:
+        sub = df3[df3["grp"] == g]
+        kmf = KaplanMeierFitter().fit(sub["time"], sub["status"])
+        lbl = f"{int(g)}"
+        rmst = float(restricted_mean_survival_time(kmf, t=float(sub["time"].max())))
+        med = float(kmf.median_survival_time_)
+        case2.check("Means and Medians for Survival Time", [lbl], 1, rmst)
+        if math.isfinite(med):
+            case2.check("Means and Medians for Survival Time", [lbl], 5, med)
+    for label, weightings in [
+        ("Log Rank (Mantel-Cox)", None),
+        ("Breslow (Generalized Wilcoxon)", "wilcoxon"),
+        ("Tarone-Ware", "tarone-ware"),
+    ]:
+        res = multivariate_logrank_test(df3["time"], df3["grp"], df3["status"], weightings=weightings)
+        case2.check("Overall Comparisons", [label], 1, float(res.test_statistic))
+        case2.check("Overall Comparisons", [label], 2, 2, "count")
+        case2.check("Overall Comparisons", [label], 3, float(res.p_value))
+    cases.append(case2)
+
+    # Case 3: Stratified pooled Log-Rank & Percentiles
+    rows_s = []
+    for st_val in [1.0, 2.0]:
+        for g_val, sc in [(1.0, 5.0 * st_val), (2.0, 11.0 * st_val)]:
+            ts = np.round(rng.exponential(scale=sc, size=12) + 0.5, 2)
+            es = (rng.random(12) < 0.8).astype(float)
+            es[:8] = 1.0
+            for t_i, e_i in zip(ts, es):
+                rows_s.append((float(t_i), float(e_i), g_val, st_val))
+    df_st = pd.DataFrame(rows_s, columns=["time", "status", "arm", "stratum"])
+    # Analytical pooled stratified log-rank
+    u_tot = 0.0
+    v_tot = 0.0
+    for _, sdf in df_st.groupby("stratum"):
+        times_s = sorted(sdf["time"].unique())
+        for tv in times_s:
+            at_r = sdf[sdf["time"] >= tv]
+            n1 = (at_r["arm"] == 1.0).sum()
+            n2 = (at_r["arm"] == 2.0).sum()
+            nt = n1 + n2
+            ev_t = sdf[(sdf["time"] == tv) & (sdf["status"] == 1.0)]
+            d1 = (ev_t["arm"] == 1.0).sum()
+            dt = len(ev_t)
+            if dt > 0 and nt > 1:
+                u_tot += d1 - dt * (n1 / nt)
+                v_tot += (dt * (nt - dt) / (nt - 1.0)) * (n1 / nt) * (n2 / nt)
+    chi2_pooled = (u_tot**2) / v_tot
+    sig_pooled = float(st.chi2.sf(chi2_pooled, 1))
+
+    case3 = Case(
+        "km_stratified_pooled",
+        "KM",
+        df_st,
+        "KM time BY arm /STATUS=status(1) /STRATA=stratum /COMPARE=LOGRANK POOLED /PERCENTILES.",
+        meta=dict(
+            variable_format={"time": "F8.2", "status": "F4.0", "arm": "F4.0", "stratum": "F4.0"}
+        ),
+    )
+    case3.check("Overall Comparisons", ["Log Rank (Mantel-Cox)"], 1, chi2_pooled)
+    case3.check("Overall Comparisons", ["Log Rank (Mantel-Cox)"], 2, 1, "count")
+    case3.check("Overall Comparisons", ["Log Rank (Mantel-Cox)"], 3, sig_pooled)
+    for s_idx, st_val in enumerate([1.0, 2.0]):
+        for g_idx, g_val in enumerate([1.0, 2.0]):
+            sub = df_st[(df_st["stratum"] == st_val) & (df_st["arm"] == g_val)]
+            kmf = KaplanMeierFitter().fit(sub["time"], sub["status"])
+            row_idx = s_idx * 2 + g_idx
+            rmst = float(restricted_mean_survival_time(kmf, t=float(sub["time"].max())))
+            med = float(kmf.median_survival_time_)
+            case3.check("Means and Medians for Survival Time", row_idx, 2, rmst)
+            if math.isfinite(med):
+                case3.check("Means and Medians for Survival Time", row_idx, 6, med)
+                case3.check("Percentiles", row_idx, 4, med)
+    cases.append(case3)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M3: COXREG (Cox Proportional Hazards Regression — verified against lifelines)
+
+
+def coxreg_cases():
+    cases = []
+    rng = np.random.default_rng(303)
+
+    # Case 1: 2 continuous covariates, continuous unique event times (Breslow == Efron exactly)
+    n = 65
+    age = rng.normal(55.0, 10.0, n).round(3)
+    bio = rng.normal(0.0, 1.2, n).round(3)
+    lin = 0.045 * (age - 55.0) - 0.65 * bio
+    # Unique continuous times so no tie-handling difference exists
+    u = rng.uniform(0.02, 0.98, n)
+    raw_time = -np.log(u) / (0.08 * np.exp(lin))
+    time = np.round(raw_time + np.arange(n) * 1e-4, 5)
+    status = (rng.random(n) < 0.78).astype(float)
+    df1 = pd.DataFrame({"time": time, "status": status, "age": age, "bio": bio})
+
+    cph1 = CoxPHFitter().fit(
+        df1, duration_col="time", event_col="status", fit_options={"precision": 1e-12}
+    )
+    lr1 = cph1.log_likelihood_ratio_test()
+    ci1 = np.exp(cph1.confidence_intervals_)
+
+    case1 = Case(
+        "coxreg_two_cov",
+        "COXREG",
+        df1,
+        "COXREG time /STATUS=status(1) /METHOD=ENTER age bio /PRINT=CI(95).",
+        meta=dict(
+            variable_format={"time": "F10.5", "status": "F4.0", "age": "F8.3", "bio": "F8.3"},
+        ),
+    )
+    case1.check("Case Processing Summary", ["Event"], 1, int(status.sum()), "count")
+    case1.check("Case Processing Summary", ["Censored"], 1, int(n - status.sum()), "count")
+    case1.check("Case Processing Summary", ["Total Available"], 1, n, "count")
+    case1.check("Omnibus Tests of Model Coefficients", 0, 0, float(-2.0 * cph1.log_likelihood_))
+    case1.check("Omnibus Tests of Model Coefficients", 0, 4, float(lr1.test_statistic))
+    case1.check("Omnibus Tests of Model Coefficients", 0, 5, 2, "count")
+    case1.check("Omnibus Tests of Model Coefficients", 0, 6, float(lr1.p_value))
+    for cov in ["age", "bio"]:
+        b = float(cph1.params_[cov])
+        se = float(cph1.standard_errors_[cov])
+        wald = (b / se) ** 2
+        sig = float(cph1.summary.loc[cov, "p"])
+        hr = float(cph1.hazard_ratios_[cov])
+        lo = float(ci1.loc[cov].iloc[0])
+        hi = float(ci1.loc[cov].iloc[1])
+        case1.check("Variables in the Equation", [cov], 1, b)
+        case1.check("Variables in the Equation", [cov], 2, se)
+        case1.check("Variables in the Equation", [cov], 3, wald)
+        case1.check("Variables in the Equation", [cov], 4, 1, "count")
+        case1.check("Variables in the Equation", [cov], 5, sig)
+        case1.check("Variables in the Equation", [cov], 6, hr)
+        case1.check("Variables in the Equation", [cov], 7, lo)
+        case1.check("Variables in the Equation", [cov], 8, hi)
+    cases.append(case1)
+
+    # Case 2: 3 covariates with missing values & 99% CI
+    n2 = 85
+    x1 = rng.normal(0.0, 1.0, n2).round(3)
+    x2 = rng.normal(2.0, 1.5, n2).round(3)
+    x3 = rng.binomial(1, 0.5, n2).astype(float)
+    lin2 = 0.55 * x1 - 0.35 * (x2 - 2.0) + 0.8 * x3
+    u2 = rng.uniform(0.02, 0.98, n2)
+    t2 = np.round(-np.log(u2) / (0.1 * np.exp(lin2)) + np.arange(n2) * 1e-4, 5)
+    ev2 = (rng.random(n2) < 0.72).astype(float)
+    df2 = pd.DataFrame({"t": t2, "ev": ev2, "x1": x1, "x2": x2, "x3": x3})
+    df2.loc[4, "x1"] = np.nan
+    df2.loc[19, "x2"] = np.nan
+    df2.loc[40, "t"] = np.nan
+
+    clean2 = df2.dropna()
+    cph2 = CoxPHFitter(alpha=0.01).fit(
+        clean2, duration_col="t", event_col="ev", fit_options={"precision": 1e-12}
+    )
+    lr2 = cph2.log_likelihood_ratio_test()
+    ci2 = np.exp(cph2.confidence_intervals_)
+
+    case2 = Case(
+        "coxreg_three_cov_ci99",
+        "COXREG",
+        df2,
+        "COXREG t /STATUS=ev(1) /METHOD=ENTER x1 x2 x3 /PRINT=CI(99).",
+        meta=dict(
+            variable_format={
+                "t": "F10.5",
+                "ev": "F4.0",
+                "x1": "F8.3",
+                "x2": "F8.3",
+                "x3": "F4.0",
+            },
+        ),
+    )
+    case2.check("Case Processing Summary", ["Total Available"], 1, len(clean2), "count")
+    case2.check("Case Processing Summary", ["Cases Dropped"], 1, 3, "count")
+    case2.check("Omnibus Tests of Model Coefficients", 0, 0, float(-2.0 * cph2.log_likelihood_))
+    case2.check("Omnibus Tests of Model Coefficients", 0, 4, float(lr2.test_statistic))
+    case2.check("Omnibus Tests of Model Coefficients", 0, 5, 3, "count")
+    case2.check("Omnibus Tests of Model Coefficients", 0, 6, float(lr2.p_value))
+    for cov in ["x1", "x2", "x3"]:
+        b = float(cph2.params_[cov])
+        se = float(cph2.standard_errors_[cov])
+        wald = (b / se) ** 2
+        sig = float(cph2.summary.loc[cov, "p"])
+        hr = float(cph2.hazard_ratios_[cov])
+        lo = float(ci2.loc[cov].iloc[0])
+        hi = float(ci2.loc[cov].iloc[1])
+        case2.check("Variables in the Equation", [cov], 1, b)
+        case2.check("Variables in the Equation", [cov], 2, se)
+        case2.check("Variables in the Equation", [cov], 3, wald)
+        case2.check("Variables in the Equation", [cov], 5, sig)
+        case2.check("Variables in the Equation", [cov], 6, hr)
+        case2.check("Variables in the Equation", [cov], 7, lo)
+        case2.check("Variables in the Equation", [cov], 8, hi)
+    cases.append(case2)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M3: MIXED (Linear Mixed-Effects Models — verified against statsmodels MixedLM)
+
+
+def _fit_mixed_tight(formula, df, group_col, re_formula=None, reml=True, free=None):
+    import warnings
+
+    # Note: statsmodels' Powell optimizer ignores `free` covariance constraints.
+    methods = ["bfgs", "lbfgs"] if free is not None else ["bfgs", "lbfgs", "powell"]
+    best = None
+    for meth in methods:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mod = smf.mixedlm(formula, df, groups=df[group_col], re_formula=re_formula)
+                kw = {"reml": reml, "method": meth}
+                if free is not None:
+                    kw["free"] = free
+                if meth == "bfgs":
+                    kw["gtol"] = 1e-12
+                res = mod.fit(**kw)
+                if math.isfinite(res.llf) and (best is None or res.llf > best.llf):
+                    best = res
+        except Exception:
+            continue
+    return best
+
+
+def _exact_gls_se(df, group_col, x_cols, z_cols, cov_re, scale):
+    p = len(x_cols)
+    H = np.zeros((p, p))
+    for _, grp in df.groupby(group_col):
+        X = np.column_stack([np.ones(len(grp)) if c == "1" else grp[c].to_numpy(dtype=float) for c in x_cols])
+        Z = np.column_stack([np.ones(len(grp)) if c == "1" else grp[c].to_numpy(dtype=float) for c in z_cols])
+        V = scale * np.eye(len(grp)) + Z @ cov_re @ Z.T
+        H += X.T @ np.linalg.solve(V, X)
+    return np.sqrt(np.diag(np.linalg.inv(H)))
+
+
+def mixed_cases():
+    cases = []
+    rng = np.random.default_rng(304)
+
+    # Case 1: Random-intercept REML (balanced 15 subjects x 8 obs = 120 rows)
+    rows = []
+    for g in range(1, 16):
+        u0 = rng.normal(0.0, 2.2)
+        for _ in range(8):
+            x1 = round(float(rng.normal(0.0, 1.5)), 3)
+            x2 = round(float(rng.normal(3.0, 1.0)), 3)
+            y = round(float(12.0 + 1.8 * x1 - 0.9 * x2 + u0 + rng.normal(0.0, 1.1)), 3)
+            rows.append((float(g), x1, x2, y))
+    df1 = pd.DataFrame(rows, columns=["subj", "x1", "x2", "y"])
+    m1 = _fit_mixed_tight("y ~ x1 + x2", df1, "subj", reml=True)
+    se1 = _exact_gls_se(df1, "subj", ["1", "x1", "x2"], ["1"], m1.cov_re.to_numpy(), m1.scale)
+    assert np.allclose(se1, m1.bse_fe.to_numpy(), atol=1e-4)
+
+    case1 = Case(
+        "mixed_ri_reml",
+        "MIXED",
+        df1,
+        (
+            "MIXED y WITH x1 x2 /FIXED=x1 x2 "
+            "/RANDOM=INTERCEPT | SUBJECT(subj) COVTYPE(VC) /METHOD=REML /PRINT=SOLUTION TESTCOV."
+        ),
+        meta=dict(
+            variable_format={"subj": "F4.0", "x1": "F8.3", "x2": "F8.3", "y": "F8.3"},
+        ),
+    )
+    case1.check("Information Criteria", ["-2 Restricted Log Likelihood"], 1, float(-2.0 * m1.llf))
+    for idx, pname in enumerate(["Intercept", "x1", "x2"]):
+        est = float(m1.fe_params[pname])
+        se = float(se1[idx])
+        tval = est / se
+        case1.check("Estimates of Fixed Effects", [pname], 1, est)
+        case1.check("Estimates of Fixed Effects", [pname], 2, se)
+        case1.check("Estimates of Fixed Effects", [pname], 4, tval)
+        case1.check("Type III Tests of Fixed Effects", [pname], 3, tval * tval)
+    case1.check("Estimates of Covariance Parameters", ["Residual"], 1, float(m1.scale))
+    case1.check("Estimates of Covariance Parameters", ["Intercept"], 1, float(m1.cov_re.iloc[0, 0]))
+    cases.append(case1)
+
+    # Case 2: Random-intercept ML on unbalanced clusters
+    rows2 = []
+    cluster_sizes = [4, 6, 8, 5, 9, 7, 6, 10, 5, 8, 4, 7, 6, 9]
+    for g, sz in enumerate(cluster_sizes, start=1):
+        u0 = rng.normal(0.0, 1.8)
+        for _ in range(sz):
+            x = round(float(rng.normal(2.0, 1.2)), 3)
+            y = round(float(5.5 + 2.4 * x + u0 + rng.normal(0.0, 0.9)), 3)
+            rows2.append((float(g), x, y))
+    df2 = pd.DataFrame(rows2, columns=["cluster", "x", "y"])
+    m2 = _fit_mixed_tight("y ~ x", df2, "cluster", reml=False)
+    se2 = _exact_gls_se(df2, "cluster", ["1", "x"], ["1"], m2.cov_re.to_numpy(), m2.scale)
+    assert np.allclose(se2, m2.bse_fe.to_numpy(), atol=1e-4)
+
+    case2 = Case(
+        "mixed_ri_ml_unbalanced",
+        "MIXED",
+        df2,
+        (
+            "MIXED y WITH x /FIXED=x "
+            "/RANDOM=INTERCEPT | SUBJECT(cluster) COVTYPE(VC) /METHOD=ML /PRINT=SOLUTION TESTCOV."
+        ),
+        meta=dict(variable_format={"cluster": "F4.0", "x": "F8.3", "y": "F8.3"}),
+    )
+    neg2ll_ml = float(-2.0 * m2.llf)
+    k_ml = 2 + 2  # 2 fixed + 2 variance components
+    case2.check("Information Criteria", ["-2 Log Likelihood"], 1, neg2ll_ml)
+    case2.check("Information Criteria", ["Akaike's Information Criterion (AIC)"], 1, neg2ll_ml + 2 * k_ml)
+    case2.check(
+        "Information Criteria",
+        ["Schwarz's Bayesian Criterion (BIC)"],
+        1,
+        neg2ll_ml + k_ml * math.log(len(df2)),
+    )
+    for idx, pname in enumerate(["Intercept", "x"]):
+        est = float(m2.fe_params[pname])
+        se = float(se2[idx])
+        case2.check("Estimates of Fixed Effects", [pname], 1, est)
+        case2.check("Estimates of Fixed Effects", [pname], 2, se)
+        case2.check("Estimates of Fixed Effects", [pname], 4, est / se)
+    case2.check("Estimates of Covariance Parameters", ["Residual"], 1, float(m2.scale))
+    case2.check("Estimates of Covariance Parameters", ["Intercept"], 1, float(m2.cov_re.iloc[0, 0]))
+    cases.append(case2)
+
+    # Case 3: Random intercept + random slope with Unstructured covariance (REML)
+    rows3 = []
+    cov_true = np.array([[4.0, 0.9], [0.9, 1.2]])
+    for g in range(1, 21):
+        u0, u1 = rng.multivariate_normal([0.0, 0.0], cov_true)
+        for t_idx in range(7):
+            t_val = float(t_idx) - 3.0
+            y = round(float(20.0 + 3.2 * t_val + u0 + u1 * t_val + rng.normal(0.0, 1.0)), 3)
+            rows3.append((float(g), t_val, y))
+    df3 = pd.DataFrame(rows3, columns=["id", "time", "y"])
+    m3 = _fit_mixed_tight("y ~ time", df3, "id", re_formula="~time", reml=True)
+    se3 = _exact_gls_se(df3, "id", ["1", "time"], ["1", "time"], m3.cov_re.to_numpy(), m3.scale)
+    assert np.allclose(se3, m3.bse_fe.to_numpy(), atol=1e-4)
+
+    case3 = Case(
+        "mixed_ri_rs_un",
+        "MIXED",
+        df3,
+        (
+            "MIXED y WITH time /FIXED=time "
+            "/RANDOM=INTERCEPT time | SUBJECT(id) COVTYPE(UN) /METHOD=REML /PRINT=SOLUTION TESTCOV."
+        ),
+        meta=dict(variable_format={"id": "F4.0", "time": "F6.1", "y": "F8.3"}),
+    )
+    case3.check("Information Criteria", ["-2 Restricted Log Likelihood"], 1, float(-2.0 * m3.llf))
+    for idx, pname in enumerate(["Intercept", "time"]):
+        est = float(m3.fe_params[pname])
+        se = float(se3[idx])
+        case3.check("Estimates of Fixed Effects", [pname], 1, est)
+        case3.check("Estimates of Fixed Effects", [pname], 2, se)
+        case3.check("Estimates of Fixed Effects", [pname], 4, est / se)
+    case3.check("Estimates of Covariance Parameters", ["Residual"], 1, float(m3.scale))
+    case3.check("Estimates of Covariance Parameters", ["UN (1,1)"], 1, float(m3.cov_re.iloc[0, 0]))
+    case3.check("Estimates of Covariance Parameters", ["UN (2,1)"], 1, float(m3.cov_re.iloc[1, 0]))
+    case3.check("Estimates of Covariance Parameters", ["UN (2,2)"], 1, float(m3.cov_re.iloc[1, 1]))
+    cases.append(case3)
+
+    # Case 4: Random intercept + random slope with Variance Components (diagonal COVTYPE(VC))
+    from statsmodels.regression.mixed_linear_model import MixedLMParams
+
+    free_vc = MixedLMParams.from_components(np.ones(2), np.eye(2))
+    m3_vc = _fit_mixed_tight("y ~ time", df3, "id", re_formula="~time", reml=True, free=free_vc)
+    se3_vc = _exact_gls_se(
+        df3, "id", ["1", "time"], ["1", "time"], m3_vc.cov_re.to_numpy(), m3_vc.scale
+    )
+    case3_vc = Case(
+        "mixed_ri_rs_vc",
+        "MIXED",
+        df3,
+        (
+            "MIXED y WITH time /FIXED=time "
+            "/RANDOM=INTERCEPT time | SUBJECT(id) COVTYPE(VC) /METHOD=REML /PRINT=SOLUTION TESTCOV."
+        ),
+        meta=dict(variable_format={"id": "F4.0", "time": "F6.1", "y": "F8.3"}),
+    )
+    case3_vc.check(
+        "Information Criteria", ["-2 Restricted Log Likelihood"], 1, float(-2.0 * m3_vc.llf)
+    )
+    for idx, pname in enumerate(["Intercept", "time"]):
+        est = float(m3_vc.fe_params[pname])
+        se = float(se3_vc[idx])
+        case3_vc.check("Estimates of Fixed Effects", [pname], 1, est)
+        case3_vc.check("Estimates of Fixed Effects", [pname], 2, se)
+        case3_vc.check("Estimates of Fixed Effects", [pname], 4, est / se)
+    case3_vc.check("Estimates of Covariance Parameters", ["Residual"], 1, float(m3_vc.scale))
+    case3_vc.check(
+        "Estimates of Covariance Parameters", ["Intercept"], 1, float(m3_vc.cov_re.iloc[0, 0])
+    )
+    case3_vc.check(
+        "Estimates of Covariance Parameters", ["time"], 1, float(m3_vc.cov_re.iloc[1, 1])
+    )
+    cases.append(case3_vc)
+
+    # Case 5: Fixed factor (BY trt) + covariate + random intercept (REML)
+    rows4 = []
+    for g in range(1, 17):
+        u0 = rng.normal(0.0, 1.5)
+        trt = 1.0 if g <= 8 else 2.0
+        for _ in range(6):
+            x = round(float(rng.normal(0.0, 1.0)), 3)
+            eff = 2.5 if trt == 1.0 else 0.0
+            y = round(float(10.0 + eff + 1.4 * x + u0 + rng.normal(0.0, 0.8)), 3)
+            rows4.append((float(g), trt, x, y))
+    df4 = pd.DataFrame(rows4, columns=["subj", "trt", "x", "y"])
+    # Match SPSS reference coding (last level trt=2 is reference -> indicator I(trt==1))
+    df4_fit = df4.copy()
+    df4_fit["trt1"] = (df4_fit["trt"] == 1.0).astype(float)
+    m4 = _fit_mixed_tight("y ~ trt1 + x", df4_fit, "subj", reml=True)
+    se4 = _exact_gls_se(
+        df4_fit, "subj", ["1", "trt1", "x"], ["1"], m4.cov_re.to_numpy(), m4.scale
+    )
+    assert np.allclose(se4, m4.bse_fe.to_numpy(), atol=1e-4)
+
+    case4 = Case(
+        "mixed_factor_cov_reml",
+        "MIXED",
+        df4,
+        (
+            "MIXED y BY trt WITH x /FIXED=trt x "
+            "/RANDOM=INTERCEPT | SUBJECT(subj) COVTYPE(VC) /METHOD=REML."
+        ),
+        meta=dict(
+            variable_format={"subj": "F4.0", "trt": "F4.0", "x": "F8.3", "y": "F8.3"},
+        ),
+    )
+    case4.check("Information Criteria", ["-2 Restricted Log Likelihood"], 1, float(-2.0 * m4.llf))
+    for idx, (spss_name, sm_name) in enumerate(
+        [("Intercept", "Intercept"), ("trt=1", "trt1"), ("x", "x")]
+    ):
+        est = float(m4.fe_params[sm_name])
+        se = float(se4[idx])
+        case4.check("Estimates of Fixed Effects", [spss_name], 1, est)
+        case4.check("Estimates of Fixed Effects", [spss_name], 2, se)
+        case4.check("Estimates of Fixed Effects", [spss_name], 4, est / se)
+    case4.check("Estimates of Covariance Parameters", ["Residual"], 1, float(m4.scale))
+    case4.check("Estimates of Covariance Parameters", ["Intercept"], 1, float(m4.cov_re.iloc[0, 0]))
+    cases.append(case4)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M3: CSDESCRIPTIVES (Complex Samples Taylor Linearization)
+
+
+def _taylor_oracle(df, var, strata_col, cluster_col, weight_col, subpop_col=None, domain_val=None, alpha=0.05):
+    w_all = df[weight_col].to_numpy(dtype=float) if weight_col else np.ones(len(df))
+    y_all = df[var].to_numpy(dtype=float)
+    valid_y = ~np.isnan(y_all)
+    if subpop_col is not None:
+        in_dom = valid_y & (df[subpop_col].to_numpy() == domain_val)
+    else:
+        in_dom = valid_y
+    n_u = int(in_dom.sum())
+    pop = float(w_all[in_dom].sum())
+    total_y = float((w_all[in_dom] * y_all[in_dom]).sum())
+    mean_y = total_y / pop
+
+    strata_vals = df[strata_col].to_numpy() if strata_col else np.zeros(len(df))
+    cluster_vals = df[cluster_col].to_numpy() if cluster_col else np.arange(len(df))
+
+    var_mean = 0.0
+    var_sum = 0.0
+    n_strata = 0
+    n_clusters = 0
+    for s in np.unique(strata_vals):
+        s_mask = (strata_vals == s) & valid_y
+        if not s_mask.any():
+            continue
+        psus = np.unique(cluster_vals[s_mask])
+        m_h = len(psus)
+        n_strata += 1
+        n_clusters += m_h
+        u_vals = []
+        z_vals = []
+        for c in psus:
+            cm = (strata_vals == s) & (cluster_vals == c) & in_dom
+            u_vals.append(float((w_all[cm] * (y_all[cm] - mean_y)).sum()) / pop)
+            z_vals.append(float((w_all[cm] * y_all[cm]).sum()))
+        if m_h >= 2:
+            u_arr = np.array(u_vals)
+            z_arr = np.array(z_vals)
+            var_mean += (m_h / (m_h - 1.0)) * float(np.sum((u_arr - u_arr.mean()) ** 2))
+            var_sum += (m_h / (m_h - 1.0)) * float(np.sum((z_arr - z_arr.mean()) ** 2))
+
+    df_des = n_clusters - n_strata
+    se_mean = math.sqrt(var_mean)
+    se_sum = math.sqrt(var_sum)
+    t_crit = float(st.t.isf(alpha / 2.0, df_des))
+    var_srs_mean = float((w_all[in_dom] * (y_all[in_dom] - mean_y) ** 2).sum()) / ((n_u - 1.0) * pop)
+    var_srs_sum = pop * pop * var_srs_mean
+    return {
+        "mean": mean_y,
+        "mean_se": se_mean,
+        "mean_lo": mean_y - t_crit * se_mean,
+        "mean_hi": mean_y + t_crit * se_mean,
+        "mean_deff": var_mean / var_srs_mean,
+        "sum": total_y,
+        "sum_se": se_sum,
+        "sum_lo": total_y - t_crit * se_sum,
+        "sum_hi": total_y + t_crit * se_sum,
+        "sum_deff": var_sum / var_srs_sum,
+        "n": n_u,
+        "pop": pop,
+        "strata": n_strata,
+        "clusters": n_clusters,
+        "df": df_des,
+    }
+
+
+def csdescriptives_cases():
+    cases = []
+    rng = np.random.default_rng(305)
+
+    # Case 1: Stratified clustered survey with unequal weights (4 strata, 20 PSUs, 160 cases)
+    rows = []
+    psu_id = 0
+    for s in range(1, 5):
+        n_psu = 4 + (s % 3)  # 5, 6, 4, 5 -> 20 PSUs total
+        stratum_mu = 40.0 + 15.0 * s
+        for _ in range(n_psu):
+            psu_id += 1
+            psu_eff = rng.normal(0.0, 8.0)
+            w_base = 10.0 * s + rng.uniform(2.0, 12.0)
+            for _ in range(8):
+                inc = round(float(stratum_mu + psu_eff + rng.normal(0.0, 6.0)), 2)
+                spend = round(float(0.6 * inc + rng.normal(0.0, 4.0)), 2)
+                wt = round(float(w_base * rng.uniform(0.8, 1.25)), 3)
+                region = 1.0 if (psu_id % 2 == 1) else 2.0
+                rows.append((float(s), float(psu_id), wt, region, inc, spend))
+    df1 = pd.DataFrame(rows, columns=["strata", "psu", "wt", "region", "income", "spend"])
+
+    case1 = Case(
+        "csdesc_stratified_clustered",
+        "CSDESCRIPTIVES",
+        df1,
+        (
+            "CSDESCRIPTIVES /STRATA=strata /CLUSTER=psu /WEIGHT=wt "
+            "/SUMMARY VARIABLES=income spend /STATISTICS=MEAN SUM SE CIN(95) DEFF POPSIZE."
+        ),
+        meta=dict(
+            variable_format={
+                "strata": "F4.0",
+                "psu": "F4.0",
+                "wt": "F8.3",
+                "region": "F4.0",
+                "income": "F8.2",
+                "spend": "F8.2",
+            }
+        ),
+    )
+    ref_inc = _taylor_oracle(df1, "income", "strata", "psu", "wt")
+    ref_spd = _taylor_oracle(df1, "spend", "strata", "psu", "wt")
+    case1.check("Sample Design Summary", ["Strata"], 1, ref_inc["strata"], "count")
+    case1.check("Sample Design Summary", ["Clusters (PSUs)"], 1, ref_inc["clusters"], "count")
+    case1.check("Sample Design Summary", ["Design df"], 1, ref_inc["df"], "count")
+    case1.check("Sample Design Summary", ["Unweighted N"], 1, ref_inc["n"], "count")
+    case1.check("Sample Design Summary", ["Population Size"], 1, ref_inc["pop"])
+
+    for vname, ref in [("income", ref_inc), ("spend", ref_spd)]:
+        case1.check("Univariate Statistics", [vname, "Mean"], 2, ref["mean"])
+        case1.check("Univariate Statistics", [vname, "Mean"], 3, ref["mean_se"])
+        case1.check("Univariate Statistics", [vname, "Mean"], 4, ref["mean_lo"])
+        case1.check("Univariate Statistics", [vname, "Mean"], 5, ref["mean_hi"])
+        case1.check("Univariate Statistics", [vname, "Mean"], 6, ref["mean_deff"])
+        case1.check("Univariate Statistics", [vname, "Mean"], 7, ref["n"], "count")
+        case1.check("Univariate Statistics", [vname, "Mean"], 8, ref["pop"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 2, ref["sum"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 3, ref["sum_se"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 4, ref["sum_lo"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 5, ref["sum_hi"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 6, ref["sum_deff"])
+        case1.check("Univariate Statistics", [vname, "Sum"], 7, ref["n"], "count")
+        case1.check("Univariate Statistics", [vname, "Sum"], 8, ref["pop"])
+    cases.append(case1)
+
+    # Case 2: Subpopulation domain estimation
+    case2 = Case(
+        "csdesc_subpop",
+        "CSDESCRIPTIVES",
+        df1,
+        (
+            "CSDESCRIPTIVES /STRATA=strata /CLUSTER=psu /WEIGHT=wt "
+            "/SUMMARY VARIABLES=income /SUBPOP TABLE=region /STATISTICS=MEAN SE CIN(95) DEFF POPSIZE."
+        ),
+        meta=dict(
+            variable_format={
+                "strata": "F4.0",
+                "psu": "F4.0",
+                "wt": "F8.3",
+                "region": "F4.0",
+                "income": "F8.2",
+                "spend": "F8.2",
+            }
+        ),
+    )
+    for rval in [1.0, 2.0]:
+        ref_d = _taylor_oracle(df1, "income", "strata", "psu", "wt", "region", rval)
+        rlbl = f"{int(rval)}"
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 3, ref_d["mean"])
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 4, ref_d["mean_se"])
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 5, ref_d["mean_lo"])
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 6, ref_d["mean_hi"])
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 7, ref_d["mean_deff"])
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 8, ref_d["n"], "count")
+        case2.check("Univariate Statistics", ["income", rlbl, "Mean"], 9, ref_d["pop"])
+    cases.append(case2)
+
+    # Case 3: Equal-weight unclustered SRS -> DEFF must equal 1.0000 exactly
+    df_srs = pd.DataFrame(
+        {
+            "y": rng.normal(100.0, 15.0, 40).round(2),
+            "w": np.full(40, 25.0),
+        }
+    )
+    ref_srs = _taylor_oracle(df_srs, "y", None, None, "w")
+    case3 = Case(
+        "csdesc_srs_deff_one",
+        "CSDESCRIPTIVES",
+        df_srs,
+        "CSDESCRIPTIVES /WEIGHT=w /SUMMARY VARIABLES=y /STATISTICS=MEAN SUM SE CIN(95) DEFF.",
+        meta=dict(variable_format={"y": "F8.2", "w": "F6.1"}),
+    )
+    case3.check("Univariate Statistics", ["y", "Mean"], 2, ref_srs["mean"])
+    case3.check("Univariate Statistics", ["y", "Mean"], 3, ref_srs["mean_se"])
+    case3.check("Univariate Statistics", ["y", "Mean"], 6, 1.0)
+    case3.check("Univariate Statistics", ["y", "Sum"], 2, ref_srs["sum"])
+    case3.check("Univariate Statistics", ["y", "Sum"], 6, 1.0)
+    cases.append(case3)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M3: ROC (ROC Curve & AUC)
+
+
+def _roc_oracle(x, y_bin, w=None, large_pos=True, negexpo=False, ci=95.0):
+    if w is None:
+        w = np.ones(len(x), dtype=float)
+    s = x if large_pos else -x
+    pos = y_bin == 1
+    neg = ~pos
+    n1 = float(w[pos].sum())
+    n2 = float(w[neg].sum())
+    vals = np.unique(s)
+    auc_num = 0.0
+    q1_num = 0.0
+    q2_num = 0.0
+    for v in vals:
+        n_pos_eq = float(w[pos & (s == v)].sum())
+        n_pos_gt = float(w[pos & (s > v)].sum())
+        n_neg_eq = float(w[neg & (s == v)].sum())
+        n_neg_lt = float(w[neg & (s < v)].sum())
+        auc_num += n_pos_gt * n_neg_eq + 0.5 * n_pos_eq * n_neg_eq
+        q1_num += n_neg_eq * (n_pos_gt**2 + n_pos_gt * n_pos_eq + n_pos_eq**2 / 3.0)
+        q2_num += n_pos_eq * (n_neg_lt**2 + n_neg_lt * n_neg_eq + n_neg_eq**2 / 3.0)
+    auc = auc_num / (n1 * n2)
+    if negexpo:
+        q1 = auc / (2.0 - auc)
+        q2 = 2.0 * auc * auc / (1.0 + auc)
+    else:
+        q1 = q1_num / (n2 * n1 * n1)
+        q2 = q2_num / (n1 * n2 * n2)
+    var = (auc * (1.0 - auc) + (n1 - 1.0) * (q1 - auc**2) + (n2 - 1.0) * (q2 - auc**2)) / (n1 * n2)
+    se = math.sqrt(max(0.0, var))
+    sd_null = math.sqrt((n1 + n2 + 1.0) / (12.0 * n1 * n2))
+    sig = float(2.0 * st.norm.sf(abs(auc - 0.5) / sd_null))
+    z = float(st.norm.isf((1.0 - ci / 100.0) / 2.0))
+    # Cutpoints on original scale
+    u_raw = np.unique(x)
+    cuts = [u_raw[0] - 1.0] + [0.5 * (u_raw[i] + u_raw[i + 1]) for i in range(len(u_raw) - 1)] + [u_raw[-1] + 1.0]
+    coords = []
+    for cp in cuts:
+        pred = (x >= cp) if large_pos else (x <= cp)
+        tpr = float(w[pos & pred].sum()) / n1
+        fpr = float(w[neg & pred].sum()) / n2
+        coords.append((float(cp), tpr, fpr))
+    return auc, se, sig, auc - z * se, auc + z * se, coords
+
+
+def roc_cases():
+    cases = []
+
+    # Case 1: Weighted multi-variable ROC (exact PSPP roc.at dataset!)
+    df_pspp = pd.DataFrame(
+        {
+            "x": [1.0, 1.0, 2.0, 2.0, 3.0, np.nan, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0],
+            "y": [1.0, 2.0, 3.0, 4.0, 5.0, np.nan, 1.0, 2.0, 3.0, 4.0, 4.0, 5.0],
+            "w": [2.0, 28.0, 4.0, 14.0, 10.0, 1.0, 5.0, 14.0, 2.0, 20.0, 20.0, 1.0],
+            "a": [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, np.nan, 0.0],
+        }
+    )
+    clean1 = df_pspp.dropna()
+    x1 = clean1["x"].to_numpy()
+    y1 = clean1["y"].to_numpy()
+    w1 = clean1["w"].to_numpy()
+    a1 = (clean1["a"].to_numpy() == 1.0).astype(int)
+
+    case1 = Case(
+        "roc_weighted_free",
+        "ROC",
+        df_pspp,
+        (
+            "ROC x y BY a (1) /PLOT=CURVE(REFERENCE) /PRINT=SE COORDINATES "
+            "/CRITERIA=TESTPOS(LARGE) DISTRIBUTION(FREE) CI(95)."
+        ),
+        weight="w",
+        meta=dict(variable_format={"x": "F8.3", "y": "F8.3", "w": "F8.3", "a": "F4.0"}),
+    )
+    case1.check("Case Summary", ["Positive"], 1, 5, "count")
+    case1.check("Case Summary", ["Positive"], 2, 50.0)
+    case1.check("Case Summary", ["Negative"], 1, 5, "count")
+    case1.check("Case Summary", ["Negative"], 2, 50.0)
+
+    coord_offset = 0
+    for vname, arr in [("x", x1), ("y", y1)]:
+        auc, se, sig, lo, hi, coords = _roc_oracle(arr, a1, w1, large_pos=True, negexpo=False, ci=95.0)
+        # Cross-check unweighted Mann-Whitney identity when applicable
+        case1.check("Area Under the Curve", [vname], 1, auc)
+        case1.check("Area Under the Curve", [vname], 2, se)
+        case1.check("Area Under the Curve", [vname], 3, sig)
+        case1.check("Area Under the Curve", [vname], 4, lo)
+        case1.check("Area Under the Curve", [vname], 5, hi)
+        for idx, (cp, sens, fpr) in enumerate(coords):
+            case1.check("Coordinates of the Curve", coord_offset + idx, 1, cp)
+            case1.check("Coordinates of the Curve", coord_offset + idx, 2, sens)
+            case1.check("Coordinates of the Curve", coord_offset + idx, 3, fpr)
+        coord_offset += len(coords)
+    cases.append(case1)
+
+    # Case 2: NEGEXPO distribution + CI(99) + TESTPOS(SMALL) + string state variable
+    rng = np.random.default_rng(306)
+    pos_scores = rng.normal(3.0, 1.2, 22).round(2)
+    neg_scores = rng.normal(5.2, 1.3, 28).round(2)
+    scores = np.concatenate([pos_scores, neg_scores])
+    diag = ["yes"] * 22 + ["no"] * 28
+    df2 = pd.DataFrame({"marker": scores, "diag": diag})
+    y_bin2 = np.array([1] * 22 + [0] * 28)
+    auc2, se2, sig2, lo2, hi2, _ = _roc_oracle(scores, y_bin2, large_pos=False, negexpo=True, ci=99.0)
+    # Independent check against scipy.stats.mannwhitneyu for AUC!
+    mw_u, _ = st.mannwhitneyu(-pos_scores, -neg_scores, alternative="two-sided")
+    assert abs(auc2 - mw_u / (22.0 * 28.0)) < 1e-12
+
+    case2 = Case(
+        "roc_negexpo_small_str",
+        "ROC",
+        df2,
+        (
+            "ROC marker BY diag ('yes') /PLOT=NONE /PRINT=SE "
+            "/CRITERIA=TESTPOS(SMALL) DISTRIBUTION(NEGEXPO) CI(99)."
+        ),
+        meta=dict(variable_format={"marker": "F8.2"}),
+    )
+    case2.check("Case Summary", ["Positive"], 1, 22, "count")
+    case2.check("Case Summary", ["Negative"], 1, 28, "count")
+    case2.check("Area Under the Curve", ["marker"], 1, auc2)
+    case2.check("Area Under the Curve", ["marker"], 2, se2)
+    case2.check("Area Under the Curve", ["marker"], 3, sig2)
+    case2.check("Area Under the Curve", ["marker"], 4, lo2)
+    case2.check("Area Under the Curve", ["marker"], 5, hi2)
+    cases.append(case2)
+    return cases
+
+
+# --------------------------------------------------------------------------
 # Driver
 
 
@@ -2312,6 +3447,12 @@ ALL_CASES = (
     + glm_cases()
     + logistic_cases()
     + factor_cases()
+    + reliability_cases()
+    + km_cases()
+    + coxreg_cases()
+    + mixed_cases()
+    + csdescriptives_cases()
+    + roc_cases()
 )
 
 

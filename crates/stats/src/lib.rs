@@ -7,7 +7,9 @@
 
 use stubhead_core::{Command, Result, Session, Token, TokenKind};
 
+mod complex_samples;
 mod correlations;
+mod coxreg;
 mod crosstabs;
 mod data;
 mod descriptives;
@@ -20,8 +22,12 @@ mod graph;
 mod linalg;
 mod logistic;
 mod means;
+mod mixed;
 mod oneway;
 mod regression;
+mod reliability;
+mod roc;
+mod survival;
 mod ttest;
 
 pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
@@ -94,6 +100,30 @@ pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
         }
         "CTABLES" => {
             stubhead_ctables::run(session, command)?;
+            Ok(true)
+        }
+        "RELIABILITY" => {
+            reliability::run(session, command)?;
+            Ok(true)
+        }
+        "KM" => {
+            survival::run(session, command)?;
+            Ok(true)
+        }
+        "COXREG" => {
+            coxreg::run(session, command)?;
+            Ok(true)
+        }
+        "MIXED" => {
+            mixed::run(session, command)?;
+            Ok(true)
+        }
+        "CSDESCRIPTIVES" => {
+            complex_samples::run(session, command)?;
+            Ok(true)
+        }
+        "ROC" => {
+            roc::run(session, command)?;
             Ok(true)
         }
         _ => Ok(false),

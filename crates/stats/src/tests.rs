@@ -898,3 +898,247 @@ fn m2_procedures_smoke_and_accuracy() {
     let a_row = row_index(eff, "a", "");
     cell_close(eff, a_row, col(eff, "F"), 24.0);
 }
+
+#[test]
+fn m3_procedures_and_charts_smoke() {
+    use stubhead_core::ChartKind;
+
+    // 1. RELIABILITY (alpha + split-half + ICC)
+    let ds_rel = dataset(vec![
+        (
+            "i1",
+            VarType::Numeric,
+            nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+        (
+            "i2",
+            VarType::Numeric,
+            nums(&[1.0, 2.5, 3.0, 4.5, 5.0, 6.0]),
+        ),
+        (
+            "i3",
+            VarType::Numeric,
+            nums(&[2.0, 2.0, 3.5, 4.0, 5.5, 6.0]),
+        ),
+        (
+            "i4",
+            VarType::Numeric,
+            nums(&[1.5, 2.0, 3.0, 4.0, 5.0, 6.5]),
+        ),
+    ]);
+    let out = run_on(
+        ds_rel.clone(),
+        "RELIABILITY",
+        vec![
+            punct('/'),
+            word("VARIABLES"),
+            punct('='),
+            word("i1"),
+            word("TO"),
+            word("i4"),
+            punct('/'),
+            word("STATISTICS"),
+            punct('='),
+            word("ALL"),
+            punct('/'),
+            word("SUMMARY"),
+            punct('='),
+            word("TOTAL"),
+            punct('/'),
+            word("ICC"),
+            punct('='),
+            word("MODEL"),
+            punct('('),
+            word("MIXED"),
+            punct(')'),
+            word("TYPE"),
+            punct('('),
+            word("CONSISTENCY"),
+            punct(')'),
+        ],
+    );
+    let rel_t = find(&out, "Reliability Statistics");
+    // Cronbach's Alpha should equal ICC(C,k) Average Measures
+    let icc_t = find(&out, "Intraclass Correlation Coefficient");
+    let alpha_cell = match rel_t.rows[0][0] {
+        Cell::Num(v, _) => v,
+        _ => panic!("expected numeric alpha"),
+    };
+    cell_close(icc_t, 1, 1, alpha_cell);
+
+    // 2. KM with /PLOT=SURVIVAL
+    let ds_km = dataset(vec![
+        (
+            "t",
+            VarType::Numeric,
+            nums(&[2.0, 3.0, 5.0, 8.0, 10.0, 4.0, 6.0, 9.0, 12.0, 15.0]),
+        ),
+        (
+            "ev",
+            VarType::Numeric,
+            nums(&[1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0]),
+        ),
+        (
+            "grp",
+            VarType::Numeric,
+            nums(&[1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0]),
+        ),
+    ]);
+    let out = run_on(
+        ds_km,
+        "KM",
+        vec![
+            word("t"),
+            word("BY"),
+            word("grp"),
+            punct('/'),
+            word("STATUS"),
+            punct('='),
+            word("ev"),
+            punct('('),
+            num(1.0),
+            punct(')'),
+            punct('/'),
+            word("COMPARE"),
+            punct('='),
+            word("LOGRANK"),
+            word("BRESLOW"),
+            word("TARONE"),
+            punct('/'),
+            word("PLOT"),
+            punct('='),
+            word("SURVIVAL"),
+        ],
+    );
+    let oc = find(&out, "Overall Comparisons");
+    assert_eq!(oc.rows.len(), 3);
+    let km_charts: Vec<_> = out
+        .iter()
+        .filter_map(|i| match i {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(km_charts.len(), 1);
+    assert_eq!(km_charts[0].kind, ChartKind::Line);
+    assert_eq!(km_charts[0].series.len(), 2);
+
+    // 3. EXAMINE /PLOT=BOXPLOT NPPLOT and GRAPH /BOXPLOT /QQPLOT
+    let ds_plot = dataset(vec![
+        (
+            "x",
+            VarType::Numeric,
+            nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 30.0]),
+        ),
+        (
+            "g",
+            VarType::Numeric,
+            nums(&[1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0]),
+        ),
+    ]);
+    let out = run_on(
+        ds_plot.clone(),
+        "EXAMINE",
+        vec![
+            word("x"),
+            punct('/'),
+            word("PLOT"),
+            punct('='),
+            word("BOXPLOT"),
+            word("NPPLOT"),
+        ],
+    );
+    let ex_charts: Vec<_> = out
+        .iter()
+        .filter_map(|i| match i {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ex_charts.len(), 2);
+    assert_eq!(ex_charts[0].kind, ChartKind::Boxplot);
+    assert_eq!(ex_charts[0].series[0].y.len(), 5);
+    assert_eq!(ex_charts[0].series[0].x, vec![30.0]); // 30 is an outlier!
+    assert_eq!(ex_charts[1].kind, ChartKind::QqPlot);
+    assert_eq!(ex_charts[1].series[0].x.len(), 10);
+    assert_eq!(ex_charts[1].series[0].y.len(), 10);
+
+    let out_gb = run_on(
+        ds_plot.clone(),
+        "GRAPH",
+        vec![
+            punct('/'),
+            word("BOXPLOT"),
+            punct('='),
+            word("x"),
+            word("BY"),
+            word("g"),
+        ],
+    );
+    let gb_chart = out_gb
+        .iter()
+        .find_map(|i| match i {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("boxplot chart");
+    assert_eq!(gb_chart.kind, ChartKind::Boxplot);
+    assert_eq!(gb_chart.series.len(), 2);
+
+    let out_gq = run_on(
+        ds_plot,
+        "GRAPH",
+        vec![punct('/'), word("QQPLOT"), punct('='), word("x")],
+    );
+    let gq_chart = out_gq
+        .iter()
+        .find_map(|i| match i {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("qqplot chart");
+    assert_eq!(gq_chart.kind, ChartKind::QqPlot);
+
+    // 4. ROC with /PLOT=CURVE
+    let ds_roc = dataset(vec![
+        (
+            "score",
+            VarType::Numeric,
+            nums(&[3.0, 5.0, 7.0, 8.0, 9.0, 2.0, 4.0, 5.0, 6.0, 3.0]),
+        ),
+        (
+            "state",
+            VarType::Numeric,
+            nums(&[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ),
+    ]);
+    let out_roc = run_on(
+        ds_roc,
+        "ROC",
+        vec![
+            word("score"),
+            word("BY"),
+            word("state"),
+            punct('('),
+            num(1.0),
+            punct(')'),
+            punct('/'),
+            word("PRINT"),
+            punct('='),
+            word("SE"),
+            word("COORDINATES"),
+            punct('/'),
+            word("PLOT"),
+            punct('='),
+            word("CURVE"),
+        ],
+    );
+    let auc_t = find(&out_roc, "Area Under the Curve");
+    cell_close(auc_t, 0, col(auc_t, "Area"), 0.80);
+    cell_close(auc_t, 0, col(auc_t, "Asymptotic Sig."), 0.117);
+    assert!(
+        out_roc
+            .iter()
+            .any(|i| matches!(i, OutputItem::Chart(c) if c.kind == ChartKind::Line))
+    );
+}

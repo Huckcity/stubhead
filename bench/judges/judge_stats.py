@@ -26,6 +26,8 @@ import pandas as pd
 import pyreadstat
 import scipy.stats as st
 import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from statsmodels.stats.anova import anova_lm
 from statsmodels.stats.inter_rater import cohens_kappa
 from statsmodels.stats.stattools import durbin_watson
 
@@ -95,6 +97,9 @@ def values_match(got, expected, kind):
     number = to_number(got)
     if number is None:
         return False
+    if kind == "abs_num":
+        number = abs(number)
+        expected = abs(expected)
     decimals = shown_decimals(got)
     if decimals is None:
         return math.isclose(number, expected, rel_tol=1e-6, abs_tol=1e-6)
@@ -1352,10 +1357,962 @@ def regression_cases():
 
 
 # --------------------------------------------------------------------------
+# M2: MEANS
+
+
+def means_cases():
+    cases = []
+
+    # 1. One-way MEANS with full cell stats + ANOVA + Linearity
+    rng = np.random.default_rng(101)
+    g = np.repeat([1.0, 2.0, 3.0], [10, 12, 8])
+    y = np.concatenate(
+        [
+            rng.normal(20.0, 3.0, 10),
+            rng.normal(26.0, 3.5, 12),
+            rng.normal(35.0, 4.0, 8),
+        ]
+    ).round(3)
+    df = pd.DataFrame({"g": g, "y": y})
+    case = Case(
+        "means_oneway_anova",
+        "MEANS",
+        df,
+        "MEANS TABLES=y BY g "
+        "/CELLS=MEAN COUNT STDDEV MIN MAX SUM VARIANCE MEDIAN HARMONIC GEOMETRIC "
+        "/STATISTICS=ANOVA LINEARITY.",
+        meta=dict(variable_format={"g": "F8.0", "y": "F8.3"}),
+    )
+    case.check("Case Processing Summary", ["y * g"], 1, len(df), kind="count")
+    for idx, lvl in enumerate([1.0, 2.0, 3.0]):
+        sub = y[g == lvl]
+        case.check("Report", idx, 1, float(sub.mean()))
+        case.check("Report", idx, 2, len(sub), kind="count")
+        case.check("Report", idx, 3, float(sub.std(ddof=1)))
+        case.check("Report", idx, 4, float(sub.min()))
+        case.check("Report", idx, 5, float(sub.max()))
+        case.check("Report", idx, 6, float(sub.sum()))
+        case.check("Report", idx, 7, float(sub.var(ddof=1)))
+        case.check("Report", idx, 8, float(np.median(sub)))
+        case.check("Report", idx, 9, float(st.hmean(sub)))
+        case.check("Report", idx, 10, float(st.gmean(sub)))
+    # Total row
+    case.check("Report", ["Total"], 1, float(y.mean()))
+    case.check("Report", ["Total"], 2, len(y), kind="count")
+    case.check("Report", ["Total"], 3, float(y.std(ddof=1)))
+    case.check("Report", ["Total"], 6, float(y.sum()))
+    case.check("Report", ["Total"], 8, float(np.median(y)))
+    case.check("Report", ["Total"], 9, float(st.hmean(y)))
+    case.check("Report", ["Total"], 10, float(st.gmean(y)))
+
+    # ANOVA + Linearity + Eta/Eta²
+    groups = [y[g == lvl] for lvl in [1.0, 2.0, 3.0]]
+    f_stat, p_val = st.f_oneway(*groups)
+    y_bar = y.mean()
+    ss_b = sum(len(s) * (s.mean() - y_bar) ** 2 for s in groups)
+    ss_w = sum(np.sum((s - s.mean()) ** 2) for s in groups)
+    ss_t = ss_b + ss_w
+    ms_b = ss_b / 2.0
+    ms_w = ss_w / (len(y) - 3)
+    # Linearity SS = r^2 * ss_t
+    r_lin, _ = st.pearsonr(g, y)
+    ss_lin = (r_lin**2) * ss_t
+    ss_dev = ss_b - ss_lin
+    f_lin = ss_lin / ms_w
+    p_lin = float(st.f.sf(f_lin, 1, len(y) - 3))
+    f_dev = ss_dev / ms_w
+    p_dev = float(st.f.sf(f_dev, 1, len(y) - 3))
+    eta_sq = ss_b / ss_t
+    eta = math.sqrt(eta_sq)
+
+    case.check("ANOVA Table", 0, 3, ss_b)
+    case.check("ANOVA Table", 0, 4, 2, kind="count")
+    case.check("ANOVA Table", 0, 5, ms_b)
+    case.check("ANOVA Table", 0, 6, float(f_stat))
+    case.check("ANOVA Table", 0, 7, float(p_val))
+    case.check("ANOVA Table", 1, 3, ss_lin)
+    case.check("ANOVA Table", 1, 6, f_lin)
+    case.check("ANOVA Table", 1, 7, p_lin)
+    case.check("ANOVA Table", 2, 3, ss_dev)
+    case.check("ANOVA Table", 2, 6, f_dev)
+    case.check("ANOVA Table", 2, 7, p_dev)
+    case.check("ANOVA Table", 3, 3, ss_w)
+    case.check("ANOVA Table", 3, 4, len(y) - 3, kind="count")
+    case.check("ANOVA Table", 4, 3, ss_t)
+    case.check("Measures of Association", 0, 1, float(r_lin))
+    case.check("Measures of Association", 0, 2, float(r_lin**2))
+    case.check("Measures of Association", 0, 3, eta)
+    case.check("Measures of Association", 0, 4, eta_sq)
+    cases.append(case)
+
+    # 2. Two-way breakdown
+    df2 = pd.DataFrame(
+        {
+            "a": [1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
+            "b": [1, 1, 2, 2, 2, 1, 1, 1, 2, 2],
+            "y": [10.0, 14.0, 20.0, 22.0, 24.0, 30.0, 32.0, 34.0, 40.0, 46.0],
+        }
+    )
+    case2 = Case(
+        "means_twoway",
+        "MEANS",
+        df2,
+        "MEANS y BY a BY b /CELLS=MEAN COUNT STDDEV.",
+        meta=dict(variable_format={"a": "F8.0", "b": "F8.0", "y": "F8.2"}),
+    )
+    # Rows in 2-way Report: (1,1), (1,2), (1,Total), (2,1), (2,2), (2,Total), (Total,1), (Total,2), (Total,Total)
+    expected_slices = [
+        df2[(df2["a"] == 1) & (df2["b"] == 1)]["y"],
+        df2[(df2["a"] == 1) & (df2["b"] == 2)]["y"],
+        df2[df2["a"] == 1]["y"],
+        df2[(df2["a"] == 2) & (df2["b"] == 1)]["y"],
+        df2[(df2["a"] == 2) & (df2["b"] == 2)]["y"],
+        df2[df2["a"] == 2]["y"],
+        df2[df2["b"] == 1]["y"],
+        df2[df2["b"] == 2]["y"],
+        df2["y"],
+    ]
+    for ridx, sl in enumerate(expected_slices):
+        case2.check("Report", ridx, 2, float(sl.mean()))
+        case2.check("Report", ridx, 3, len(sl), kind="count")
+        case2.check("Report", ridx, 4, float(sl.std(ddof=1)))
+    cases.append(case2)
+
+    # 3. Weighted string grouping + ANOVA
+    df3 = pd.DataFrame(
+        {
+            "grp": ["alpha", "alpha", "beta", "beta", "gamma", "gamma"],
+            "y": [10.0, 14.0, 20.0, 26.0, 35.0, 41.0],
+            "w": [2, 3, 1, 4, 3, 2],
+        }
+    )
+    case3 = Case(
+        "means_weighted_string",
+        "MEANS",
+        df3,
+        "MEANS y BY grp /CELLS=MEAN COUNT STDDEV /STATISTICS=ANOVA.",
+        weight="w",
+        meta=dict(variable_format={"y": "F8.2", "w": "F8.0"}),
+    )
+    exp3 = df3.loc[df3.index.repeat(df3["w"])].reset_index(drop=True)
+    for ridx, lbl in enumerate(["alpha", "beta", "gamma"]):
+        sub = exp3[exp3["grp"] == lbl]["y"].to_numpy()
+        case3.check("Report", [lbl], 1, float(sub.mean()))
+        case3.check("Report", [lbl], 2, len(sub), kind="count")
+        case3.check("Report", [lbl], 3, float(sub.std(ddof=1)))
+    f3, p3 = st.f_oneway(
+        exp3[exp3["grp"] == "alpha"]["y"],
+        exp3[exp3["grp"] == "beta"]["y"],
+        exp3[exp3["grp"] == "gamma"]["y"],
+    )
+    y3 = exp3["y"].to_numpy()
+    ss_b3 = sum(
+        len(exp3[exp3["grp"] == lbl])
+        * (exp3[exp3["grp"] == lbl]["y"].mean() - y3.mean()) ** 2
+        for lbl in ["alpha", "beta", "gamma"]
+    )
+    ss_t3 = float(np.sum((y3 - y3.mean()) ** 2))
+    case3.check("ANOVA Table", 0, 6, float(f3))
+    case3.check("ANOVA Table", 0, 7, float(p3))
+    case3.check("Measures of Association", 0, 1, math.sqrt(ss_b3 / ss_t3))
+    case3.check("Measures of Association", 0, 2, ss_b3 / ss_t3)
+    cases.append(case3)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M2: ONEWAY
+
+
+def _welch_anova(groups):
+    k = len(groups)
+    ns = np.array([len(g) for g in groups], dtype=float)
+    means = np.array([g.mean() for g in groups], dtype=float)
+    vars_ = np.array([g.var(ddof=1) for g in groups], dtype=float)
+    ws = ns / vars_
+    W = ws.sum()
+    y_w = np.sum(ws * means) / W
+    lam = (3.0 / (k * k - 1.0)) * np.sum(((1.0 - ws / W) ** 2) / (ns - 1.0))
+    f_val = (np.sum(ws * (means - y_w) ** 2) / (k - 1.0)) / (1.0 + 2.0 * (k - 2.0) / 3.0 * lam)
+    df1 = k - 1.0
+    df2 = 1.0 / lam
+    return float(f_val), float(df1), float(df2), float(st.f.sf(f_val, df1, df2))
+
+
+def oneway_cases():
+    cases = []
+    # Unbalanced 4-group dataset
+    g1 = np.array([36.0, 39.0, 43.0, 38.0, 37.0, 41.0])
+    g2 = np.array([46.0, 47.0, 47.0, 45.0, 43.0])
+    g3 = np.array([40.0, 50.0, 44.0, 48.0, 50.0, 47.0, 45.0])
+    g4 = np.array([52.0, 56.0, 58.0, 54.0, 60.0])
+    groups = [g1, g2, g3, g4]
+    y = np.concatenate(groups)
+    g = np.concatenate([np.full(len(arr), i + 1.0) for i, arr in enumerate(groups)])
+    df = pd.DataFrame({"g": g, "y": y})
+    case = Case(
+        "oneway_full",
+        "ONEWAY",
+        df,
+        "ONEWAY y BY g "
+        "/STATISTICS=DESCRIPTIVES HOMOGENEITY WELCH "
+        "/CONTRAST=-3 1 1 1 "
+        "/CONTRAST=0 -1 0 1 "
+        "/POSTHOC=LSD BONFERRONI SIDAK SCHEFFE TUKEY GH.",
+        meta=dict(variable_format={"g": "F8.0", "y": "F8.2"}),
+    )
+
+    # Descriptives (row 0 is subheader Lower/Upper Bound, rows 1..4 are groups, row 5 is Total)
+    for i, arr in enumerate(groups):
+        n_i = len(arr)
+        m_i = float(arr.mean())
+        sd_i = float(arr.std(ddof=1))
+        se_i = sd_i / math.sqrt(n_i)
+        hw = float(st.t.ppf(0.975, n_i - 1)) * se_i
+        row = i + 1
+        case.check("Descriptives", row, 2, n_i, kind="count")
+        case.check("Descriptives", row, 3, m_i)
+        case.check("Descriptives", row, 4, sd_i)
+        case.check("Descriptives", row, 5, se_i)
+        case.check("Descriptives", row, 6, m_i - hw)
+        case.check("Descriptives", row, 7, m_i + hw)
+        case.check("Descriptives", row, 8, float(arr.min()))
+        case.check("Descriptives", row, 9, float(arr.max()))
+    # Total
+    se_tot = float(y.std(ddof=1)) / math.sqrt(len(y))
+    hw_tot = float(st.t.ppf(0.975, len(y) - 1)) * se_tot
+    case.check("Descriptives", 5, 2, len(y), kind="count")
+    case.check("Descriptives", 5, 3, float(y.mean()))
+    case.check("Descriptives", 5, 6, float(y.mean()) - hw_tot)
+    case.check("Descriptives", 5, 7, float(y.mean()) + hw_tot)
+
+    # Levene (mean-centered)
+    lev_f, lev_p = st.levene(*groups, center="mean")
+    case.check("Test of Homogeneity of Variances", 0, 1, float(lev_f))
+    case.check("Test of Homogeneity of Variances", 0, 2, 3, kind="count")
+    case.check("Test of Homogeneity of Variances", 0, 3, len(y) - 4, kind="count")
+    case.check("Test of Homogeneity of Variances", 0, 4, float(lev_p))
+
+    # ANOVA
+    f_val, p_val = st.f_oneway(*groups)
+    ss_b = sum(len(a) * (a.mean() - y.mean()) ** 2 for a in groups)
+    ss_w = sum(np.sum((a - a.mean()) ** 2) for a in groups)
+    ss_t = ss_b + ss_w
+    df_b = 3
+    df_w = len(y) - 4
+    ms_b = ss_b / df_b
+    ms_w = ss_w / df_w
+    case.check("ANOVA", 0, 2, float(ss_b))
+    case.check("ANOVA", 0, 3, df_b, kind="count")
+    case.check("ANOVA", 0, 4, float(ms_b))
+    case.check("ANOVA", 0, 5, float(f_val))
+    case.check("ANOVA", 0, 6, float(p_val))
+    case.check("ANOVA", 1, 2, float(ss_w))
+    case.check("ANOVA", 1, 3, df_w, kind="count")
+    case.check("ANOVA", 1, 4, float(ms_w))
+    case.check("ANOVA", 2, 2, float(ss_t))
+    case.check("ANOVA", 2, 3, len(y) - 1, kind="count")
+
+    # Welch
+    wf, wdf1, wdf2, wp = _welch_anova(groups)
+    case.check("Robust Tests of Equality of Means", 0, 2, wf)
+    case.check("Robust Tests of Equality of Means", 0, 3, wdf1, kind="count")
+    case.check("Robust Tests of Equality of Means", 0, 4, wdf2)
+    case.check("Robust Tests of Equality of Means", 0, 5, wp)
+
+    # Contrasts (2 contrasts x 2 variance assumptions = 4 rows)
+    contrasts = [[-3.0, 1.0, 1.0, 1.0], [0.0, -1.0, 0.0, 1.0]]
+    means = [float(a.mean()) for a in groups]
+    vars_ = [float(a.var(ddof=1)) for a in groups]
+    ns = [len(a) for a in groups]
+    for ci, c in enumerate(contrasts):
+        val = sum(c[i] * means[i] for i in range(4))
+        se_eq = math.sqrt(ms_w * sum(c[i] ** 2 / ns[i] for i in range(4)))
+        t_eq = val / se_eq
+        p_eq = float(st.t.sf(abs(t_eq), df_w) * 2.0)
+        case.check("Contrast Tests", ci, 3, val)
+        case.check("Contrast Tests", ci, 4, se_eq)
+        case.check("Contrast Tests", ci, 5, t_eq)
+        case.check("Contrast Tests", ci, 6, float(df_w))
+        case.check("Contrast Tests", ci, 7, p_eq)
+
+        terms = [c[i] ** 2 * vars_[i] / ns[i] for i in range(4)]
+        v_sum = sum(terms)
+        se_un = math.sqrt(v_sum)
+        df_un = v_sum**2 / sum(terms[i] ** 2 / (ns[i] - 1) for i in range(4))
+        t_un = val / se_un
+        p_un = float(st.t.sf(abs(t_un), df_un) * 2.0)
+        case.check("Contrast Tests", ci + 2, 3, val)
+        case.check("Contrast Tests", ci + 2, 4, se_un)
+        case.check("Contrast Tests", ci + 2, 5, t_un)
+        case.check("Contrast Tests", ci + 2, 6, df_un)
+        case.check("Contrast Tests", ci + 2, 7, p_un)
+
+    # Multiple Comparisons: 6 methods x 12 ordered pairs = 72 rows (+1 subheader row at index 0).
+    # Check pair (1 vs 4) -> index 2 within each 12-row method block, and pair (2 vs 3) -> index 4.
+    k = 4
+    n_pairs = k * (k - 1) / 2.0
+    mc_title = "Multiple Comparisons (y)"
+    for m_idx, method in enumerate(["LSD", "Bonferroni", "Sidak", "Scheffe", "Tukey HSD", "Games-Howell"]):
+        base = 1 + m_idx * 12
+        for pair_offset, (i, j) in [(2, (0, 3)), (4, (1, 2))]:
+            row = base + pair_offset
+            diff = means[i] - means[j]
+            if method == "Games-Howell":
+                vi = vars_[i] / ns[i]
+                vj = vars_[j] / ns[j]
+                se = math.sqrt(vi + vj)
+                df_ij = (vi + vj) ** 2 / (vi**2 / (ns[i] - 1) + vj**2 / (ns[j] - 1))
+                q = math.sqrt(2.0) * abs(diff) / se
+                sig = float(st.studentized_range.sf(q, k, df_ij))
+                hw = float(st.studentized_range.ppf(0.95, k, df_ij)) / math.sqrt(2.0) * se
+            else:
+                se = math.sqrt(ms_w * (1.0 / ns[i] + 1.0 / ns[j]))
+                t_ij = abs(diff) / se
+                if method == "LSD":
+                    sig = float(st.t.sf(t_ij, df_w) * 2.0)
+                    hw = float(st.t.ppf(0.975, df_w)) * se
+                elif method == "Bonferroni":
+                    sig = min(1.0, n_pairs * float(st.t.sf(t_ij, df_w) * 2.0))
+                    hw = float(st.t.ppf(1.0 - 0.05 / (2.0 * n_pairs), df_w)) * se
+                elif method == "Sidak":
+                    raw = float(st.t.sf(t_ij, df_w) * 2.0)
+                    sig = 1.0 - (1.0 - raw) ** n_pairs
+                    a_s = 1.0 - (1.0 - 0.05) ** (1.0 / n_pairs)
+                    hw = float(st.t.ppf(1.0 - a_s / 2.0, df_w)) * se
+                elif method == "Scheffe":
+                    f_ij = (diff**2) / ((k - 1) * se**2)
+                    sig = float(st.f.sf(f_ij, k - 1, df_w))
+                    hw = math.sqrt((k - 1) * float(st.f.ppf(0.95, k - 1, df_w))) * se
+                elif method == "Tukey HSD":
+                    q = math.sqrt(2.0) * abs(diff) / se
+                    sig = float(st.studentized_range.sf(q, k, df_w))
+                    hw = float(st.studentized_range.ppf(0.95, k, df_w)) / math.sqrt(2.0) * se
+            case.check(mc_title, row, 3, diff)
+            case.check(mc_title, row, 4, se)
+            case.check(mc_title, row, 5, sig)
+            case.check(mc_title, row, 6, diff - hw)
+            case.check(mc_title, row, 7, diff + hw)
+    cases.append(case)
+
+    # Weighted 3-group ONEWAY
+    df_w = pd.DataFrame(
+        {
+            "g": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+            "y": [10.0, 12.0, 15.0, 18.0, 22.0, 25.0, 30.0, 34.0, 38.0],
+            "w": [2, 3, 2, 1, 4, 2, 3, 2, 2],
+        }
+    )
+    exp_w = df_w.loc[df_w.index.repeat(df_w["w"])].reset_index(drop=True)
+    grps_w = [exp_w[exp_w["g"] == k]["y"].to_numpy() for k in [1.0, 2.0, 3.0]]
+    fw, pw = st.f_oneway(*grps_w)
+    lev_fw, lev_pw = st.levene(*grps_w, center="mean")
+    wf_w, wdf1_w, wdf2_w, wp_w = _welch_anova(grps_w)
+    case_w = Case(
+        "oneway_weighted",
+        "ONEWAY",
+        df_w,
+        "ONEWAY y BY g /STATISTICS=DESCRIPTIVES HOMOGENEITY WELCH.",
+        weight="w",
+        meta=dict(variable_format={"g": "F8.0", "y": "F8.2", "w": "F8.0"}),
+    )
+    case_w.check("ANOVA", 0, 5, float(fw))
+    case_w.check("ANOVA", 0, 6, float(pw))
+    case_w.check("Test of Homogeneity of Variances", 0, 1, float(lev_fw))
+    case_w.check("Test of Homogeneity of Variances", 0, 4, float(lev_pw))
+    case_w.check("Robust Tests of Equality of Means", 0, 2, wf_w)
+    case_w.check("Robust Tests of Equality of Means", 0, 4, wdf2_w)
+    case_w.check("Robust Tests of Equality of Means", 0, 5, wp_w)
+    cases.append(case_w)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M2: EXAMINE
+
+
+def _spss_haverage(arr, pct):
+    # Equivalent to numpy weibull percentile for unweighted data
+    return float(np.percentile(arr, pct, method="weibull"))
+
+
+def _tukey_hinges_unweighted(arr):
+    s = np.sort(arr)
+    n = len(s)
+    def at_depth(d):
+        # 1-based depth with linear interpolation
+        lo = int(math.floor(d)) - 1
+        hi = int(math.ceil(d)) - 1
+        frac = d - math.floor(d)
+        return float((1.0 - frac) * s[lo] + frac * s[hi])
+    d_med = 0.5 * (n + 1)
+    d_lo = 0.5 * (math.floor(d_med) + 1)
+    d_hi = n + 1 - d_lo
+    return at_depth(d_lo), at_depth(d_med), at_depth(d_hi)
+
+
+def examine_cases():
+    cases = []
+
+    # 1. Ungrouped 40-case skewed dataset (multiple of 20 => exact scipy trim_mean match)
+    rng = np.random.default_rng(202)
+    y = (rng.gamma(shape=3.0, scale=4.0, size=40) + 5.0).round(3)
+    df = pd.DataFrame({"y": y})
+    case = Case(
+        "examine_full",
+        "EXAMINE",
+        df,
+        "EXAMINE VARIABLES=y /STATISTICS=DESCRIPTIVES EXTREME(5) /PERCENTILES=HAVERAGE /CINTERVAL 95.",
+        meta=dict(variable_format={"y": "F8.3"}),
+    )
+    n = len(y)
+    mean = float(y.mean())
+    sd = float(y.std(ddof=1))
+    var = float(y.var(ddof=1))
+    se = sd / math.sqrt(n)
+    hw = float(st.t.ppf(0.975, n - 1)) * se
+    trim5 = float(st.trim_mean(y, 0.05))
+    q25 = _spss_haverage(y, 25)
+    med = _spss_haverage(y, 50)
+    q75 = _spss_haverage(y, 75)
+    iqr = q75 - q25
+    skew = float(st.skew(y, bias=False))
+    kurt = float(st.kurtosis(y, bias=False))
+    se_skew = math.sqrt(6 * n * (n - 1) / ((n - 2) * (n + 1) * (n + 3)))
+    se_kurt = math.sqrt(24 * n * (n - 1) ** 2 / ((n - 3) * (n - 2) * (n + 3) * (n + 5)))
+
+    case.check("Case Processing Summary", ["y"], 1, n, kind="count")
+    case.check("Descriptives", 0, 3, mean)
+    case.check("Descriptives", 0, 4, se)
+    case.check("Descriptives", 1, 3, mean - hw)
+    case.check("Descriptives", 2, 3, mean + hw)
+    case.check("Descriptives", 3, 3, trim5)
+    case.check("Descriptives", 4, 3, med)
+    case.check("Descriptives", 5, 3, var)
+    case.check("Descriptives", 6, 3, sd)
+    case.check("Descriptives", 7, 3, float(y.min()))
+    case.check("Descriptives", 8, 3, float(y.max()))
+    case.check("Descriptives", 9, 3, float(y.max() - y.min()))
+    case.check("Descriptives", 10, 3, iqr)
+    case.check("Descriptives", 11, 3, skew)
+    case.check("Descriptives", 11, 4, se_skew)
+    case.check("Descriptives", 12, 3, kurt)
+    case.check("Descriptives", 12, 4, se_kurt)
+
+    # Percentiles: row 0 = subheader (5,10,25,50,75,90,95), row 1 = HAVERAGE, row 2 = Tukey's Hinges
+    for ci, pct in enumerate([5, 10, 25, 50, 75, 90, 95]):
+        case.check("Percentiles", 1, ci + 2, _spss_haverage(y, pct))
+    h25, h50, h75 = _tukey_hinges_unweighted(y)
+    case.check("Percentiles", 2, 4, h25)
+    case.check("Percentiles", 2, 5, h50)
+    case.check("Percentiles", 2, 6, h75)
+
+    # Extreme Values (5 highest then 5 lowest)
+    order_desc = np.argsort(-y)
+    order_asc = np.argsort(y)
+    for rank in range(5):
+        case.check("Extreme Values", rank, 4, float(y[order_desc[rank]]))
+        case.check("Extreme Values", 5 + rank, 4, float(y[order_asc[rank]]))
+    cases.append(case)
+
+    # 2. Grouped EXAMINE with CINTERVAL 90
+    g = np.repeat([1.0, 2.0], [20, 20])
+    y2 = np.concatenate([rng.normal(10.0, 2.0, 20), rng.normal(25.0, 4.0, 20)]).round(3)
+    df2 = pd.DataFrame({"g": g, "y": y2})
+    case2 = Case(
+        "examine_by_group",
+        "EXAMINE",
+        df2,
+        "EXAMINE VARIABLES=y BY g /STATISTICS=DESCRIPTIVES /PERCENTILES=HAVERAGE /CINTERVAL 90.",
+        meta=dict(variable_format={"g": "F8.0", "y": "F8.3"}),
+    )
+    for gi, lvl in enumerate([1.0, 2.0]):
+        sub = y2[g == lvl]
+        base = gi * 13
+        m_g = float(sub.mean())
+        se_g = float(sub.std(ddof=1)) / math.sqrt(len(sub))
+        hw90 = float(st.t.ppf(0.95, len(sub) - 1)) * se_g
+        case2.check("Descriptives", base + 0, 4, m_g)
+        case2.check("Descriptives", base + 1, 4, m_g - hw90)
+        case2.check("Descriptives", base + 2, 4, m_g + hw90)
+        case2.check("Descriptives", base + 3, 4, float(st.trim_mean(sub, 0.05)))
+        case2.check("Descriptives", base + 4, 4, _spss_haverage(sub, 50))
+        case2.check("Descriptives", base + 10, 4, _spss_haverage(sub, 75) - _spss_haverage(sub, 25))
+        # Percentiles rows: row 0 = subheader, then 2 rows per group
+        p_row = 1 + gi * 2
+        case2.check("Percentiles", p_row, 5, _spss_haverage(sub, 25))
+        case2.check("Percentiles", p_row, 6, _spss_haverage(sub, 50))
+        case2.check("Percentiles", p_row, 7, _spss_haverage(sub, 75))
+        th25, th50, th75 = _tukey_hinges_unweighted(sub)
+        case2.check("Percentiles", p_row + 1, 5, th25)
+        case2.check("Percentiles", p_row + 1, 6, th50)
+        case2.check("Percentiles", p_row + 1, 7, th75)
+    cases.append(case2)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M2: GLM / UNIANOVA
+
+
+def glm_cases():
+    cases = []
+
+    # 1. Unbalanced 2x4 Howell dataset: Type III, Type I, Type II
+    howell_rows = [
+        (5, 1, 1), (7, 1, 1), (9, 1, 1), (8, 1, 1),
+        (2, 1, 2), (5, 1, 2), (7, 1, 2), (3, 1, 2), (9, 1, 2),
+        (8, 1, 3), (11, 1, 3), (12, 1, 3), (14, 1, 3),
+        (11, 1, 4), (15, 1, 4), (16, 1, 4), (10, 1, 4), (9, 1, 4),
+        (7, 2, 1), (9, 2, 1), (10, 2, 1), (9, 2, 1),
+        (3, 2, 2), (8, 2, 2), (9, 2, 2), (11, 2, 2),
+        (9, 2, 3), (12, 2, 3), (14, 2, 3), (8, 2, 3), (7, 2, 3),
+        (11, 2, 4), (14, 2, 4), (10, 2, 4), (12, 2, 4), (13, 2, 4), (11, 2, 4), (12, 2, 4),
+    ]
+    df_h = pd.DataFrame(howell_rows, columns=["dv", "a", "b"])
+    fit_h = smf.ols("dv ~ C(a, Sum) * C(b, Sum)", data=df_h).fit()
+    a3 = anova_lm(fit_h, typ=3)
+    a1 = anova_lm(fit_h, typ=1)
+    a2 = anova_lm(fit_h, typ=2)
+    sse_h = float(a3.loc["Residual", "sum_sq"])
+    ss_ctot = float(np.sum((df_h["dv"] - df_h["dv"].mean()) ** 2))
+    ss_mod = ss_ctot - sse_h
+    ss_tot = float(np.sum(df_h["dv"] ** 2))
+
+    # Type III + Partial Eta Squared
+    case3 = Case(
+        "glm_unbalanced_type3",
+        "GLM",
+        df_h,
+        "GLM dv BY a b /METHOD=SSTYPE(3) /PRINT=ETASQ.",
+        meta=dict(variable_format={"dv": "F8.2", "a": "F8.0", "b": "F8.0"}),
+    )
+    tbl = "Tests of Between-Subjects Effects"
+    case3.check(tbl, ["Corrected Model"], 1, ss_mod)
+    case3.check(tbl, ["Corrected Model"], 2, 7, kind="count")
+    case3.check(tbl, ["Corrected Model"], 4, float(fit_h.fvalue))
+    case3.check(tbl, ["Corrected Model"], 5, float(fit_h.f_pvalue))
+    case3.check(tbl, ["Corrected Model"], 6, ss_mod / (ss_mod + sse_h))
+    for spss_row, sm_key in [
+        ("Intercept", "Intercept"),
+        ("a", "C(a, Sum)"),
+        ("b", "C(b, Sum)"),
+        ("a * b", "C(a, Sum):C(b, Sum)"),
+    ]:
+        ss = float(a3.loc[sm_key, "sum_sq"])
+        df_e = int(a3.loc[sm_key, "df"])
+        f_e = float(a3.loc[sm_key, "F"])
+        p_e = float(a3.loc[sm_key, "PR(>F)"])
+        case3.check(tbl, [spss_row], 1, ss)
+        case3.check(tbl, [spss_row], 2, df_e, kind="count")
+        case3.check(tbl, [spss_row], 3, ss / df_e)
+        case3.check(tbl, [spss_row], 4, f_e)
+        case3.check(tbl, [spss_row], 5, p_e)
+        case3.check(tbl, [spss_row], 6, ss / (ss + sse_h))
+    case3.check(tbl, ["Error"], 1, sse_h)
+    case3.check(tbl, ["Error"], 2, 30, kind="count")
+    case3.check(tbl, ["Total"], 1, ss_tot)
+    case3.check(tbl, ["Total"], 2, len(df_h), kind="count")
+    case3.check(tbl, ["Corrected Total"], 1, ss_ctot)
+    case3.check(tbl, ["Corrected Total"], 2, len(df_h) - 1, kind="count")
+    cases.append(case3)
+
+    # Type I
+    case1 = Case(
+        "glm_unbalanced_type1",
+        "GLM",
+        df_h,
+        "GLM dv BY a b /METHOD=SSTYPE(1).",
+        meta=dict(variable_format={"dv": "F8.2", "a": "F8.0", "b": "F8.0"}),
+    )
+    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a * b", "C(a, Sum):C(b, Sum)")]:
+        case1.check(tbl, [spss_row], 1, float(a1.loc[sm_key, "sum_sq"]))
+        case1.check(tbl, [spss_row], 2, int(a1.loc[sm_key, "df"]), kind="count")
+        case1.check(tbl, [spss_row], 4, float(a1.loc[sm_key, "F"]))
+        case1.check(tbl, [spss_row], 5, float(a1.loc[sm_key, "PR(>F)"]))
+    cases.append(case1)
+
+    # Type II
+    case2 = Case(
+        "glm_unbalanced_type2",
+        "GLM",
+        df_h,
+        "GLM dv BY a b /METHOD=SSTYPE(2).",
+        meta=dict(variable_format={"dv": "F8.2", "a": "F8.0", "b": "F8.0"}),
+    )
+    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a * b", "C(a, Sum):C(b, Sum)")]:
+        case2.check(tbl, [spss_row], 1, float(a2.loc[sm_key, "sum_sq"]))
+        case2.check(tbl, [spss_row], 2, int(a2.loc[sm_key, "df"]), kind="count")
+        case2.check(tbl, [spss_row], 4, float(a2.loc[sm_key, "F"]))
+        case2.check(tbl, [spss_row], 5, float(a2.loc[sm_key, "PR(>F)"]))
+    cases.append(case2)
+
+    # 2. ANCOVA via UNIANOVA alias (factor + continuous covariate)
+    rng = np.random.default_rng(303)
+    grp = np.repeat([1.0, 2.0, 3.0], [10, 12, 11])
+    cov = rng.normal(10.0, 3.0, len(grp)).round(3)
+    y_anc = (5.0 + 2.5 * cov + np.where(grp == 2, 4.0, np.where(grp == 3, 9.0, 0.0)) + rng.normal(0, 2.0, len(grp))).round(3)
+    df_anc = pd.DataFrame({"grp": grp, "cov": cov, "y": y_anc})
+    fit_anc = smf.ols("y ~ C(grp, Sum) + cov", data=df_anc).fit()
+    a3_anc = anova_lm(fit_anc, typ=3)
+    case_anc = Case(
+        "glm_ancova_unianova",
+        "GLM",
+        df_anc,
+        "UNIANOVA y BY grp WITH cov /METHOD=SSTYPE(3) /PRINT=ETASQ PARAMETER.",
+        meta=dict(variable_format={"grp": "F8.0", "cov": "F8.3", "y": "F8.3"}),
+    )
+    for spss_row, sm_key in [("Intercept", "Intercept"), ("cov", "cov"), ("grp", "C(grp, Sum)")]:
+        case_anc.check(tbl, [spss_row], 1, float(a3_anc.loc[sm_key, "sum_sq"]))
+        case_anc.check(tbl, [spss_row], 2, int(a3_anc.loc[sm_key, "df"]), kind="count")
+        case_anc.check(tbl, [spss_row], 4, float(a3_anc.loc[sm_key, "F"]))
+        case_anc.check(tbl, [spss_row], 5, float(a3_anc.loc[sm_key, "PR(>F)"]))
+    case_anc.check("Parameter Estimates", ["cov"], 1, float(fit_anc.params["cov"]))
+    case_anc.check("Parameter Estimates", ["cov"], 2, float(fit_anc.bse["cov"]))
+    case_anc.check("Parameter Estimates", ["cov"], 3, float(fit_anc.tvalues["cov"]))
+    case_anc.check("Parameter Estimates", ["cov"], 4, float(fit_anc.pvalues["cov"]))
+    cases.append(case_anc)
+
+    # 3. GLM with /INTERCEPT=EXCLUDE
+    df_ni = pd.DataFrame(
+        {
+            "a": [1.0] * 10 + [2.0] * 10,
+            "y": [10, 14, 8, 7, 2, 10, 1, 3, 2, 8.5, 14.29, 18.49, 12.46, 11.63, 6.66, 14.02, 5.66, 7.06, 6.37, 13.26],
+        }
+    )
+    fit_ni = smf.ols("y ~ 0 + C(a)", data=df_ni).fit()
+    sse_ni = float(np.sum(fit_ni.resid**2))
+    sst_ni = float(np.sum(df_ni["y"] ** 2))
+    ssm_ni = sst_ni - sse_ni
+    f_ni = (ssm_ni / 2.0) / (sse_ni / 18.0)
+    p_ni = float(st.f.sf(f_ni, 2, 18))
+    case_ni = Case(
+        "glm_intercept_exclude",
+        "GLM",
+        df_ni,
+        "GLM y BY a /INTERCEPT=EXCLUDE.",
+        meta=dict(variable_format={"a": "F8.0", "y": "F8.2"}),
+    )
+    case_ni.check(tbl, ["Model"], 1, ssm_ni)
+    case_ni.check(tbl, ["Model"], 2, 2, kind="count")
+    case_ni.check(tbl, ["Model"], 4, f_ni)
+    case_ni.check(tbl, ["Model"], 5, p_ni)
+    case_ni.check(tbl, ["a"], 1, ssm_ni)
+    case_ni.check(tbl, ["a"], 2, 2, kind="count")
+    case_ni.check(tbl, ["Error"], 1, sse_ni)
+    case_ni.check(tbl, ["Error"], 2, 18, kind="count")
+    case_ni.check(tbl, ["Total"], 1, sst_ni)
+    case_ni.check(tbl, ["Total"], 2, 20, kind="count")
+    cases.append(case_ni)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M2: LOGISTIC REGRESSION
+
+
+def logistic_cases():
+    cases = []
+
+    # 1. Multiple continuous predictors + 95% CI
+    rng = np.random.default_rng(404)
+    n = 120
+    x1 = rng.normal(0.0, 1.5, n).round(3)
+    x2 = rng.normal(10.0, 3.0, n).round(3)
+    x3 = rng.uniform(-2.0, 2.0, n).round(3)
+    logits = -1.2 + 0.9 * x1 + 0.18 * x2 - 0.7 * x3
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    y = (rng.uniform(0.0, 1.0, n) < probs).astype(float)
+    df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "x3": x3})
+
+    X_sm = sm.add_constant(df[["x1", "x2", "x3"]])
+    fit = sm.Logit(y, X_sm).fit(disp=False)
+    ll1 = float(fit.llf)
+    ll0 = float(fit.llnull)
+    neg2ll = -2.0 * ll1
+    chi2 = 2.0 * (ll1 - ll0)
+    p_omni = float(st.chi2.sf(chi2, 3))
+    cs_r2 = 1.0 - math.exp(2.0 * (ll0 - ll1) / n)
+    nag_r2 = cs_r2 / (1.0 - math.exp(2.0 * ll0 / n))
+    pred = (fit.predict(X_sm) >= 0.5).astype(int)
+    c00 = int(np.sum((y == 0) & (pred == 0)))
+    c01 = int(np.sum((y == 0) & (pred == 1)))
+    c10 = int(np.sum((y == 1) & (pred == 0)))
+    c11 = int(np.sum((y == 1) & (pred == 1)))
+    acc = 100.0 * (c00 + c11) / n
+
+    case = Case(
+        "logistic_multiple_ci",
+        "LOGISTIC",
+        df,
+        "LOGISTIC REGRESSION VARIABLES=y /METHOD=ENTER x1 x2 x3 /PRINT=CI(95).",
+        meta=dict(variable_format={"y": "F8.0", "x1": "F8.3", "x2": "F8.3", "x3": "F8.3"}),
+    )
+    case.check("Case Processing Summary", ["Included in Analysis"], 1, n, kind="count")
+    case.check("Omnibus Tests of Model Coefficients", 2, 2, chi2)
+    case.check("Omnibus Tests of Model Coefficients", 2, 3, 3, kind="count")
+    case.check("Omnibus Tests of Model Coefficients", 2, 4, p_omni)
+    case.check("Model Summary", 0, 1, neg2ll)
+    case.check("Model Summary", 0, 2, cs_r2)
+    case.check("Model Summary", 0, 3, nag_r2)
+    case.check("Classification Table", 2, 3, c00, kind="count")
+    case.check("Classification Table", 2, 4, c01, kind="count")
+    case.check("Classification Table", 3, 3, c10, kind="count")
+    case.check("Classification Table", 3, 4, c11, kind="count")
+    case.check("Classification Table", 4, 5, acc)
+
+    z95 = float(st.norm.ppf(0.975))
+    for ridx, col_name in enumerate(["x1", "x2", "x3", "const"]):
+        b = float(fit.params[col_name])
+        se = float(fit.bse[col_name])
+        wald = (b / se) ** 2
+        sig = float(st.chi2.sf(wald, 1))
+        case.check("Variables in the Equation", ridx, 2, b)
+        case.check("Variables in the Equation", ridx, 3, se)
+        case.check("Variables in the Equation", ridx, 4, wald)
+        case.check("Variables in the Equation", ridx, 5, 1, kind="count")
+        case.check("Variables in the Equation", ridx, 6, sig)
+        case.check("Variables in the Equation", ridx, 7, math.exp(b))
+        case.check("Variables in the Equation", ridx, 8, math.exp(b - z95 * se))
+        case.check("Variables in the Equation", ridx, 9, math.exp(b + z95 * se))
+    cases.append(case)
+
+    # 2. Non-(0,1) dependent variable (coded 1/2) + categorical predictor
+    cat = rng.choice([1.0, 2.0, 3.0], size=90)
+    age = rng.normal(40.0, 10.0, 90).round(2)
+    lin2 = -1.5 + 0.04 * age + np.where(cat == 1, 1.2, np.where(cat == 2, -0.5, 0.0))
+    y_bin = (rng.uniform(0.0, 1.0, 90) < 1.0 / (1.0 + np.exp(-lin2))).astype(float)
+    outcome = y_bin + 1.0  # coded 1 and 2
+    df2 = pd.DataFrame({"outcome": outcome, "age": age, "cat": cat})
+    X2 = pd.DataFrame(
+        {
+            "age": age,
+            "cat1": (cat == 1).astype(float),
+            "cat2": (cat == 2).astype(float),
+            "const": np.ones(90),
+        }
+    )
+    fit2 = sm.Logit(y_bin, X2).fit(disp=False)
+    case2 = Case(
+        "logistic_categorical",
+        "LOGISTIC",
+        df2,
+        "LOGISTIC REGRESSION outcome WITH age cat /CATEGORICAL=cat.",
+        meta=dict(variable_format={"outcome": "F8.0", "age": "F8.2", "cat": "F8.0"}),
+    )
+    case2.check("Model Summary", 0, 1, -2.0 * float(fit2.llf))
+    for ridx, cname in enumerate(["age", "cat1", "cat2", "const"]):
+        b = float(fit2.params[cname])
+        se = float(fit2.bse[cname])
+        case2.check("Variables in the Equation", ridx, 2, b)
+        case2.check("Variables in the Equation", ridx, 3, se)
+        case2.check("Variables in the Equation", ridx, 4, (b / se) ** 2)
+        case2.check("Variables in the Equation", ridx, 7, math.exp(b))
+    cases.append(case2)
+
+    # 3. Logistic regression without constant (/NOCONST)
+    df3 = pd.DataFrame({"y": y, "x1": x1, "x3": x3})
+    fit3 = sm.Logit(y, df3[["x1", "x3"]]).fit(disp=False)
+    ll0_nc = -len(y) * math.log(2.0)
+    ll1_nc = float(fit3.llf)
+    cs_nc = 1.0 - math.exp(2.0 * (ll0_nc - ll1_nc) / len(y))
+    nag_nc = cs_nc / (1.0 - math.exp(2.0 * ll0_nc / len(y)))
+    case3 = Case(
+        "logistic_noconst",
+        "LOGISTIC",
+        df3,
+        "LOGISTIC REGRESSION y WITH x1 x3 /NOCONST.",
+        meta=dict(variable_format={"y": "F8.0", "x1": "F8.3", "x3": "F8.3"}),
+    )
+    case3.check("Model Summary", 0, 1, -2.0 * ll1_nc)
+    case3.check("Model Summary", 0, 2, cs_nc)
+    case3.check("Model Summary", 0, 3, nag_nc)
+    for ridx, cname in enumerate(["x1", "x3"]):
+        b = float(fit3.params[cname])
+        se = float(fit3.bse[cname])
+        case3.check("Variables in the Equation", ridx, 2, b)
+        case3.check("Variables in the Equation", ridx, 3, se)
+        case3.check("Variables in the Equation", ridx, 4, (b / se) ** 2)
+        case3.check("Variables in the Equation", ridx, 7, math.exp(b))
+    cases.append(case3)
+    return cases
+
+
+# --------------------------------------------------------------------------
+# M2: FACTOR
+
+
+def _varimax_kaiser_py(loadings, max_iter=100, tol=1e-10):
+    L = np.array(loadings, dtype=float)
+    p, m = L.shape
+    h = np.sqrt(np.sum(L**2, axis=1, keepdims=True))
+    h = np.where(h > 1e-12, h, 1.0)
+    B = L / h
+    for _ in range(max_iter):
+        max_phi = 0.0
+        for r in range(m):
+            for s in range(r + 1, m):
+                x, y = B[:, r], B[:, s]
+                u = x**2 - y**2
+                v = 2.0 * x * y
+                A = u.sum()
+                Bs = v.sum()
+                C = np.sum(u**2 - v**2)
+                D = np.sum(2.0 * u * v)
+                num = D - 2.0 * A * Bs / p
+                den = C - (A**2 - Bs**2) / p
+                phi = 0.25 * math.atan2(num, den)
+                max_phi = max(max_phi, abs(phi))
+                if abs(phi) > 1e-12:
+                    c, sn = math.cos(phi), math.sin(phi)
+                    B[:, r], B[:, s] = x * c + y * sn, -x * sn + y * c
+        if max_phi < tol:
+            break
+    rot = B * h
+    ssq = np.sum(rot**2, axis=0)
+    order = np.argsort(-ssq)
+    rot = rot[:, order]
+    for k in range(m):
+        if rot[:, k].sum() < 0:
+            rot[:, k] = -rot[:, k]
+    return rot
+
+
+def factor_cases():
+    cases = []
+
+    # 1. Two-factor 6-variable dataset with PC + Varimax + KMO + Correlation
+    rng = np.random.default_rng(505)
+    n = 80
+    f1 = rng.normal(0.0, 1.0, n)
+    f2 = rng.normal(0.0, 1.0, n)
+    data = {
+        "v1": (0.90 * f1 + 0.10 * f2 + rng.normal(0, 0.35, n)).round(3),
+        "v2": (0.85 * f1 - 0.05 * f2 + rng.normal(0, 0.40, n)).round(3),
+        "v3": (0.80 * f1 + 0.15 * f2 + rng.normal(0, 0.45, n)).round(3),
+        "v4": (0.05 * f1 + 0.90 * f2 + rng.normal(0, 0.35, n)).round(3),
+        "v5": (-0.10 * f1 + 0.85 * f2 + rng.normal(0, 0.40, n)).round(3),
+        "v6": (0.12 * f1 + 0.82 * f2 + rng.normal(0, 0.42, n)).round(3),
+    }
+    df = pd.DataFrame(data)
+    R = df.corr().to_numpy()
+    p = R.shape[0]
+    evals, evecs = np.linalg.eigh(R)
+    idx = np.argsort(-evals)
+    evals = evals[idx]
+    evecs = evecs[:, idx]
+    loadings = evecs[:, :2] * np.sqrt(evals[:2])
+    comm = np.sum(loadings**2, axis=1)
+    rot = _varimax_kaiser_py(loadings)
+    rot_ss = np.sum(rot**2, axis=0)
+
+    # KMO & Bartlett
+    R_inv = np.linalg.inv(R)
+    d = np.sqrt(np.diag(R_inv))
+    Q = -R_inv / np.outer(d, d)
+    np.fill_diagonal(Q, 0.0)
+    R_off = R.copy()
+    np.fill_diagonal(R_off, 0.0)
+    kmo = float(np.sum(R_off**2) / (np.sum(R_off**2) + np.sum(Q**2)))
+    det_r = float(np.linalg.det(R))
+    df_bart = p * (p - 1) // 2
+    chi2_bart = -((n - 1) - (2 * p + 5) / 6.0) * math.log(det_r)
+    p_bart = float(st.chi2.sf(chi2_bart, df_bart))
+
+    case = Case(
+        "factor_pca_varimax_kmo",
+        "FACTOR",
+        df,
+        "FACTOR /VARIABLES=v1 TO v6 /EXTRACTION=PC /CRITERIA=FACTORS(2) "
+        "/ROTATION=VARIMAX /PRINT=INITIAL EXTRACTION ROTATION KMO CORRELATION.",
+        meta=dict(variable_format={f"v{i}": "F8.3" for i in range(1, 7)}),
+    )
+    # Correlation Matrix checks (sample off-diagonals)
+    case.check("Correlation Matrix", 0, 3, float(R[0, 1]))
+    case.check("Correlation Matrix", 0, 5, float(R[0, 3]))
+    case.check("Correlation Matrix", 3, 6, float(R[3, 4]))
+
+    # KMO & Bartlett
+    case.check("KMO and Bartlett's Test", 0, 2, kmo)
+    case.check("KMO and Bartlett's Test", 1, 2, chi2_bart)
+    case.check("KMO and Bartlett's Test", 2, 2, df_bart, kind="count")
+    case.check("KMO and Bartlett's Test", 3, 2, p_bart)
+
+    # Communalities
+    for i in range(p):
+        case.check("Communalities", i, 1, 1.0)
+        case.check("Communalities", i, 2, float(comm[i]))
+
+    # Total Variance Explained (row 0 is subheader; rows 1..6 are components 1..6)
+    cum = 0.0
+    for k in range(p):
+        pct = 100.0 * float(evals[k]) / p
+        cum += pct
+        case.check("Total Variance Explained", k + 1, 1, float(evals[k]))
+        case.check("Total Variance Explained", k + 1, 2, pct)
+        case.check("Total Variance Explained", k + 1, 3, cum)
+    for k in range(2):
+        case.check("Total Variance Explained", k + 1, 4, float(evals[k]))
+        case.check("Total Variance Explained", k + 1, 7, float(rot_ss[k]))
+        case.check("Total Variance Explained", k + 1, 8, 100.0 * float(rot_ss[k]) / p)
+
+    # Component Matrix (row 0 is subheader 1, 2; rows 1..6 are variables; compare magnitude for eigenvector sign)
+    for i in range(p):
+        for k in range(2):
+            case.check("Component Matrix", i + 1, k + 1, float(loadings[i, k]), kind="abs_num")
+            case.check("Rotated Component Matrix", i + 1, k + 1, float(rot[i, k]), kind="abs_num")
+    cases.append(case)
+
+    # 2. Kaiser criterion (MINEIGEN=1) with NOROTATE
+    case2 = Case(
+        "factor_kaiser_norotate",
+        "FACTOR",
+        df,
+        "FACTOR /VARIABLES=v1 TO v6 /EXTRACTION=PC /CRITERIA=MINEIGEN(1) /ROTATION=NOROTATE.",
+        meta=dict(variable_format={f"v{i}": "F8.3" for i in range(1, 7)}),
+    )
+    n_kaiser = int(np.sum(evals >= 1.0))
+    load_k = evecs[:, :n_kaiser] * np.sqrt(evals[:n_kaiser])
+    comm_k = np.sum(load_k**2, axis=1)
+    for i in range(p):
+        case2.check("Communalities", i, 2, float(comm_k[i]))
+        for k in range(n_kaiser):
+            case2.check("Component Matrix", i + 1, k + 1, float(load_k[i, k]), kind="abs_num")
+    cases.append(case2)
+
+    # 3. PAF extraction: verify SMC initial communalities
+    smc = 1.0 - 1.0 / np.diag(R_inv)
+    case3 = Case(
+        "factor_paf_smc",
+        "FACTOR",
+        df,
+        "FACTOR /VARIABLES=v1 TO v6 /EXTRACTION=PAF /CRITERIA=FACTORS(2) /ROTATION=NOROTATE.",
+        meta=dict(variable_format={f"v{i}": "F8.3" for i in range(1, 7)}),
+    )
+    for i in range(p):
+        case3.check("Communalities", i, 1, float(smc[i]))
+    cases.append(case3)
+    return cases
+
+
+# --------------------------------------------------------------------------
 # Driver
 
 
-ALL_CASES = descriptives_cases() + frequencies_cases() + crosstabs_cases() + ttest_cases() + correlations_cases() + regression_cases()
+ALL_CASES = (
+    descriptives_cases()
+    + frequencies_cases()
+    + crosstabs_cases()
+    + ttest_cases()
+    + correlations_cases()
+    + regression_cases()
+    + means_cases()
+    + oneway_cases()
+    + examine_cases()
+    + glm_cases()
+    + logistic_cases()
+    + factor_cases()
+)
 
 
 # --------------------------------------------------------------------------

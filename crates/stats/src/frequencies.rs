@@ -1,11 +1,15 @@
 //! FREQUENCIES: frequency tables, percentages and summary statistics.
 
-use stubhead_core::{Cell, ColumnValues, Command, OutputItem, Result, Session, Table};
+use stubhead_core::{
+    Cell, Chart, ChartKind, ChartSeries, ColumnValues, Command, OutputItem, Result, Session, Table,
+};
 
 use crate::data::{
     self, case_usable, case_weight, count_cell, include_user_missing, is_sysmiss, moments_for,
-    num_cell, numeric_label, parse_subcommands, pct_cell, string_label, words, words_as_vars,
+    num_cell, numeric_label, parse_subcommands, pct_cell, string_label, var_display, words,
+    words_as_vars,
 };
+use crate::graph;
 
 #[derive(Default)]
 struct StatSel {
@@ -131,12 +135,12 @@ fn weighted_mode(values: &[(f64, f64)]) -> f64 {
 
 pub fn run(session: &mut Session, command: &Command) -> Result<()> {
     let include_missing = include_user_missing(session, command);
-    let tables = {
+    let items = {
         let data = session.active();
         build(data, command, include_missing)?
     };
-    for table in tables {
-        session.emit(OutputItem::Table(table));
+    for item in items {
+        session.emit(item);
     }
     Ok(())
 }
@@ -145,7 +149,7 @@ fn build(
     data: &stubhead_core::Dataset,
     command: &Command,
     include_missing: bool,
-) -> Result<Vec<Table>> {
+) -> Result<Vec<OutputItem>> {
     let subs = parse_subcommands(&command.tokens);
 
     let mut vars = words_as_vars(data, &subs.body);
@@ -173,8 +177,13 @@ fn build(
     let notable = subs
         .get("FORMAT")
         .is_some_and(|t| t.iter().any(|x| x.is_word("NOTABLE")));
+    let want_barchart = subs.has("BARCHART");
+    let bar_pct = subs
+        .get("BARCHART")
+        .is_some_and(|t| t.iter().any(|x| x.is_word("PERCENT") || x.is_word("PCT")));
+    let want_histogram = subs.has("HISTOGRAM");
 
-    let mut out: Vec<Table> = Vec::new();
+    let mut out: Vec<OutputItem> = Vec::new();
     for &idx in &vars {
         let var = &data.dict.vars[idx];
         let total: f64 = (0..data.n_cases()).map(|c| case_weight(data, c)).sum();
@@ -316,7 +325,7 @@ fn build(
                 Cell::Empty,
                 Cell::Empty,
             ]);
-            out.push(table);
+            out.push(OutputItem::Table(table));
         }
 
         if stats.any() {
@@ -391,13 +400,46 @@ fn build(
             if stats.sum {
                 add("Sum", m.sum());
             }
-            out.push(table);
+            out.push(OutputItem::Table(table));
         }
 
         // PSPP prints the Statistics table before the frequency table.
         if !notable && stats.any() {
             let n = out.len();
             out.swap(n - 1, n - 2);
+        }
+
+        if want_barchart && !counts.is_empty() {
+            let x_label = var_display(data, idx);
+            let y_label = if bar_pct { "Percent" } else { "Frequency" };
+            let cats: Vec<String> = counts.iter().map(|(l, _)| l.clone()).collect();
+            let xs: Vec<f64> = (0..counts.len()).map(|i| i as f64).collect();
+            let ys: Vec<f64> = counts
+                .iter()
+                .map(|(_, c)| {
+                    if bar_pct {
+                        100.0 * c / valid_total.max(1e-300)
+                    } else {
+                        *c
+                    }
+                })
+                .collect();
+            let chart = Chart::new(ChartKind::Bar, x_label.clone(), x_label, y_label).with_series(
+                ChartSeries {
+                    name: y_label.into(),
+                    categories: cats,
+                    x: xs,
+                    y: ys,
+                },
+            );
+            out.push(OutputItem::Chart(chart));
+        }
+
+        if want_histogram
+            && data::num_column(data, idx).is_some()
+            && let Ok((chart, _)) = graph::build_histogram_chart(data, idx, include_missing)
+        {
+            out.push(OutputItem::Chart(chart));
         }
     }
 

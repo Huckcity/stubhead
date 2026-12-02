@@ -23,6 +23,13 @@ impl Subcommands {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_slice())
     }
+    pub fn get_all(&self, name: &str) -> Vec<&[Token]> {
+        self.subs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_slice())
+            .collect()
+    }
     pub fn has(&self, name: &str) -> bool {
         self.subs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
     }
@@ -70,6 +77,97 @@ pub fn words_as_vars(ds: &Dataset, tokens: &[Token]) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Expand a variable list supporting `v1 TO v2` ranges and `ALL`.
+pub fn expand_var_list(ds: &Dataset, tokens: &[Token]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if let TokenKind::Word(w) = &tokens[i].kind {
+            if w.eq_ignore_ascii_case("ALL") {
+                for idx in 0..ds.dict.vars.len() {
+                    if !out.contains(&idx) {
+                        out.push(idx);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(start) = ds.dict.by_name(w) {
+                if i + 2 < tokens.len()
+                    && tokens[i + 1].is_word("TO")
+                    && let TokenKind::Word(end_w) = &tokens[i + 2].kind
+                    && let Some(end) = ds.dict.by_name(end_w)
+                {
+                    let (lo, hi) = if start <= end {
+                        (start, end)
+                    } else {
+                        (end, start)
+                    };
+                    for idx in lo..=hi {
+                        if !out.contains(&idx) {
+                            out.push(idx);
+                        }
+                    }
+                    i += 3;
+                    continue;
+                }
+                if !out.contains(&start) {
+                    out.push(start);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Signed numeric literals from a token run, handling both `Number(-2.0)`
+/// and `Punct('-')` followed by `Number(2.0)`.
+pub fn signed_numbers(tokens: &[Token]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Punct('-') => {
+                if let Some(Token {
+                    kind: TokenKind::Number(v),
+                    ..
+                }) = tokens.get(i + 1)
+                {
+                    out.push(-*v);
+                    i += 2;
+                    continue;
+                }
+            }
+            TokenKind::Punct('+') => {
+                if let Some(Token {
+                    kind: TokenKind::Number(v),
+                    ..
+                }) = tokens.get(i + 1)
+                {
+                    out.push(*v);
+                    i += 2;
+                    continue;
+                }
+            }
+            TokenKind::Number(v) => out.push(v),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Variable display name: variable label if set, otherwise variable name.
+pub fn var_display(ds: &Dataset, idx: usize) -> String {
+    let var = &ds.dict.vars[idx];
+    if !var.label.is_empty() {
+        var.label.clone()
+    } else {
+        var.name.clone()
+    }
 }
 
 /// Upper-cased word tokens, useful for option lists.
@@ -271,6 +369,38 @@ impl WMoments {
         }
         (24.0 * n * (n - 1.0) * (n - 1.0) / ((n - 3.0) * (n - 2.0) * (n + 3.0) * (n + 5.0))).sqrt()
     }
+    /// Unbiased Fisher-Pearson skewness G1 as reported by SPSS/PSPP EXAMINE.
+    pub fn skewness_unbiased(&self) -> f64 {
+        let n = self.sw;
+        if n < 3.0 || self.min == self.max {
+            return f64::NAN;
+        }
+        let s = self.stddev();
+        if !s.is_finite() || s <= 0.0 {
+            return f64::NAN;
+        }
+        let (_, s3, _) = self.central_sums();
+        (n / ((n - 1.0) * (n - 2.0))) * (s3 / (s * s * s))
+    }
+    /// Unbiased excess kurtosis G2 as reported by SPSS/PSPP EXAMINE.
+    pub fn kurtosis_unbiased(&self) -> f64 {
+        let n = self.sw;
+        if n < 4.0 || self.min == self.max {
+            return f64::NAN;
+        }
+        let s = self.stddev();
+        if !s.is_finite() || s <= 0.0 {
+            return f64::NAN;
+        }
+        let (_, _, s4) = self.central_sums();
+        let s4_norm = s4 / (s * s * s * s);
+        (n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0))) * s4_norm
+            - 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
+    }
+    /// Stored `(value, weight)` pairs for order statistics (median, percentiles, trimmed mean).
+    pub fn values(&self) -> &[(f64, f64)] {
+        &self.values
+    }
 }
 
 /// Accumulate a variable's usable values, honouring case weights.
@@ -340,6 +470,24 @@ pub fn pct_cell(value: f64) -> stubhead_core::Cell {
     } else {
         stubhead_core::Cell::Text(".".into())
     }
+}
+
+/// SPSS/PSPP percentage cell without leading zero on `(-1, 1)` (e.g. `.0%`).
+pub fn spss_pct_cell(value: f64) -> stubhead_core::Cell {
+    if !value.is_finite() {
+        return stubhead_core::Cell::Text(".".into());
+    }
+    let rounded = spss_round(value, 1);
+    let mut s = format!("{:.1}%", rounded.abs());
+    if rounded.is_sign_negative() && rounded != 0.0 {
+        s.insert(0, '-');
+    }
+    if s.starts_with("0.") {
+        s.remove(0);
+    } else if s.starts_with("-0.") {
+        s.remove(1);
+    }
+    stubhead_core::Cell::Text(s)
 }
 
 /// Decimals of a variable's print format (SPSS prints minimum/maximum as the

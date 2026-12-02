@@ -662,3 +662,239 @@ fn descriptive_decimals_follow_format() {
         Cell::Num(_, 0)
     ));
 }
+
+#[test]
+fn graph_emits_bar_line_histogram_and_scatter_charts() {
+    use stubhead_core::ChartKind;
+    let ds = dataset(vec![
+        ("g", VarType::Numeric, nums(&[1.0, 1.0, 2.0, 2.0, 2.0, 3.0])),
+        (
+            "y",
+            VarType::Numeric,
+            nums(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+        ),
+        ("x", VarType::Numeric, nums(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+    ]);
+
+    // BAR(SIMPLE)=COUNT BY g
+    let out = run_on(
+        ds.clone(),
+        "GRAPH",
+        vec![
+            punct('/'),
+            word("BAR"),
+            punct('('),
+            word("SIMPLE"),
+            punct(')'),
+            punct('='),
+            word("COUNT"),
+            word("BY"),
+            word("g"),
+        ],
+    );
+    let chart = out
+        .iter()
+        .find_map(|item| match item {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("bar chart emitted");
+    assert_eq!(chart.kind, ChartKind::Bar);
+    assert_eq!(chart.series[0].y, vec![2.0, 3.0, 1.0]);
+
+    // LINE(SIMPLE)=MEAN(y) BY g
+    let out = run_on(
+        ds.clone(),
+        "GRAPH",
+        vec![
+            punct('/'),
+            word("LINE"),
+            punct('('),
+            word("SIMPLE"),
+            punct(')'),
+            punct('='),
+            word("MEAN"),
+            punct('('),
+            word("y"),
+            punct(')'),
+            word("BY"),
+            word("g"),
+        ],
+    );
+    let chart = out
+        .iter()
+        .find_map(|item| match item {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("line chart emitted");
+    assert_eq!(chart.kind, ChartKind::Line);
+    assert_eq!(chart.series[0].y, vec![15.0, 40.0, 60.0]);
+
+    // HISTOGRAM=y
+    let out = run_on(
+        ds.clone(),
+        "GRAPH",
+        vec![punct('/'), word("HISTOGRAM"), punct('='), word("y")],
+    );
+    let chart = out
+        .iter()
+        .find_map(|item| match item {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("histogram chart emitted");
+    assert_eq!(chart.kind, ChartKind::Histogram);
+    let total_bin_count: f64 = chart.series[0].y.iter().sum();
+    assert!((total_bin_count - 6.0).abs() < 1e-9);
+
+    // SCATTERPLOT(BIVAR)=x WITH y
+    let out = run_on(
+        ds,
+        "GRAPH",
+        vec![
+            punct('/'),
+            word("SCATTERPLOT"),
+            punct('('),
+            word("BIVAR"),
+            punct(')'),
+            punct('='),
+            word("x"),
+            word("WITH"),
+            word("y"),
+        ],
+    );
+    let chart = out
+        .iter()
+        .find_map(|item| match item {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .expect("scatter chart emitted");
+    assert_eq!(chart.kind, ChartKind::Scatter);
+    assert_eq!(chart.series[0].x, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(chart.series[0].y, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+}
+
+#[test]
+fn frequencies_barchart_and_histogram_emit_charts() {
+    use stubhead_core::ChartKind;
+    let ds = dataset(vec![(
+        "x",
+        VarType::Numeric,
+        nums(&[1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 5.0]),
+    )]);
+    let out = run_on(
+        ds,
+        "FREQUENCIES",
+        vec![
+            punct('/'),
+            word("VARIABLES"),
+            punct('='),
+            word("x"),
+            punct('/'),
+            word("BARCHART"),
+            punct('/'),
+            word("HISTOGRAM"),
+        ],
+    );
+    let charts: Vec<&stubhead_core::Chart> = out
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Chart(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(charts.len(), 2);
+    assert_eq!(charts[0].kind, ChartKind::Bar);
+    assert_eq!(charts[1].kind, ChartKind::Histogram);
+    assert_eq!(charts[0].series[0].y, vec![2.0, 3.0, 1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn m2_procedures_smoke_and_accuracy() {
+    // 1. MEANS
+    let ds = dataset(vec![
+        ("g", VarType::Numeric, nums(&[1.0, 1.0, 1.0, 2.0, 2.0, 2.0])),
+        (
+            "y",
+            VarType::Numeric,
+            nums(&[2.0, 4.0, 6.0, 10.0, 12.0, 14.0]),
+        ),
+    ]);
+    let out = run_on(
+        ds.clone(),
+        "MEANS",
+        vec![
+            word("y"),
+            word("BY"),
+            word("g"),
+            punct('/'),
+            word("STATISTICS"),
+            punct('='),
+            word("ANOVA"),
+        ],
+    );
+    let rep = find(&out, "Report");
+    cell_close(rep, 0, col(rep, "Mean"), 4.0);
+    cell_close(rep, 1, col(rep, "Mean"), 12.0);
+    cell_close(rep, 2, col(rep, "Mean"), 8.0);
+    let anova = find(&out, "ANOVA Table");
+    cell_close(anova, 0, col(anova, "F"), 24.0);
+
+    // 2. ONEWAY with Welch & Tukey
+    let out = run_on(
+        ds,
+        "ONEWAY",
+        vec![
+            word("y"),
+            word("BY"),
+            word("g"),
+            punct('/'),
+            word("STATISTICS"),
+            punct('='),
+            word("ALL"),
+            punct('/'),
+            word("POSTHOC"),
+            punct('='),
+            word("TUKEY"),
+            word("BONFERRONI"),
+        ],
+    );
+    let anova = find(&out, "ANOVA");
+    cell_close(anova, 0, col(anova, "F"), 24.0);
+    let welch = find(&out, "Robust Tests of Equality of Means");
+    cell_close(welch, 0, col(welch, "Statistic"), 24.0);
+
+    // 3. EXAMINE
+    let ds_ex = dataset(vec![("x", VarType::Numeric, nums(&[2.0, 5.0, 8.0]))]);
+    let out = run_on(
+        ds_ex,
+        "EXAMINE",
+        vec![
+            word("x"),
+            punct('/'),
+            word("PERCENTILES"),
+            punct('='),
+            word("HAVERAGE"),
+        ],
+    );
+    let pct = find(&out, "Percentiles");
+    cell_close(pct, 1, 5, 5.0); // median
+    cell_close(pct, 2, 4, 3.5); // lower Tukey hinge
+    cell_close(pct, 2, 6, 6.5); // upper Tukey hinge
+
+    // 4. UNIANOVA alias -> GLM
+    let ds_glm = dataset(vec![
+        ("a", VarType::Numeric, nums(&[1.0, 1.0, 1.0, 2.0, 2.0, 2.0])),
+        (
+            "y",
+            VarType::Numeric,
+            nums(&[2.0, 4.0, 6.0, 10.0, 12.0, 14.0]),
+        ),
+    ]);
+    let out = run_on(ds_glm, "UNIANOVA", vec![word("y"), word("BY"), word("a")]);
+    let eff = find(&out, "Tests of Between-Subjects Effects");
+    let a_row = row_index(eff, "a", "");
+    cell_close(eff, a_row, col(eff, "F"), 24.0);
+}

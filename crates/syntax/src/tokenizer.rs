@@ -11,6 +11,10 @@ use stubhead_core::{Error, Result, Token, TokenKind};
 #[derive(Clone, Debug, Default)]
 pub struct DataBlock {
     pub lines: Vec<String>,
+    /// 1-based line number in the original source of `lines[0]`.
+    pub start_line: u32,
+    /// Number of lines consumed after the `BEGIN DATA` line (data lines + `END DATA`).
+    pub skipped_lines: u32,
 }
 
 /// Result of tokenizing: the token stream plus the raw `BEGIN DATA` blocks in
@@ -23,6 +27,8 @@ pub struct Lexed {
     /// harness leaves one behind).  The CLI echoes it so the harness output
     /// matches.
     pub dnl_preamble: bool,
+    /// Original source lines (after stripping any leading `dnl` line), 0-indexed.
+    pub source_lines: Vec<String>,
 }
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
@@ -30,19 +36,17 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
 }
 
 pub fn lex(source: &str) -> Result<Lexed> {
-    let (cleaned, blocks, dnl) = extract_data_blocks(source);
-    let tokens = lex_text(&cleaned)?;
+    let (cleaned, blocks, dnl, source_lines) = extract_data_blocks(source);
+    let tokens = lex_text(&cleaned, &blocks)?;
     Ok(Lexed {
         tokens,
-        blocks: blocks
-            .into_iter()
-            .map(|lines| DataBlock { lines })
-            .collect(),
+        blocks,
         dnl_preamble: dnl,
+        source_lines,
     })
 }
 
-fn lex_text(cleaned: &str) -> Result<Vec<Token>> {
+fn lex_text(cleaned: &str, blocks: &[DataBlock]) -> Result<Vec<Token>> {
     let bytes: Vec<char> = cleaned.chars().collect();
     let mut tokens: Vec<Token> = Vec::new();
     let mut command_start = 0usize;
@@ -144,6 +148,9 @@ fn lex_text(cleaned: &str) -> Result<Vec<Token>> {
                 kind: TokenKind::End,
                 line,
             });
+            if let Some(blk) = blocks.get(index) {
+                line += blk.skipped_lines;
+            }
             i = end + 1;
             at_command_start = true;
             continue;
@@ -308,9 +315,9 @@ fn is_word_char(c: char) -> bool {
 
 /// Replace `BEGIN DATA ... END DATA.` blocks with placeholders and return the
 /// raw lines of each block.
-fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
+fn extract_data_blocks(source: &str) -> (String, Vec<DataBlock>, bool, Vec<String>) {
     let mut out = String::with_capacity(source.len());
-    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut blocks: Vec<DataBlock> = Vec::new();
     let mut dnl_preamble = false;
     let mut lines = source.lines();
 
@@ -327,8 +334,9 @@ fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
         .into_iter()
         .chain(lines.map(|l| l.to_string()))
         .collect();
-    let mut it = all.into_iter();
-    while let Some(line) = it.next() {
+    let source_lines = all.clone();
+    let mut it = all.into_iter().enumerate();
+    while let Some((idx, line)) = it.next() {
         let upper = line.to_ascii_uppercase();
         let pos = find_begin_data(&upper);
         if let Some(pos) = pos {
@@ -337,22 +345,30 @@ fn extract_data_blocks(source: &str) -> (String, Vec<Vec<String>>, bool) {
             out.push_str(&blocks.len().to_string());
             out.push('\u{1}');
             out.push('\n');
+            let start_line = (idx as u32) + 2;
             let mut block = Vec::new();
-            for data_line in it.by_ref() {
+            let mut found_end = false;
+            for (_, data_line) in it.by_ref() {
                 if data_line
                     .trim_start()
                     .to_ascii_uppercase()
                     .starts_with("END DATA")
                 {
+                    found_end = true;
                     break;
                 }
                 block.push(data_line);
             }
-            blocks.push(block);
+            let skipped_lines = block.len() as u32 + u32::from(found_end);
+            blocks.push(DataBlock {
+                lines: block,
+                start_line,
+                skipped_lines,
+            });
             continue;
         }
         out.push_str(&line);
         out.push('\n');
     }
-    (out, blocks, dnl_preamble)
+    (out, blocks, dnl_preamble, source_lines)
 }

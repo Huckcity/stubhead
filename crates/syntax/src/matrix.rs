@@ -35,10 +35,14 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     let mut factors: Vec<String> = Vec::new();
     let mut contents: Vec<String> = Vec::new();
     let mut content_groups: Vec<Vec<String>> = Vec::new();
+    let mut pooled_contents: Vec<String> = Vec::new();
+    let mut within_contents: Vec<String> = Vec::new();
+    let mut contents_explicit = false;
     let mut triangle = Triangle::Lower;
     let mut file: Option<String> = None;
     let mut n_sub: Option<f64> = None;
     let mut cells: Option<usize> = None;
+    let mut cells_line: u32 = 0;
 
     while !cur.at_end() {
         cur.match_punct('/');
@@ -82,7 +86,8 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 factors.push(w.to_string());
                 cur.next();
             }
-        } else if cur.match_id("CONTENTS") {
+        } else if cur.match_id("CONTENTS") || cur.match_id("CONTENT") {
+            contents_explicit = true;
             cur.match_assign();
             loop {
                 if cur.peek_punct('(') {
@@ -94,7 +99,8 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                         }
                         let normalised = normalise_rowtype(w);
                         group.push(normalised.clone());
-                        contents.push(normalised);
+                        contents.push(normalised.clone());
+                        within_contents.push(normalised);
                         cur.next();
                     }
                     cur.match_punct(')');
@@ -102,6 +108,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 } else if let Some(w) = cur.peek_word() {
                     let normalised = normalise_rowtype(w);
                     contents.push(normalised.clone());
+                    pooled_contents.push(normalised.clone());
                     content_groups.push(vec![normalised]);
                     cur.next();
                 } else {
@@ -117,7 +124,14 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             while let Some(w) = cur.peek_word() {
                 let upper = w.to_ascii_uppercase();
                 if upper == "LOWER" || upper == "UPPER" || upper == "FULL" {
-                    layout = upper;
+                    layout = upper.clone();
+                    if upper == "FULL" {
+                        triangle = Triangle::Full;
+                    } else if upper == "UPPER" {
+                        triangle = Triangle::Upper;
+                    } else if upper == "LOWER" {
+                        triangle = Triangle::Lower;
+                    }
                 } else if upper == "DIAGONAL" {
                     triangle = match layout.as_str() {
                         "LOWER" => Triangle::Lower,
@@ -135,7 +149,9 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 }
                 cur.next();
             }
-        } else if cur.match_id("CELLS") {
+        } else if cur.peek().is_some_and(|t| t.is_word("CELLS")) {
+            cells_line = cur.peek().map(|t| t.line).unwrap_or(cmd.line);
+            cur.next();
             cur.match_assign();
             cells = cur.number().map(|n| n as usize);
         } else if cur.match_id("N") {
@@ -164,6 +180,26 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         }
     }
     let rowtype_seen = var_names.iter().any(|n| n == "ROWTYPE_");
+    if rowtype_seen && cells.is_some() {
+        let line = if cells_line > 0 { cells_line } else { cmd.line };
+        if let Some(src_line) = rt.source_lines.get(line.saturating_sub(1) as usize)
+            && let Some(pos) = src_line.to_ascii_lowercase().find("cells")
+        {
+            rt.emit_diag_span(
+                line,
+                pos + 1,
+                pos + 5,
+                "warning",
+                "MATRIX DATA: CELLS is ignored when VARIABLES includes ROWTYPE_.",
+            );
+        } else {
+            rt.emit_diag(
+                line,
+                "warning",
+                "MATRIX DATA: CELLS is ignored when VARIABLES includes ROWTYPE_.",
+            );
+        }
+    }
     if contents.is_empty() {
         contents = vec![
             "MEAN".to_string(),
@@ -179,22 +215,25 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         ];
     }
 
-    let lines: Vec<String> = if let Some(path) = &file {
+    let (lines, block_start_line): (Vec<String>, u32) = if let Some(path) = &file {
         let bytes = std::fs::read(path).map_err(|e| Error::Io {
             context: format!("reading {path}"),
             source: e,
         })?;
-        String::from_utf8_lossy(&bytes)
-            .replace("\r\n", "\n")
-            .split('\n')
-            .map(|l| l.to_string())
-            .collect()
+        (
+            String::from_utf8_lossy(&bytes)
+                .replace("\r\n", "\n")
+                .split('\n')
+                .map(|l| l.to_string())
+                .collect(),
+            1,
+        )
     } else {
         let idx = rt.block_cursor;
         rt.block_cursor += 1;
         rt.blocks
             .get(idx)
-            .map(|b| b.lines.clone())
+            .map(|b| (b.lines.clone(), b.start_line))
             .unwrap_or_default()
     };
 
@@ -242,7 +281,8 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     }
 
     let mut records: Vec<Record> = Vec::new();
-    for line in &lines {
+    let mut warned_unexpected: Vec<(bool, String)> = Vec::new();
+    for (line_offset, line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -276,6 +316,31 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                         )));
                     }
                     rowtype = normalised;
+                }
+            }
+        }
+        if contents_explicit && rowtype_seen && factor_count > 0 && !rowtype.is_empty() {
+            let is_pooled = factor_vals
+                .iter()
+                .all(|f| f.trim() == "." || f.trim().is_empty());
+            let expected_list = if is_pooled {
+                &pooled_contents
+            } else {
+                &within_contents
+            };
+            if !expected_list.iter().any(|c| c == &rowtype) {
+                let key = (is_pooled, rowtype.clone());
+                if !warned_unexpected.contains(&key) {
+                    warned_unexpected.push(key);
+                    let kind_str = if is_pooled { "pooled" } else { "with-factors" };
+                    let src_line = block_start_line + line_offset as u32;
+                    rt.emit_diag(
+                        src_line,
+                        "warning",
+                        &format!(
+                            "Data contains {kind_str} row type {rowtype} not included in CONTENTS."
+                        ),
+                    );
                 }
             }
         }
@@ -801,13 +866,15 @@ fn build_matrix_opt(
             let (r, c) = match triangle {
                 Triangle::Full => (i, j),
                 Triangle::Lower => (i, j),
-                Triangle::LowerNoDiag => (i, j),
+                Triangle::LowerNoDiag => (i + 1, j),
                 Triangle::Upper => (i, i + j),
                 Triangle::UpperNoDiag => (i, i + 1 + j),
             };
             if r < n && c < n {
                 matrix[r][c] = *value;
-                matrix[c][r] = *value;
+                if triangle != Triangle::Full {
+                    matrix[c][r] = *value;
+                }
             }
         }
         if fill_diag
@@ -1182,13 +1249,15 @@ fn build_matrix(rows: &[&Record], n: usize, triangle: Triangle) -> Vec<Vec<f64>>
             let (r, c) = match triangle {
                 Triangle::Full => (i, j),
                 Triangle::Lower => (i, j),
-                Triangle::LowerNoDiag => (i, j),
+                Triangle::LowerNoDiag => (i + 1, j),
                 Triangle::Upper => (i, i + j),
                 Triangle::UpperNoDiag => (i, i + 1 + j),
             };
             if r < n && c < n {
                 matrix[r][c] = *value;
-                matrix[c][r] = *value;
+                if triangle != Triangle::Full {
+                    matrix[c][r] = *value;
+                }
             }
         }
         if matches!(triangle, Triangle::Lower | Triangle::Upper) && row.values.len() <= i {
@@ -1201,4 +1270,143 @@ fn build_matrix(rows: &[&Record], n: usize, triangle: Triangle) -> Vec<Vec<f64>>
         }
     }
     matrix
+}
+
+/// Implement `DEBUG MATRIX READ.` used by PSPP's matrix reader conformance tests.
+pub fn debug_matrix_read(rt: &mut Runtime, cmd: &Command) -> Result<()> {
+    use stubhead_core::{Cell, OutputItem, Table, Value};
+
+    rt.flush()?;
+    let ds = rt.data().clone();
+    let Some(rowtype_idx) = ds.dict.by_name("ROWTYPE_") else {
+        return Ok(());
+    };
+    let Some(varname_idx) = ds.dict.by_name("VARNAME_") else {
+        return Ok(());
+    };
+    let data_indices: Vec<usize> = ((varname_idx + 1)..ds.dict.vars.len()).collect();
+    let var_names: Vec<String> = data_indices
+        .iter()
+        .map(|&i| ds.dict.vars[i].name.clone())
+        .collect();
+    let n_cols = data_indices.len();
+
+    let mut corr_rows: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut cov_rows: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut n_row: Option<Vec<f64>> = None;
+    let mut mean_row: Option<Vec<f64>> = None;
+    let mut stddev_row: Option<Vec<f64>> = None;
+
+    for c in 0..ds.n_cases() {
+        let rt_str = match ds.value(rowtype_idx, c) {
+            Some(Value::Str(s)) => s.trim().to_ascii_uppercase(),
+            _ => continue,
+        };
+        let vn_str = match ds.value(varname_idx, c) {
+            Some(Value::Str(s)) => s.trim().to_string(),
+            _ => String::new(),
+        };
+        let vals: Vec<f64> = data_indices
+            .iter()
+            .map(|&i| match ds.value(i, c) {
+                Some(Value::Num(x)) => x,
+                _ => f64::NAN,
+            })
+            .collect();
+        match rt_str.as_str() {
+            "CORR" => corr_rows.push((vn_str, vals)),
+            "COV" => cov_rows.push((vn_str, vals)),
+            "N" | "N_VECTOR" => n_row = Some(vals),
+            "MEAN" => mean_row = Some(vals),
+            "STDDEV" => stddev_row = Some(vals),
+            _ => {}
+        }
+    }
+
+    let fmt3 = Format::new(FormatKind::F, 8, 3);
+    let mut header = vec![String::new(), String::new(), String::new()];
+    header.extend(var_names.iter().cloned());
+    let mut table = Table::new("Debug Matrix Reader", header);
+    let mut first_row = true;
+
+    let mut push_matrix_block = |rt: &mut Runtime,
+                                 rtype_code: &str,
+                                 label: &str,
+                                 entries: &[(String, Vec<f64>)]| {
+        if entries.is_empty() {
+            return;
+        }
+        let mut matched: Vec<Option<&[f64]>> = vec![None; n_cols];
+        let mut known = 0usize;
+        let mut unknown = 0usize;
+        for (vn, vals) in entries {
+            if let Some(pos) = var_names.iter().position(|n| n.eq_ignore_ascii_case(vn)) {
+                if matched[pos].is_none() {
+                    known += 1;
+                }
+                matched[pos] = Some(vals.as_slice());
+            } else {
+                unknown += 1;
+            }
+        }
+        if known != n_cols || unknown > 0 {
+            rt.emit_diag(
+                    cmd.line,
+                    "warning",
+                    &format!(
+                        "DEBUG MATRIX READ: {rtype_code} matrix has {n_cols} columns but {known} rows named variables to be analyzed (and {unknown} rows named unknown variables)."
+                    ),
+                );
+        }
+        for (vi, vname) in var_names.iter().enumerate() {
+            let mut row = Vec::with_capacity(3 + n_cols);
+            row.push(Cell::Text(if first_row {
+                first_row = false;
+                "1".to_string()
+            } else {
+                String::new()
+            }));
+            row.push(Cell::Text(if vi == 0 {
+                label.to_string()
+            } else {
+                String::new()
+            }));
+            row.push(Cell::Text(vname.clone()));
+            for ci in 0..n_cols {
+                let v = matched[vi]
+                    .and_then(|s| s.get(ci).copied())
+                    .unwrap_or(f64::NAN);
+                row.push(Cell::Text(crate::format::format_num(fmt3, v)));
+            }
+            table.push_row(row);
+        }
+    };
+
+    push_matrix_block(rt, "CORR", "Correlation", &corr_rows);
+    push_matrix_block(rt, "COV", "Covariance", &cov_rows);
+
+    for (label, opt) in [
+        ("N", &n_row),
+        ("Mean", &mean_row),
+        ("Standard Deviation", &stddev_row),
+    ] {
+        if let Some(vals) = opt {
+            let mut row = Vec::with_capacity(3 + n_cols);
+            row.push(Cell::Text(if first_row {
+                first_row = false;
+                "1".to_string()
+            } else {
+                String::new()
+            }));
+            row.push(Cell::Text(label.to_string()));
+            row.push(Cell::Text("Value".to_string()));
+            for &v in vals {
+                row.push(Cell::Text(crate::format::format_num(fmt3, v)));
+            }
+            table.push_row(row);
+        }
+    }
+
+    rt.session.emit(OutputItem::Table(table));
+    Ok(())
 }

@@ -657,9 +657,16 @@ fn exec_mget(rt: &mut Runtime, state: &mut MatrixState, cmd: &Command) -> Result
                 flat.push(MatElem::Num(x));
             }
         }
-        state
-            .vars
-            .insert(name.to_ascii_uppercase(), Matrix::new(nrows, ncols, flat));
+        let key = name.to_ascii_uppercase();
+        if state.vars.contains_key(&key) {
+            rt.emit_diag(
+                cmd.line,
+                "warning",
+                &format!("MATRIX: Matrix data file contains variable with existing name {name}."),
+            );
+            continue;
+        }
+        state.vars.insert(key, Matrix::new(nrows, ncols, flat));
         summary_rows.push(MgetSummaryRow {
             name,
             svals: grp.split_vals,

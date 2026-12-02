@@ -353,7 +353,12 @@ impl<'a> Eval<'a> {
             Expr::Str(s) => Val::Str(s.clone()),
             Expr::Sysmis => Val::Sysmis,
             Expr::CaseNum => Val::Num(self.case as f64 + 1.0),
-            Expr::Scratch(name) => self.scratch.get(name).cloned().unwrap_or(Val::Sysmis),
+            Expr::Scratch(name) => self
+                .scratch
+                .get(name)
+                .or_else(|| self.scratch.get(&name.to_ascii_lowercase()))
+                .cloned()
+                .unwrap_or(Val::Sysmis),
             Expr::Var(name) => self.lookup(name),
             Expr::Neg(e) => match self.eval(e) {
                 Val::Sysmis => Val::Sysmis,

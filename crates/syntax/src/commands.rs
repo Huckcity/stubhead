@@ -791,10 +791,13 @@ impl<'a> Runtime<'a> {
         }
         // Body tokens: whatever follows the parameter list (up to !ENDDEFINE)
         // plus every following command up to !ENDDEFINE.
+        let start_line = header.line;
+        let mut end_line = header.line;
         let mut body: Vec<Token> = Vec::new();
         let mut found_end = false;
         for tok in cur.rest() {
             if tok.is_word("!ENDDEFINE") {
+                end_line = tok.line;
                 found_end = true;
                 break;
             }
@@ -804,10 +807,12 @@ impl<'a> Runtime<'a> {
         while !found_end && j < commands.len() {
             let cmd = &commands[j];
             if cmd.name.eq_ignore_ascii_case("!ENDDEFINE") {
+                end_line = cmd.line;
                 j += 1;
                 break;
             }
             if let Some(pos) = cmd.tokens.iter().position(|t| t.is_word("!ENDDEFINE")) {
+                end_line = cmd.tokens[pos].line;
                 body.push(Token {
                     kind: TokenKind::Word(cmd.name.clone()),
                     line: cmd.line,
@@ -841,6 +846,8 @@ impl<'a> Runtime<'a> {
                 name: name.clone(),
                 params,
                 body: String::new(),
+                start_line,
+                end_line,
             },
         );
         self.macro_bodies.insert(name.to_ascii_uppercase(), body);
@@ -1026,6 +1033,11 @@ impl<'a> Runtime<'a> {
                 | "CTABLES"
                 | "GRAPH"
                 | "RELIABILITY"
+                | "KM"
+                | "COXREG"
+                | "MIXED"
+                | "CSDESCRIPTIVES"
+                | "ROC"
                 | "SAVE"
                 | "XSAVE"
                 | "EXPORT"
@@ -1083,6 +1095,7 @@ impl<'a> Runtime<'a> {
             "AGGREGATE" => self.aggregate(cmd),
             "FLIP" => self.flip(cmd),
             "MATRIX" => self.matrix_data(cmd),
+            "MRSETS" => crate::mrsets::run(self, cmd),
             "MCONVERT" => crate::matrix::mconvert(self, cmd),
             "MATCH" => self.match_files(cmd),
             "ADD" => self.add_cmd(cmd),
@@ -1133,6 +1146,20 @@ impl<'a> Runtime<'a> {
                     .unwrap_or(false)
                 {
                     self.debug_expand = true;
+                } else if cmd
+                    .tokens
+                    .first()
+                    .map(|t| t.is_word("PAPER"))
+                    .unwrap_or(false)
+                {
+                    self.debug_paper_size(cmd);
+                } else if cmd
+                    .tokens
+                    .first()
+                    .map(|t| t.is_word("MATRIX"))
+                    .unwrap_or(false)
+                {
+                    crate::matrix::debug_matrix_read(self, cmd)?;
                 }
                 Ok(())
             }
@@ -1150,6 +1177,53 @@ impl<'a> Runtime<'a> {
             }
         }
     }
+    fn debug_paper_size(&mut self, cmd: &Command) {
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("PAPER");
+        cur.match_id("SIZE");
+        let spec = cur.string().unwrap_or("");
+        let resolved = if spec.is_empty() {
+            std::env::var("PAPERSIZE").unwrap_or_else(|_| "letter".to_string())
+        } else {
+            spec.to_string()
+        };
+        if let Some((mm_w, mm_h)) = parse_paper_size_mm(&resolved) {
+            let in_w = mm_w / 25.4;
+            let in_h = mm_h / 25.4;
+            self.session.emit(OutputItem::Text(format!(
+                "\"{spec}\" => {in_w:.1} x {in_h:.1} in, {mm_w:.0} x {mm_h:.0} mm"
+            )));
+        }
+    }
+}
+
+fn parse_paper_size_mm(spec: &str) -> Option<(f64, f64)> {
+    let lower = spec.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "letter" | "usletter" | "" => return Some((215.9, 279.4)),
+        "legal" => return Some((215.9, 355.6)),
+        "a3" => return Some((297.0, 420.0)),
+        "a4" => return Some((210.0, 297.0)),
+        "a5" => return Some((148.0, 210.0)),
+        "b5" => return Some((176.0, 250.0)),
+        "executive" => return Some((184.15, 266.7)),
+        _ => {}
+    }
+    let (w_str, rest) = lower.split_once('x')?;
+    let (h_str, factor) = if let Some(h) = rest.strip_suffix("mm") {
+        (h, 1.0)
+    } else if let Some(h) = rest.strip_suffix("cm") {
+        (h, 10.0)
+    } else if let Some(h) = rest.strip_suffix("in") {
+        (h, 25.4)
+    } else if let Some(h) = rest.strip_suffix("pt") {
+        (h, 25.4 / 72.0)
+    } else {
+        (rest, 1.0)
+    };
+    let w: f64 = w_str.trim().parse().ok()?;
+    let h: f64 = h_str.trim().parse().ok()?;
+    Some((w * factor, h * factor))
 }
 
 fn canonical_command_name(name: &str) -> &str {
@@ -1233,6 +1307,12 @@ fn canonical_command_name(name: &str) -> &str {
         "QUICK",
         "CTABLES",
         "RELIABILITY",
+        "KM",
+        "COXREG",
+        "MIXED",
+        "CSDESCRIPTIVES",
+        "ROC",
+        "MRSETS",
         "SYSFILE",
         "IMPORT",
         "EXPORT",

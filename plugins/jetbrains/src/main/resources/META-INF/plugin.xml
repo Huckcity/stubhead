@@ -1,0 +1,44 @@
+<idea-plugin>
+  <id>com.stubhead.sps</id>
+  <name>Stubhead — SPSS Syntax</name>
+  <vendor email="support@stubhead.com" url="https://stubhead.com">ALGD LTD</vendor>
+
+  <description><![CDATA[
+    Syntax highlighting and one-click CLI execution for SPSS <code>.sps</code> files
+    powered by the <a href="https://stubhead.com">Stubhead</a> engine.
+    <ul>
+      <li>File type and syntax highlighting for <code>.sps</code> scripts (all M1–M3 procedures including <code>CTABLES</code>, <code>MRSETS</code>, <code>GLM</code>, <code>LOGISTIC</code>, <code>MIXED</code>, <code>COXREG</code>, <code>ROC</code>, and <code>GRAPH</code>).</li>
+      <li>One-click <strong>Run with Stubhead</strong> action invoking <code>stubhead run</code> on the active <code>.sps</code> file.</li>
+    </ul>
+    Contains no statistical engine code; invokes the local <code>stubhead</code> binary.
+  ]]></description>
+
+  <depends>com.intellij.modules.platform</depends>
+
+  <extensions defaultExtensionNs="com.intellij">
+    <fileType
+        name="SPSS Syntax"
+        implementationClass="com.stubhead.sps.SpsFileType"
+        fieldName="INSTANCE"
+        language="SPSS Syntax"
+        extensions="sps"/>
+    <lang.syntaxHighlighterFactory
+        language="SPSS Syntax"
+        implementationClass="com.stubhead.sps.SpsSyntaxHighlighterFactory"/>
+    <notificationGroup
+        id="Stubhead"
+        displayType="BALLOON"/>
+  </extensions>
+
+  <actions>
+    <action
+        id="com.stubhead.sps.RunSpsAction"
+        class="com.stubhead.sps.RunSpsAction"
+        text="Run SPSS Syntax with Stubhead"
+        description="Execute the active .sps syntax file using `stubhead run`">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <keyboard-shortcut keymap="$default" first-keystroke="ctrl shift R"/>
+    </action>
+  </actions>
+</idea-plugin>

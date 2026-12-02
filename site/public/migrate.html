@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Step-by-step guide to migrating SPSS .sav files, .sps scripts, CTABLES banners, .spv reports, and CI batch jobs from IBM SPSS to Stubhead.">
+    <title>Migrating from IBM SPSS to Stubhead — Stubhead</title>
+    <link rel="canonical" href="https://stubhead.com/migrate">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link" href="/compare">Compare</a>
+          <a class="nav-link is-current" href="/migrate" aria-current="page">Migrate</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-primary" href="/#pricing">Choose a plan</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="migrate-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> MIGRATION GUIDE / 02</p>
+            <h1 id="migrate-title">Migrating from IBM SPSS<br><em>to Stubhead.</em></h1>
+            <p class="hero-deck">Six concrete steps to verify your existing <code>.sav</code> archives, move <code>.sps</code> pipelines into CLI or CI, keep <code>CTABLES</code> banners running, and automate outputs.</p>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>003</strong>
+            <span>6-STEP PLAYBOOK</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-1">
+          <div class="doc-card step-card">
+            <p class="eyebrow">STEP 01 / ARCHIVE VERIFICATION</p>
+            <h2 id="step-1">Read and verify .sav, .zsav, and .por archives</h2>
+            <p>Start by inspecting an existing survey dataset before touching any syntax. Both commands work on the free tier and confirm variable names, types, display formats, labels, and exact case counts.</p>
+            <pre class="code-block"><code># Print the variable dictionary and case count
+stubhead vars survey_wave4.sav
+
+# Export the full dictionary, value labels, and row data as JSON
+stubhead savdump survey_wave4.zsav &gt; dictionary.json
+
+# Legacy portable (.por) files use the same commands
+stubhead vars archive_2018.por</code></pre>
+            <p class="doc-note">Tip: in Python, install the <code>stubhead</code> extension wrapper (<code>plugins/python</code>) and call <code>stubhead.read_sav("survey_wave4.sav")</code> or <code>stubhead.read_sav_df(...)</code>.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-2">
+          <div class="doc-card step-card">
+            <p class="eyebrow">STEP 02 / CLI &amp; CI EXECUTION</p>
+            <h2 id="step-2">Run .sps scripts from the terminal or CI</h2>
+            <p>Replace manual desktop runs with deterministic command-line execution. Choose the output format your downstream stakeholders need — plain CSV, formatted HTML, Excel <code>.xlsx</code>, SPSS <code>.spv</code>, or PDF.</p>
+            <pre class="code-block"><code># CSV tables to stdout (default)
+stubhead run analysis.sps --csv &gt; tables.csv
+
+# Self-contained HTML report with styled tables and SVG charts
+stubhead run analysis.sps --html &gt; report.html
+
+# Formatted Excel workbook or SPSS-compatible .spv archive
+stubhead run analysis.sps --xlsx tables.xlsx
+stubhead run analysis.sps --spv output.spv
+
+# Attach a dataset without hard-coding GET FILE inside the script
+stubhead run analysis.sps --data survey_wave4.sav --xlsx wave4.xlsx</code></pre>
+            <p class="doc-note">Exit code <code>0</code> indicates a clean run; non-zero exit codes print diagnostics to <code>stderr</code>, making Stubhead drop cleanly into GitHub Actions, GitLab CI, and Make targets.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-3">
+          <div class="doc-card step-card card-warn">
+            <p class="eyebrow">STEP 03 / SECURITY BOUNDARY</p>
+            <h2 id="step-3">Replace HOST, INCLUDE, and INSERT safely</h2>
+            <p>To prevent arbitrary command execution (RCE) and unexpected filesystem reads when running third-party or client-supplied scripts, Stubhead intentionally disables <code>HOST</code>, <code>INCLUDE</code>, and <code>INSERT</code>. In hosted <code>--data</code> mode, path-reading verbs such as <code>GET FILE</code>, <code>SAVE OUTFILE</code>, and <code>ERASE</code> are also blocked.</p>
+            <div class="two-col-grid inner-grid">
+              <div>
+                <h3>Legacy SPSS pattern (disabled)</h3>
+                <pre class="code-block"><code>INCLUDE FILE='macros/labels.sps'.
+INSERT FILE='steps/02_models.sps'.
+HOST COMMAND=['python postprocess.py'].</code></pre>
+              </div>
+              <div>
+                <h3>Clean Stubhead replacement</h3>
+                <pre class="code-block"><code># Concatenate modular syntax explicitly in shell / CI
+cat macros/labels.sps steps/02_models.sps &gt; combined.sps
+stubhead run combined.sps --data survey.sav --csv &gt; out.csv
+python3 postprocess.py out.csv</code></pre>
+              </div>
+            </div>
+            <p class="doc-note">Keeping orchestration in your shell, CI pipeline, or Python script makes every file dependency explicit and auditable.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-4">
+          <div class="doc-card step-card">
+            <p class="eyebrow">STEP 04 / MARKET RESEARCH BANNERS</p>
+            <h2 id="step-4">Port CTABLES and MRSETS banner tables</h2>
+            <p>Market-research agencies rely on multi-response sets and nested banner tables with column significance letters. Stubhead includes <code>MRSETS</code> and <code>CTABLES</code> in every paid tier without a separate add-on module.</p>
+            <pre class="code-block"><code>MRSETS
+  /MDGROUP NAME=$brands LABEL='Brands considered'
+    VARIABLES=brand_a brand_b brand_c VALUE=1
+  /DISPLAY NAME=[$brands].
+
+CTABLES
+  /VLABELS VARIABLES=region satisfaction DISPLAY=LABEL
+  /TABLE $brands [C][COUNT F40.0, COLPCT.COUNT PCT40.1]
+    BY region [C] + satisfaction [C]
+  /SLABELS POSITION=ROW
+  /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=BONFERRONI.</code></pre>
+            <p class="doc-note">Run with <code>--xlsx banners.xlsx</code> to hand clients multi-tab workbooks or <code>--spv banners.spv</code> to preserve SPSS Viewer compatibility.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-5">
+          <div class="doc-card step-card">
+            <p class="eyebrow">STEP 05 / OUTPUT ARCHIVES</p>
+            <h2 id="step-5">Open and export .spv output files</h2>
+            <p>Extract tables from legacy IBM SPSS <code>.spv</code> files or inspect archives produced by Stubhead directly from the command line — no desktop Viewer required.</p>
+            <pre class="code-block"><code># Extract every table in a .spv archive as clean CSV
+stubhead spv quarterly_report.spv &gt; extracted_tables.csv
+
+# Generate a new .spv archive from a syntax run
+stubhead run quarterly.sps --data q3.sav --spv q3_report.spv</code></pre>
+            <p class="doc-note">In Python, <code>stubhead.read_spv("quarterly_report.spv")</code> returns a structured list of <code>{"title", "columns", "rows"}</code> tables.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="step-6">
+          <div class="doc-card step-card">
+            <p class="eyebrow">STEP 06 / LICENSING &amp; BATCH API</p>
+            <h2 id="step-6">Activate offline SBH1 licences and call /api/batch</h2>
+            <p>Stubhead uses Ed25519-signed offline <code>SBH1</code> keys. No phone-home licence server is required on laptops, air-gapped environments, or CI runners.</p>
+            <pre class="code-block"><code># Install a licence key once on a workstation
+stubhead licence activate "SBH1.eyJ..."
+stubhead licence status
+
+# Or supply the key via environment variable in CI / Docker
+export STUBHEAD_LICENCE="SBH1.eyJ..."
+stubhead run wave4.sps --data wave4.sav --xlsx wave4.xlsx</code></pre>
+            <p>If your team prefers a managed HTTP endpoint over installing binaries, submit a <code>.sav</code> upload and syntax directly to the hosted Batch API with your <code>SBH1</code> key as a Bearer token:</p>
+            <pre class="code-block"><code>curl -sS -X POST https://stubhead.com/api/batch \
+  -H "Authorization: Bearer $STUBHEAD_LICENCE" \
+  -F "file=@survey_wave4.sav" \
+  -F "syntax=DESCRIPTIVES VARIABLES=age income satisfaction." \
+  -F "format=csv"</code></pre>
+            <p class="doc-note">Every batch run is stored under your account and can be retrieved later with <code>GET /api/batch/&lt;jobId&gt;</code>.</p>
+          </div>
+          <div class="doc-cta-row">
+            <a class="button button-primary" href="/">Open the browser workbench</a>
+            <a class="button button-secondary" href="/compare">Compare Stubhead vs SPSS &amp; PSPP</a>
+            <a class="button button-quiet" href="/#pricing">View annual plans</a>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stubhead"
+version = "0.3.0"
+description = "Python wrapper and IBM SPSS spss.Submit compatibility layer for the Stubhead CLI engine."
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.9"
+authors = [
+  { name = "ALGD LTD", email = "support@stubhead.com" },
+]
+keywords = ["spss", "sav", "zsav", "spv", "statistics", "ctables", "stubhead"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.5"]
+
+[project.urls]
+Homepage = "https://stubhead.com"
+Repository = "https://github.com/Huckcity/stubhead"
+Documentation = "https://stubhead.com/migrate"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stubhead*"]

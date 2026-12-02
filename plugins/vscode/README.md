@@ -27,7 +27,7 @@ Running syntax needs a Pro licence; the syntax highlighting and viewer do not.
 
 ```sh
 node test/parser.test.js
-npx @vscode/vsce package            # produces stubhead-sps-0.1.0.vsix
+npx @vscode/vsce package            # produces stubhead-sps-0.2.0.vsix
 ```
 
 ## Licence

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Honest comparison of Stubhead, IBM SPSS Statistics, and GNU PSPP: pricing, platforms, headless CI, CTABLES, .spv output, and verified public benchmarks.">
+    <title>Stubhead vs IBM SPSS vs PSPP — Stubhead</title>
+    <link rel="canonical" href="https://stubhead.com/compare">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link is-current" href="/compare" aria-current="page">Compare</a>
+          <a class="nav-link" href="/migrate">Migrate</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-primary" href="/#pricing">Choose a plan</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="compare-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> COMPARISON / 01</p>
+            <h1 id="compare-title">Stubhead vs IBM SPSS<br><em>and GNU PSPP.</em></h1>
+            <p class="hero-deck">An honest breakdown of pricing, platform support, headless automation, and what our public verification suite actually proves — and where IBM SPSS still has more.</p>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>002</strong>
+            <span>VERIFIED BENCHMARKS</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="matrix-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">01 / SIDE-BY-SIDE</p>
+            <h2 id="matrix-heading">Core capabilities at a glance</h2>
+          </div>
+          <div class="doc-card table-card">
+            <div class="table-scroll">
+              <table class="data-table compare-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Dimension</th>
+                    <th scope="col" class="col-stubhead">Stubhead</th>
+                    <th scope="col">IBM SPSS Statistics</th>
+                    <th scope="col">GNU PSPP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Pricing</th>
+                    <td class="col-stubhead"><strong>£390 / seat / yr</strong> (Pro), £1,500 / yr (5 seats), £4,900 / yr (Site). Free viewer &amp; demo.</td>
+                    <td>~£1,160–£2,600+ / seat / yr (Base + add-on modules such as Custom Tables &amp; Regression).</td>
+                    <td>Free (GPLv3).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Platform</th>
+                    <td class="col-stubhead">Single native Rust binary for Linux, macOS, and Windows, plus hosted browser workbench.</td>
+                    <td>Heavy desktop installer (Windows &amp; macOS); Linux server requires separate enterprise licensing.</td>
+                    <td>Native desktop &amp; CLI (Linux, macOS, Windows); minimal web support.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Headless / CI</th>
+                    <td class="col-stubhead">First-class CLI (<code>stubhead run</code>), Docker-friendly, offline <code>SBH1</code> keys, and HTTP Batch API (<code>POST /api/batch</code>). No licence server.</td>
+                    <td>Desktop licence tied to workstation or FlexNet / concurrent licence server; awkward in CI/Docker.</td>
+                    <td>CLI batch mode supported (<code>pspp script.sps</code>).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">.sav / .zsav / .por</th>
+                    <td class="col-stubhead">Reads &amp; writes <code>.sav</code>, zlib-compressed <code>.zsav</code>, and legacy <code>.por</code> portable files.</td>
+                    <td>Full native support (originator of the formats).</td>
+                    <td>Reads &amp; writes <code>.sav</code>, <code>.zsav</code>, and <code>.por</code>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">CTABLES + MRSETS</th>
+                    <td class="col-stubhead">Included in every paid tier: banner tables, <code>MRSETS</code> (<code>MDGROUP</code>/<code>MCGROUP</code>), <code>PCOMPUTE</code>, <code>COMPARETEST</code>.</td>
+                    <td>Requires the paid IBM SPSS Custom Tables add-on module.</td>
+                    <td><code>CTABLES</code> and <code>MRSETS</code> banner tables are not implemented.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">.spv output</th>
+                    <td class="col-stubhead">Reads and writes <code>.spv</code> output archives plus CSV, HTML, XLSX, SVG charts, and PDF.</td>
+                    <td>Native <code>.spv</code> Viewer format and export suite.</td>
+                    <td>Reads <code>.spv</code>; outputs text, CSV, HTML, PDF, ODT (no <code>.spv</code> writer).</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Licensing</th>
+                    <td class="col-stubhead">Offline Ed25519-signed <code>SBH1</code> licence key; flat annual pricing via Stripe; cancel any time.</td>
+                    <td>Proprietary per-seat or concurrent licence server with annual renewals and module tiers.</td>
+                    <td>GPLv3 open source; no commercial support SLA.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="honesty-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">02 / TRADE-OFFS</p>
+            <h2 id="honesty-heading">Where each tool wins</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card card-accent">
+              <p class="eyebrow">ADVANTAGES / STUBHEAD</p>
+              <h3>Where Stubhead beats the incumbent</h3>
+              <ul class="doc-list">
+                <li><strong>Predictable pricing:</strong> £390 / seat / year for the full procedure set including <code>CTABLES</code>, vs £1,160–£2,600+ / year once IBM SPSS add-on modules are stacked.</li>
+                <li><strong>Single native binary:</strong> runs identically on Linux, macOS, and Windows with no JVM, no multi-gigabyte installer, and sub-second startup.</li>
+                <li><strong>Built for CI, Docker, and headless pipelines:</strong> automate recurring survey waves with <code>stubhead run</code> or the hosted <code>POST /api/batch</code> API — no Windows licence server or FlexNet daemon.</li>
+                <li><strong>Browser workbench included:</strong> inspect <code>.sav</code>/<code>.zsav</code> dictionaries, edit syntax, save team projects, and share outputs right at <a href="/">stubhead.com</a>.</li>
+                <li><strong>Modern deliverables:</strong> export directly to <code>.spv</code>, formatted <code>.xlsx</code> workbooks, crisp SVG charts, HTML, CSV, and PDF.</li>
+              </ul>
+            </article>
+
+            <article class="doc-card">
+              <p class="eyebrow">HONEST LIMITS / IBM SPSS</p>
+              <h3>Where IBM SPSS still has more</h3>
+              <ul class="doc-list">
+                <li><strong>Legacy point-and-click GUI dialogs:</strong> analysts who never touch <code>.sps</code> syntax and rely on decades of desktop menu wizards and interactive chart editing will still prefer the IBM desktop client.</li>
+                <li><strong>Specialized add-on modules:</strong> Stubhead does not include IBM AMOS (structural equation modelling), Exact Tests, Neural Networks, Forecasting, or specialized niche add-ons.</li>
+                <li><strong>Long-tail legacy macros &amp; scripting:</strong> decades-old SPSS macro libraries, Sax Basic scripts, and GUI-embedded Python/R extensions that manipulate desktop Viewer windows remain IBM-only.</li>
+                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 188 / 373 tests (50.4%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="scoreboard-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">03 / PUBLIC SCOREBOARD</p>
+            <h2 id="scoreboard-heading">Verified benchmark numbers</h2>
+          </div>
+          <div class="doc-callout">
+            <p><strong>Verification policy:</strong> We do not hold an IBM SPSS Statistics licence, so we do not run or claim direct same-input comparisons against IBM SPSS. Every number below is generated reproducibly by <code>bench/scoreboard.py</code> in the public repository <a href="https://github.com/Huckcity/stubhead" rel="noopener">github.com/Huckcity/stubhead</a> against independent open reference oracles (<code>pyreadstat</code>, <code>SciPy</code>/<code>statsmodels</code>, and GNU PSPP's autotest corpus).</p>
+          </div>
+          <div class="doc-card table-card">
+            <div class="table-scroll">
+              <table class="data-table scoreboard-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Judge</th>
+                    <th scope="col">Independent Oracle</th>
+                    <th scope="col" class="num">Passed</th>
+                    <th scope="col" class="num">Total</th>
+                    <th scope="col" class="num">Score</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>sav-vs-pyreadstat</code></th>
+                    <td><code>.sav</code> / <code>.zsav</code> / <code>.por</code> files checked against <code>pyreadstat</code></td>
+                    <td class="num">186</td>
+                    <td class="num">186</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>pspp-conformance</code></th>
+                    <td>GNU PSPP Autotest suite</td>
+                    <td class="num">188</td>
+                    <td class="num">373</td>
+                    <td class="num"><strong>50.4%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>stats-scipy</code></th>
+                    <td>Statistical procedures verified against <code>SciPy</code> &amp; <code>statsmodels</code></td>
+                    <td class="num">1,252</td>
+                    <td class="num">1,252</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>ctables-banner</code></th>
+                    <td><code>CTABLES</code> &amp; <code>MRSETS</code> banner &amp; significance tests</td>
+                    <td class="num">24</td>
+                    <td class="num">24</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>spv-output</code></th>
+                    <td><code>.spv</code> archive reading &amp; writing round-trips</td>
+                    <td class="num">62</td>
+                    <td class="num">62</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>charts-svg-spv</code></th>
+                    <td>SVG &amp; <code>.spv</code> chart rendering checks</td>
+                    <td class="num">90</td>
+                    <td class="num">90</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>e2e-descriptives</code></th>
+                    <td>End-to-end descriptive statistics corpus</td>
+                    <td class="num">65,172</td>
+                    <td class="num">65,172</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="doc-cta-row">
+            <a class="button button-primary" href="/migrate">Read the SPSS migration guide</a>
+            <a class="button button-secondary" href="/">Try the 500-case demo in your browser</a>
+            <a class="button button-quiet" href="https://github.com/Huckcity/stubhead" rel="noopener">Inspect bench/scoreboard.py on GitHub</a>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

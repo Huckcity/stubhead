@@ -21,6 +21,9 @@ pub mod expr;
 pub mod format;
 pub mod impls;
 pub mod matrix;
+pub mod matrix_lang;
+pub mod npar;
+pub mod quick_cluster;
 pub mod tokenizer;
 
 use expr::{Eval, Expr, Val};
@@ -202,9 +205,9 @@ pub enum Instr {
 #[derive(Clone, Debug)]
 pub enum PrintPart {
     Text(String),
-    /// Variable name and whether it uses the group's explicit format (which
-    /// prints fields with no separators).
-    Var(String, bool),
+    /// Variable name, whether it prints tightly without separator, and an optional
+    /// explicit output format such as `(F5.2)` or `(CCA10.2)`.
+    Var(String, bool, Option<Format>),
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +284,10 @@ pub struct Snapshot {
     pub materialized: bool,
     pub instrs: Vec<Instr>,
     pub source: Source,
+    /// Mapping from each case in the temporary dataset back to its original case
+    /// index in `data` (the permanent dataset), so procedures like `RANK` and
+    /// `DESCRIPTIVES /SAVE` can write new variables back to the permanent file.
+    pub orig_cases: Vec<usize>,
 }
 
 pub struct Runtime<'a> {
@@ -308,6 +315,10 @@ pub struct Runtime<'a> {
     pub verbose_meta: bool,
     pub debug_expand: bool,
     pub loop_depth: usize,
+    pub split_layered: bool,
+    pub default_format: Format,
+    pub leadzero: bool,
+    pub custom_currency: [String; 5],
 }
 
 impl<'a> Runtime<'a> {
@@ -343,6 +354,16 @@ impl<'a> Runtime<'a> {
             verbose_meta: false,
             debug_expand: false,
             loop_depth: 0,
+            split_layered: true,
+            default_format: Format::f8_2(),
+            leadzero: false,
+            custom_currency: [
+                "-,,, ".to_string(),
+                "-,,, ".to_string(),
+                "-,,, ".to_string(),
+                "-,,, ".to_string(),
+                "-,,, ".to_string(),
+            ],
         }
     }
 
@@ -639,23 +660,69 @@ impl<'a> Runtime<'a> {
                             }
                             line.push_str(text);
                         }
-                        PrintPart::Var(name, tight) => {
-                            if !*tight
-                                && !line.is_empty()
-                                && !line.ends_with(' ')
-                                && !line.ends_with('-')
-                            {
-                                line.push(' ');
-                            }
-                            if let Some(idx) = self.data().dict.by_name(name)
-                                && idx < self.data().columns.len()
-                            {
-                                line.push_str(&format_cell(self.data(), idx, case));
+                        PrintPart::Var(name, tight, explicit_fmt) => {
+                            if let Some(fmt) = explicit_fmt {
+                                if let Some(idx) = self.data().dict.by_name(name)
+                                    && idx < self.data().columns.len()
+                                {
+                                    let rendered = match self.data().value(idx, case) {
+                                        Some(Value::Num(x)) => {
+                                            let cc = match fmt.kind {
+                                                FormatKind::Cca => {
+                                                    Some(self.custom_currency[0].as_str())
+                                                }
+                                                FormatKind::Ccb => {
+                                                    Some(self.custom_currency[1].as_str())
+                                                }
+                                                FormatKind::Ccc => {
+                                                    Some(self.custom_currency[2].as_str())
+                                                }
+                                                FormatKind::Ccd => {
+                                                    Some(self.custom_currency[3].as_str())
+                                                }
+                                                FormatKind::Cce => {
+                                                    Some(self.custom_currency[4].as_str())
+                                                }
+                                                _ => None,
+                                            };
+                                            format::format_num_with_opts(
+                                                *fmt,
+                                                x,
+                                                self.leadzero,
+                                                true,
+                                                cc,
+                                            )
+                                        }
+                                        _ => format_cell(self.data(), idx, case),
+                                    };
+                                    line.push_str(&rendered);
+                                }
+                            } else {
+                                if !*tight
+                                    && !line.is_empty()
+                                    && !line.ends_with(' ')
+                                    && !line.ends_with('-')
+                                {
+                                    line.push(' ');
+                                }
+                                if let Some(idx) = self.data().dict.by_name(name)
+                                    && idx < self.data().columns.len()
+                                {
+                                    line.push_str(&format_cell(self.data(), idx, case));
+                                }
                             }
                         }
                     }
                 }
-                self.session.emit(OutputItem::Text(line));
+                let has_explicit = parts
+                    .iter()
+                    .any(|p| matches!(p, PrintPart::Var(_, _, Some(_))));
+                let out_line = if has_explicit {
+                    line.trim_start().to_string()
+                } else {
+                    line
+                };
+                self.session.emit(OutputItem::Text(out_line));
                 Ok(())
             }
             Instr::AutoCode(_) | Instr::Leave { .. } => Ok(()),
@@ -1437,15 +1504,20 @@ fn read_delimited(
         if line.trim().is_empty() {
             continue;
         }
-        let fields = split_delimited(line, delim);
-        for field in fields {
-            current.push(field);
-            if current.len() == nvars {
-                cases.push(std::mem::take(&mut current));
+        let mut fields = split_delimited(line, delim);
+        if delim.span {
+            for field in fields {
+                current.push(field);
+                if current.len() == nvars {
+                    cases.push(std::mem::take(&mut current));
+                }
             }
+        } else {
+            fields.resize(nvars, None);
+            cases.push(fields);
         }
     }
-    if !current.is_empty() && current.len() >= nvars {
+    if delim.span && !current.is_empty() && current.len() >= nvars {
         cases.push(current);
     }
 

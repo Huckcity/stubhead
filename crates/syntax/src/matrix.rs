@@ -1,7 +1,7 @@
 //! MATRIX DATA: read correlation/covariance matrices into a dataset.
 
 use stubhead_core::{
-    Command, Dataset, Error, Format, FormatKind, Measure, Result, VarType, Variable,
+    ColumnValues, Command, Dataset, Error, Format, FormatKind, Measure, Result, VarType, Variable,
 };
 
 use crate::Runtime;
@@ -217,14 +217,6 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     }
     let n = data_vars.len();
 
-    let delim = crate::Delimited {
-        soft: " \t".to_string(),
-        hard: ",+".to_string(),
-        quotes: "'\"".to_string(),
-        skip: 0,
-        span: false,
-        nvars: 0,
-    };
     // Layout of non-data fields, in the order they were declared.
     #[derive(Clone, Copy)]
     enum Special {
@@ -254,21 +246,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let mut fields: Vec<String> = crate::split_delimited(line, &delim)
-            .into_iter()
-            .map(|f| f.unwrap_or_default())
-            .collect();
-        if fields.len() == 1 {
-            // Plus and minus signs are also field delimiters.
-            let single = &fields[0];
-            if single.contains('+') || single.contains('-') {
-                fields = single
-                    .split(['+', '-'])
-                    .filter(|f| !f.trim().is_empty())
-                    .map(|f| f.trim().to_string())
-                    .collect();
-            }
-        }
+        let fields = split_matrix_line(line);
         if fields.len() < layout.len() {
             continue;
         }
@@ -303,7 +281,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         }
         let values: Vec<f64> = fields[idx..]
             .iter()
-            .map(|s| s.trim().parse::<f64>().unwrap_or(f64::NAN))
+            .map(|s| parse_matrix_number(s))
             .collect();
         records.push(Record {
             split_key,
@@ -419,7 +397,26 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 .take(factor_count)
                 .cloned()
                 .collect();
-            let mut corr: Vec<&Record> = Vec::new();
+            let mut mat_type: Option<String> = None;
+            let mut mat_rows: Vec<&Record> = Vec::new();
+            let flush_mat = |rows: &mut Vec<Row>,
+                             mat_type: &mut Option<String>,
+                             mat_rows: &mut Vec<&Record>| {
+                if let Some(mtype) = mat_type.take() {
+                    let fill_diag = mtype == "CORR";
+                    let matrix = build_matrix_opt(mat_rows, n, triangle, fill_diag);
+                    for (i, name) in data_vars.iter().enumerate() {
+                        rows.push(make_row(
+                            &split_values,
+                            &mtype,
+                            name,
+                            &factor_values,
+                            &matrix[i],
+                        ));
+                    }
+                    mat_rows.clear();
+                }
+            };
             if let Some(n_obs) = n_sub
                 && (!contents.iter().any(|c| c == "N") || !group.iter().any(|r| r.rowtype == "N"))
             {
@@ -432,10 +429,19 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                 ));
             }
             for record in group {
-                if record.rowtype == "CORR" {
-                    corr.push(record);
+                let is_mat = matches!(
+                    record.rowtype.as_str(),
+                    "CORR" | "COV" | "PROX" | "SSCP" | "MAT"
+                );
+                if is_mat {
+                    if mat_type.as_deref() != Some(record.rowtype.as_str()) {
+                        flush_mat(&mut rows, &mut mat_type, &mut mat_rows);
+                        mat_type = Some(record.rowtype.clone());
+                    }
+                    mat_rows.push(record);
                     continue;
                 }
+                flush_mat(&mut rows, &mut mat_type, &mut mat_rows);
                 rows.push(make_row(
                     &split_values,
                     &record.rowtype,
@@ -444,18 +450,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
                     &record.values,
                 ));
             }
-            if !corr.is_empty() {
-                let matrix = build_matrix(&corr, n, triangle);
-                for (i, name) in data_vars.iter().enumerate() {
-                    rows.push(make_row(
-                        &split_values,
-                        "CORR",
-                        name,
-                        &factor_values,
-                        &matrix[i],
-                    ));
-                }
-            }
+            flush_mat(&mut rows, &mut mat_type, &mut mat_rows);
         }
     } else if let Some(cell_count) = cells {
         // CELLS=n: scalar rows are interleaved by content/cell; CORR rows are
@@ -708,8 +703,442 @@ fn normalise_rowtype(raw: &str) -> String {
         "MEAN" => "MEAN".to_string(),
         "SD" | "STDDEV" => "STDDEV".to_string(),
         "CORR" | "COR" => "CORR".to_string(),
-        "PROX" | "SIG" => upper,
+        "COV" | "COVARIANCE" => "COV".to_string(),
+        "PROX" | "SIG" | "COUNT" | "DFE" | "MSE" | "SSCP" | "MAT" => upper,
         _ => "UNKNOWN".to_string(),
+    }
+}
+
+fn split_matrix_line(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut fields: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '\'' || chars[i] == '"' {
+            let q = chars[i];
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() && chars[i] != q {
+                s.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            fields.push(s);
+            continue;
+        }
+        let mut tok = String::new();
+        // Leading '+' or '-' starts a signed number token.
+        if chars[i] == '+' || chars[i] == '-' {
+            tok.push(chars[i]);
+            i += 1;
+        }
+        let mut saw_digit = false;
+        let mut saw_alpha = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() || c == ',' {
+                break;
+            }
+            if c == '+' || c == '-' {
+                // Only part of the same token if it is an exponent sign immediately after e/E/d/D
+                // inside a numeric token (i.e. we already saw a digit before e/E/d/D).
+                let prev = tok.chars().last();
+                if saw_digit && matches!(prev, Some('e' | 'E' | 'd' | 'D')) {
+                    tok.push(c);
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if c.is_ascii_digit() {
+                saw_digit = true;
+            } else if c.is_ascii_alphabetic() {
+                saw_alpha = true;
+            }
+            tok.push(c);
+            i += 1;
+            let _ = saw_alpha;
+        }
+        if !tok.is_empty() {
+            fields.push(tok);
+        }
+    }
+    fields
+}
+
+fn parse_matrix_number(raw: &str) -> f64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return f64::NAN;
+    }
+    if let Ok(v) = trimmed.parse::<f64>() {
+        return v;
+    }
+    let normalized = trimmed.replace(['d', 'D'], "e");
+    normalized.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn build_matrix_opt(
+    rows: &[&Record],
+    n: usize,
+    triangle: Triangle,
+    fill_diag: bool,
+) -> Vec<Vec<f64>> {
+    let mut matrix = vec![vec![f64::NAN; n]; n];
+    for (i, row) in rows.iter().enumerate() {
+        if i >= n {
+            break;
+        }
+        for (j, value) in row.values.iter().enumerate() {
+            let (r, c) = match triangle {
+                Triangle::Full => (i, j),
+                Triangle::Lower => (i, j),
+                Triangle::LowerNoDiag => (i, j),
+                Triangle::Upper => (i, i + j),
+                Triangle::UpperNoDiag => (i, i + 1 + j),
+            };
+            if r < n && c < n {
+                matrix[r][c] = *value;
+                matrix[c][r] = *value;
+            }
+        }
+        if fill_diag
+            && matches!(triangle, Triangle::Lower | Triangle::Upper)
+            && row.values.len() <= i
+        {
+            matrix[i][i] = 1.0;
+        }
+    }
+    if fill_diag {
+        for i in 0..n {
+            if matrix[i][i].is_nan() {
+                matrix[i][i] = 1.0;
+            }
+        }
+    }
+    matrix
+}
+
+/// SPSS `MCONVERT`: convert between covariance and correlation+stddev matrices.
+pub fn mconvert(rt: &mut Runtime, cmd: &Command) -> Result<()> {
+    rt.flush()?;
+    let mut cur = Cur::new(&cmd.tokens);
+    let mut in_file: Option<String> = None;
+    let mut out_file: Option<String> = None;
+    let mut append = false;
+
+    while !cur.at_end() {
+        cur.match_punct('/');
+        let Some(w) = cur.word() else {
+            cur.next();
+            continue;
+        };
+        match w.to_ascii_uppercase().as_str() {
+            "MATRIX" => {
+                cur.match_assign();
+            }
+            "IN" => {
+                if cur.match_punct('(') {
+                    if cur.match_punct('*') {
+                        in_file = None;
+                    } else if let Some(s) = cur.string() {
+                        in_file = Some(s.to_string());
+                    } else if let Some(id) = cur.word() {
+                        in_file = Some(id.to_string());
+                    }
+                    while !cur.at_end() && !cur.match_punct(')') {
+                        cur.next();
+                    }
+                }
+            }
+            "OUT" => {
+                if cur.match_punct('(') {
+                    if cur.match_punct('*') {
+                        out_file = None;
+                    } else if let Some(s) = cur.string() {
+                        out_file = Some(s.to_string());
+                    } else if let Some(id) = cur.word() {
+                        out_file = Some(id.to_string());
+                    }
+                    while !cur.at_end() && !cur.match_punct(')') {
+                        cur.next();
+                    }
+                }
+            }
+            "APPEND" => append = true,
+            "REPLACE" => append = false,
+            _ => {}
+        }
+    }
+
+    let input: Dataset = if let Some(ref path) = in_file {
+        if let Some(saved) = rt.saved.get(path) {
+            saved.clone()
+        } else {
+            stubhead_sav::read_path(path)?
+        }
+    } else {
+        rt.data().clone()
+    };
+
+    let rowtype_idx = input
+        .dict
+        .by_name("ROWTYPE_")
+        .ok_or_else(|| Error::semantic("MCONVERT: matrix file missing ROWTYPE_".to_string()))?;
+    let varname_idx = input
+        .dict
+        .by_name("VARNAME_")
+        .ok_or_else(|| Error::semantic("MCONVERT: matrix file missing VARNAME_".to_string()))?;
+
+    let split_indices: Vec<usize> = (0..rowtype_idx).collect();
+    let factor_indices: Vec<usize> = ((rowtype_idx + 1)..varname_idx).collect();
+    let data_indices: Vec<usize> = ((varname_idx + 1)..input.dict.vars.len()).collect();
+    let data_names: Vec<String> = data_indices
+        .iter()
+        .map(|&idx| input.dict.vars[idx].name.clone())
+        .collect();
+    let nvars = data_indices.len();
+
+    #[derive(Clone)]
+    struct MatRow {
+        splits: Vec<stubhead_core::Value>,
+        factors: Vec<stubhead_core::Value>,
+        rowtype: String,
+        varname: String,
+        vals: Vec<f64>,
+    }
+
+    let n_cases = input.n_cases();
+    let mut all_rows: Vec<MatRow> = Vec::with_capacity(n_cases);
+    for c in 0..n_cases {
+        let splits: Vec<stubhead_core::Value> = split_indices
+            .iter()
+            .map(|&idx| {
+                input
+                    .value(idx, c)
+                    .unwrap_or(stubhead_core::Value::Num(f64::NAN))
+            })
+            .collect();
+        let factors: Vec<stubhead_core::Value> = factor_indices
+            .iter()
+            .map(|&idx| {
+                input
+                    .value(idx, c)
+                    .unwrap_or(stubhead_core::Value::Num(f64::NAN))
+            })
+            .collect();
+        let rowtype = match input.value(rowtype_idx, c) {
+            Some(stubhead_core::Value::Str(s)) => normalise_rowtype(&s),
+            _ => String::new(),
+        };
+        let varname = match input.value(varname_idx, c) {
+            Some(stubhead_core::Value::Str(s)) => s.trim().to_string(),
+            _ => String::new(),
+        };
+        let vals: Vec<f64> = data_indices
+            .iter()
+            .map(|&idx| match input.value(idx, c) {
+                Some(stubhead_core::Value::Num(x)) => x,
+                _ => f64::NAN,
+            })
+            .collect();
+        all_rows.push(MatRow {
+            splits,
+            factors,
+            rowtype,
+            varname,
+            vals,
+        });
+    }
+
+    // Group consecutive rows by (split, factor) key.
+    let key_of = |r: &MatRow| -> Vec<String> {
+        let mut k = Vec::new();
+        for v in r.splits.iter().chain(r.factors.iter()) {
+            match v {
+                stubhead_core::Value::Num(x) if x.is_nan() => k.push(".".to_string()),
+                stubhead_core::Value::Num(x) => k.push(format!("{x}")),
+                stubhead_core::Value::Str(s) => k.push(s.trim().to_string()),
+            }
+        }
+        k
+    };
+
+    let mut groups: Vec<Vec<MatRow>> = Vec::new();
+    let mut last_key: Option<Vec<String>> = None;
+    for r in all_rows {
+        let k = key_of(&r);
+        if last_key.as_ref() == Some(&k) {
+            if let Some(g) = groups.last_mut() {
+                g.push(r);
+            }
+        } else {
+            last_key = Some(k);
+            groups.push(vec![r]);
+        }
+    }
+
+    let mut out_rows: Vec<MatRow> = Vec::new();
+    for grp in groups {
+        let sample_splits = grp[0].splits.clone();
+        let sample_factors = grp[0].factors.clone();
+        let cov_rows: Vec<&MatRow> = grp.iter().filter(|r| r.rowtype == "COV").collect();
+        let corr_rows: Vec<&MatRow> = grp.iter().filter(|r| r.rowtype == "CORR").collect();
+        let sd_row: Option<&MatRow> = grp.iter().find(|r| r.rowtype == "STDDEV");
+
+        if !cov_rows.is_empty() && corr_rows.is_empty() {
+            // Convert COV -> CORR + STDDEV.
+            let mut sds = vec![f64::NAN; nvars];
+            for i in 0..nvars {
+                let diag = cov_rows
+                    .get(i)
+                    .and_then(|r| r.vals.get(i))
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                if diag >= 0.0 {
+                    sds[i] = diag.sqrt();
+                }
+            }
+            if append {
+                for r in &grp {
+                    out_rows.push((*r).clone());
+                }
+            } else {
+                for r in &grp {
+                    if r.rowtype != "COV" {
+                        out_rows.push((*r).clone());
+                    }
+                }
+            }
+            for i in 0..nvars {
+                let mut cvals = vec![f64::NAN; nvars];
+                for j in 0..nvars {
+                    if i == j {
+                        cvals[j] = 1.0;
+                    } else {
+                        let cov_ij = cov_rows
+                            .get(i)
+                            .and_then(|r| r.vals.get(j))
+                            .copied()
+                            .unwrap_or(f64::NAN);
+                        let denom = sds[i] * sds[j];
+                        if denom > 0.0 && cov_ij.is_finite() {
+                            cvals[j] = cov_ij / denom;
+                        }
+                    }
+                }
+                out_rows.push(MatRow {
+                    splits: sample_splits.clone(),
+                    factors: sample_factors.clone(),
+                    rowtype: "CORR".to_string(),
+                    varname: data_names[i].clone(),
+                    vals: cvals,
+                });
+            }
+            if sd_row.is_none() {
+                out_rows.push(MatRow {
+                    splits: sample_splits.clone(),
+                    factors: sample_factors.clone(),
+                    rowtype: "STDDEV".to_string(),
+                    varname: String::new(),
+                    vals: sds,
+                });
+            }
+        } else if !corr_rows.is_empty()
+            && cov_rows.is_empty()
+            && let Some(sd) = sd_row
+        {
+            // Convert CORR + STDDEV -> COV.
+            if append {
+                for r in &grp {
+                    out_rows.push((*r).clone());
+                }
+            } else {
+                for r in &grp {
+                    if r.rowtype != "CORR" {
+                        out_rows.push((*r).clone());
+                    }
+                }
+            }
+            for i in 0..nvars {
+                let mut cvals = vec![f64::NAN; nvars];
+                for j in 0..nvars {
+                    let corr_ij = corr_rows
+                        .get(i)
+                        .and_then(|r| r.vals.get(j))
+                        .copied()
+                        .unwrap_or(f64::NAN);
+                    let si = sd.vals.get(i).copied().unwrap_or(f64::NAN);
+                    let sj = sd.vals.get(j).copied().unwrap_or(f64::NAN);
+                    if corr_ij.is_finite() && si.is_finite() && sj.is_finite() {
+                        cvals[j] = corr_ij * si * sj;
+                    }
+                }
+                out_rows.push(MatRow {
+                    splits: sample_splits.clone(),
+                    factors: sample_factors.clone(),
+                    rowtype: "COV".to_string(),
+                    varname: data_names[i].clone(),
+                    vals: cvals,
+                });
+            }
+        } else {
+            for r in grp {
+                out_rows.push(r);
+            }
+        }
+    }
+
+    // Build output dataset with the exact same dictionary as input.
+    let mut out_ds = Dataset {
+        dict: input.dict.clone(),
+        columns: input.dict.vars.iter().map(column_for).collect(),
+        deleted: Vec::new(),
+    };
+    out_ds.dict.n_cases = out_rows.len();
+    for r in out_rows {
+        for (si, &col_idx) in split_indices.iter().enumerate() {
+            push_value(&mut out_ds.columns[col_idx], &r.splits[si]);
+        }
+        if let ColumnValues::Str(v) = &mut out_ds.columns[rowtype_idx].values {
+            v.push(Some(r.rowtype));
+        }
+        for (fi, &col_idx) in factor_indices.iter().enumerate() {
+            push_value(&mut out_ds.columns[col_idx], &r.factors[fi]);
+        }
+        if let ColumnValues::Str(v) = &mut out_ds.columns[varname_idx].values {
+            v.push(Some(r.varname));
+        }
+        for (di, &col_idx) in data_indices.iter().enumerate() {
+            if let ColumnValues::Num(v) = &mut out_ds.columns[col_idx].values {
+                v.push(r.vals.get(di).copied().unwrap_or(f64::NAN));
+            }
+        }
+    }
+
+    if let Some(path) = out_file {
+        rt.saved.insert(path.clone(), out_ds.clone());
+        let _ = stubhead_sav::write_path(&path, &out_ds);
+    } else {
+        crate::impls::install_matrix_dataset(rt, out_ds);
+    }
+    Ok(())
+}
+
+fn push_value(col: &mut stubhead_core::Column, val: &stubhead_core::Value) {
+    match (&mut col.values, val) {
+        (ColumnValues::Num(v), stubhead_core::Value::Num(x)) => v.push(*x),
+        (ColumnValues::Num(v), _) => v.push(f64::NAN),
+        (ColumnValues::Str(v), stubhead_core::Value::Str(s)) => v.push(Some(s.clone())),
+        (ColumnValues::Str(v), _) => v.push(None),
     }
 }
 

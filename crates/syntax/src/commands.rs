@@ -251,6 +251,11 @@ pub fn parse_format_word(word: &str) -> Result<Format> {
         "MTIME" => FormatKind::MTime,
         "WKDAY" => FormatKind::Wkday,
         "MONTH" => FormatKind::Month,
+        "CCA" => FormatKind::Cca,
+        "CCB" => FormatKind::Ccb,
+        "CCC" => FormatKind::Ccc,
+        "CCD" => FormatKind::Ccd,
+        "CCE" => FormatKind::Cce,
         other => return Err(Error::semantic(format!("unknown format {other}"))),
     };
     Ok(Format::new(kind, width, decimals))
@@ -423,6 +428,20 @@ impl<'a> Runtime<'a> {
                 }
                 "LOOP" => self.loop_block(commands, i)?,
                 "DEFINE" => self.define_macro(commands, i)?,
+                "MATRIX" => {
+                    let next = commands[*i]
+                        .tokens
+                        .first()
+                        .and_then(|t| t.word())
+                        .map(|w| w.to_ascii_uppercase());
+                    if next.as_deref() == Some("DATA") {
+                        let cmd = commands[*i].clone();
+                        self.dispatch(&cmd)?;
+                        *i += 1;
+                    } else {
+                        crate::matrix_lang::run_matrix_program(self, commands, i)?;
+                    }
+                }
                 "INPUT" => {
                     let next = commands[*i]
                         .tokens
@@ -857,9 +876,24 @@ impl<'a> Runtime<'a> {
         let mut named: HashMap<String, Vec<Token>> = HashMap::new();
         let mut current_name: Option<String> = None;
         let mut current: Vec<Token> = Vec::new();
+        let mut trailing_macro: Option<Command> = None;
         let mut ai = 0usize;
         while ai < args.len() {
             let tok = args[ai].clone();
+            // If we encounter another defined macro call while scanning arguments
+            // (e.g. consecutive macro calls without periods), split there so each
+            // invocation sees only its own arguments.
+            if let TokenKind::Word(w) = &tok.kind
+                && w.starts_with('!')
+                && self.macro_bodies.contains_key(&w.to_ascii_uppercase())
+            {
+                trailing_macro = Some(Command {
+                    name: w.to_ascii_uppercase(),
+                    tokens: args[(ai + 1)..].to_vec(),
+                    line: tok.line,
+                });
+                break;
+            }
             ai += 1;
             if let TokenKind::Word(w) = &tok.kind {
                 let bare = w.trim_start_matches('!').to_ascii_uppercase();
@@ -929,17 +963,40 @@ impl<'a> Runtime<'a> {
                     }
                 }
             }
+            if let Some(next_cmd) = trailing_macro {
+                let mut next_i = 0usize;
+                let wrapper = std::slice::from_ref(&next_cmd);
+                self.call_macro(wrapper, &mut next_i)?;
+            }
             return Ok(());
         }
         let cmds = crate::split_commands(expanded);
         let mut idx = 0usize;
-        self.exec_block(&cmds, &mut idx, &[])
+        self.exec_block(&cmds, &mut idx, &[])?;
+        if let Some(next_cmd) = trailing_macro {
+            let mut next_i = 0usize;
+            let wrapper = std::slice::from_ref(&next_cmd);
+            self.call_macro(wrapper, &mut next_i)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
     // Dispatch
 
     pub fn dispatch(&mut self, cmd: &Command) -> Result<()> {
+        let canonical = canonical_command_name(&cmd.name);
+        let owned_cmd;
+        let cmd = if canonical != cmd.name {
+            owned_cmd = Command {
+                name: canonical.to_string(),
+                tokens: cmd.tokens.clone(),
+                line: cmd.line,
+            };
+            &owned_cmd
+        } else {
+            cmd
+        };
         let name = cmd.name.clone();
         if name.starts_with('!') {
             let mut i = 0usize;
@@ -999,6 +1056,9 @@ impl<'a> Runtime<'a> {
             "SELECT" => self.select_if(cmd),
             "FILTER" => self.filter(cmd),
             "WEIGHT" => self.weight(cmd),
+            "SPLIT" => self.split_file(cmd),
+            "RANK" => self.rank(cmd),
+            "DESCRIPTIVES" => self.descriptives_cmd(cmd),
             "MISSING" => self.missing_values(cmd),
             "VALUE" => self.value_labels(cmd),
             "VARIABLE" => self.variable_labels(cmd),
@@ -1018,8 +1078,28 @@ impl<'a> Runtime<'a> {
             "AGGREGATE" => self.aggregate(cmd),
             "FLIP" => self.flip(cmd),
             "MATRIX" => self.matrix_data(cmd),
+            "MCONVERT" => crate::matrix::mconvert(self, cmd),
             "MATCH" => self.match_files(cmd),
-            "APPLY" | "ADD" | "UPDATE" => Ok(()),
+            "ADD" => self.add_cmd(cmd),
+            "NPAR" => {
+                self.flush()?;
+                if self.dispatch_stats(cmd)? {
+                    Ok(())
+                } else {
+                    crate::npar::run(self, cmd)
+                }
+            }
+            "QUICK" => {
+                self.flush()?;
+                if self.dispatch_stats(cmd)? {
+                    Ok(())
+                } else {
+                    crate::quick_cluster::run(self, cmd)
+                }
+            }
+            "APPLY" => self.apply_dictionary(cmd),
+            "SYSFILE" => self.sysfile_info(cmd),
+            "UPDATE" => Ok(()),
             "NEW" => {
                 self.new_file();
                 Ok(())
@@ -1053,7 +1133,7 @@ impl<'a> Runtime<'a> {
             }
             other => {
                 self.flush()?;
-                if stubhead_stats::dispatch(self.session, cmd)? {
+                if self.dispatch_stats(cmd)? {
                     Ok(())
                 } else {
                     Err(Error::syntax(
@@ -1065,6 +1145,110 @@ impl<'a> Runtime<'a> {
             }
         }
     }
+}
+
+fn canonical_command_name(name: &str) -> &str {
+    const KNOWN: &[&str] = &[
+        "DATA",
+        "DATASET",
+        "GET",
+        "SAVE",
+        "XSAVE",
+        "FILE",
+        "FILTER",
+        "CLOSE",
+        "LIST",
+        "PRINT",
+        "ECHO",
+        "SHOW",
+        "DISPLAY",
+        "HOST",
+        "INCLUDE",
+        "INSERT",
+        "COMPUTE",
+        "COMMENT",
+        "IF",
+        "RECODE",
+        "COUNT",
+        "AUTORECODE",
+        "SELECT",
+        "WEIGHT",
+        "SPLIT",
+        "RANK",
+        "MISSING",
+        "VALUE",
+        "VARIABLE",
+        "FORMATS",
+        "FORMAT",
+        "RENAME",
+        "DELETE",
+        "SORT",
+        "NUMERIC",
+        "STRING",
+        "VECTOR",
+        "TEMPORARY",
+        "N",
+        "AGGREGATE",
+        "FLIP",
+        "MATRIX",
+        "MATCH",
+        "MCONVERT",
+        "APPLY",
+        "ADD",
+        "UPDATE",
+        "NEW",
+        "EXECUTE",
+        "SET",
+        "PRESERVE",
+        "RESTORE",
+        "TITLE",
+        "SUBTITLE",
+        "LEAVE",
+        "CACHE",
+        "CD",
+        "OUTPUT",
+        "GRAPH",
+        "PERMISSIONS",
+        "LABELS",
+        "DEBUG",
+        "DESCRIPTIVES",
+        "FREQUENCIES",
+        "CROSSTABS",
+        "EXAMINE",
+        "MEANS",
+        "CORRELATIONS",
+        "T-TEST",
+        "T",
+        "ONEWAY",
+        "FACTOR",
+        "REGRESSION",
+        "NPAR",
+        "GLM",
+        "LOGISTIC",
+        "QUICK",
+        "CTABLES",
+        "RELIABILITY",
+        "SYSFILE",
+        "IMPORT",
+        "EXPORT",
+        "DEFINE",
+    ];
+    if KNOWN.contains(&name) {
+        return name;
+    }
+    if name.len() < 3 {
+        return name;
+    }
+    let mut found: Option<&str> = None;
+    for &cand in KNOWN {
+        if cand.starts_with(name) {
+            if found.is_some() {
+                return name;
+            }
+            found = Some(cand);
+        }
+    }
+    found.unwrap_or(name)
 }
 
 fn tokens_text(tokens: &[Token]) -> String {

@@ -311,10 +311,11 @@ impl<'a> Runtime<'a> {
     fn parse_free_vars(&mut self, cur: &mut Cur) -> Result<Vec<(String, Format, Format)>> {
         let mut fields: Vec<(String, Format, Format)> = Vec::new();
         let mut pending: Vec<String> = Vec::new();
+        let def_fmt = self.default_format;
         while !cur.at_end() {
             if cur.match_punct('/') {
                 for name in pending.drain(..) {
-                    fields.push((name, default_free_input(), Format::f8_2()));
+                    fields.push((name, default_free_input(), def_fmt));
                 }
                 continue;
             }
@@ -342,7 +343,7 @@ impl<'a> Runtime<'a> {
             }
             if cur.match_punct('*') {
                 for name in pending.drain(..) {
-                    fields.push((name, default_free_input(), Format::f8_2()));
+                    fields.push((name, default_free_input(), def_fmt));
                 }
                 continue;
             }
@@ -359,7 +360,7 @@ impl<'a> Runtime<'a> {
             cur.next();
         }
         for name in pending.drain(..) {
-            fields.push((name, default_free_input(), Format::f8_2()));
+            fields.push((name, default_free_input(), def_fmt));
         }
         // Expand `A TO B` placeholders into variable names.
         let mut expanded: Vec<(String, Format, Format)> = Vec::new();
@@ -557,7 +558,11 @@ impl<'a> Runtime<'a> {
 
     pub fn get(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        if cur.match_id("FILE") {
+        if cur.match_id("DATA") {
+            return self.get_data(&mut cur);
+        }
+        cur.match_punct('/');
+        if cur.match_id("FILE") || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Str(_))) {
             cur.match_assign();
             let path = match cur.string() {
                 Some(s) => s.to_string(),
@@ -584,17 +589,140 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    fn get_data(&mut self, cur: &mut Cur) -> Result<()> {
+        let mut dtype = String::new();
+        let mut file_ref: Option<String> = None;
+        let mut firstcase: usize = 1;
+        let mut delimiters = String::from(",");
+        let mut explicit_delims = false;
+        let mut qualifiers = String::from("'\"");
+        let mut vars: Vec<(String, Format)> = Vec::new();
+
+        while !cur.at_end() {
+            cur.match_punct('/');
+            let Some(sub) = cur.word() else {
+                cur.next();
+                continue;
+            };
+            cur.match_assign();
+            match sub.to_ascii_uppercase().as_str() {
+                "TYPE" => {
+                    if let Some(w) = cur.word() {
+                        dtype = w.to_ascii_uppercase();
+                    }
+                }
+                "FILE" => {
+                    if let Some(s) = cur.string() {
+                        file_ref = Some(s.to_string());
+                    } else if let Some(w) = cur.word() {
+                        file_ref = Some(w.to_string());
+                    }
+                }
+                "FIRSTCASE" => {
+                    if let Some(n) = cur.number() {
+                        firstcase = (n as usize).max(1);
+                    }
+                }
+                "DELIMITERS" => {
+                    explicit_delims = true;
+                    delimiters.clear();
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        if let Some(s) = cur.string() {
+                            delimiters.push_str(s);
+                        } else if let Some(w) = cur.word() {
+                            match w.to_ascii_uppercase().as_str() {
+                                "TAB" => delimiters.push('\t'),
+                                "SPACE" => delimiters.push(' '),
+                                "COMMA" => delimiters.push(','),
+                                _ => {}
+                            }
+                        } else {
+                            cur.next();
+                        }
+                    }
+                }
+                "QUALIFIER" | "QUALIFIERS" => {
+                    if let Some(s) = cur.string() {
+                        qualifiers = s.to_string();
+                    }
+                }
+                "VARIABLES" => {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        let Some(name) = cur.word() else {
+                            cur.next();
+                            continue;
+                        };
+                        let fmt = if let Some(fw) = cur.peek_word()
+                            && let Ok(f) = parse_format_word(fw)
+                        {
+                            cur.next();
+                            f
+                        } else {
+                            self.default_format
+                        };
+                        vars.push((name.to_string(), fmt));
+                    }
+                }
+                _ => {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                }
+            }
+        }
+
+        if dtype == "TXT" && !vars.is_empty() {
+            let mut dict = Dictionary::default();
+            let mut columns = Vec::new();
+            for (name, fmt) in &vars {
+                let mut var = Variable::new(name.clone(), crate::commands::var_type_public(*fmt));
+                var.print_format = *fmt;
+                var.write_format = *fmt;
+                if var.var_type.is_string() {
+                    var.measure = Measure::Nominal;
+                    var.alignment = stubhead_core::Alignment::Left;
+                } else {
+                    var.measure = Measure::Unknown;
+                }
+                columns.push(column_for(&var));
+                dict.vars.push(var);
+            }
+            let delim_cfg = Delimited {
+                soft: if explicit_delims {
+                    String::new()
+                } else {
+                    " \t".to_string()
+                },
+                hard: delimiters,
+                quotes: qualifiers,
+                skip: firstcase.saturating_sub(1),
+                span: false,
+                nvars: vars.len(),
+            };
+            self.install_dataset(dict, columns);
+            self.last_reader = Some(Reader::Delimited(delim_cfg));
+            self.set_source(file_ref);
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
         let mut path: Option<String> = None;
         let mut rename: Vec<(usize, String)> = Vec::new();
+        let mut version: u32 = 3;
         while !cur.at_end() {
             cur.match_punct('/');
             if cur.match_id("OUTFILE") || cur.match_id("FILE") {
                 cur.match_assign();
                 if let Some(s) = cur.string() {
                     path = Some(s.to_string());
+                }
+            } else if cur.match_id("VERSION") {
+                cur.match_assign();
+                if let Some(n) = cur.number() {
+                    version = n as u32;
                 }
             } else if cur.match_id("RENAME") {
                 cur.match_assign();
@@ -645,8 +773,34 @@ impl<'a> Runtime<'a> {
             }
         }
         if let Some(path) = path {
-            self.saved.insert(path.clone(), self.data().clone());
-            self.saved.insert(norm_path(&path), self.data().clone());
+            let mut to_save = self.data().clone();
+            if version == 2 {
+                // SPSS v2 format truncates variable names to 8-byte short names (lowercase
+                // with `_a`, `_b`, ... deduplication suffixes).
+                let mut used: Vec<String> = Vec::new();
+                for var in &mut to_save.dict.vars {
+                    let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
+                    let short = if !used.contains(&base) {
+                        base
+                    } else {
+                        let prefix: String =
+                            var.name.to_ascii_lowercase().chars().take(6).collect();
+                        let mut chosen = base;
+                        for ch in b'a'..=b'z' {
+                            let cand = format!("{prefix}_{}", ch as char);
+                            if !used.contains(&cand) {
+                                chosen = cand;
+                                break;
+                            }
+                        }
+                        chosen
+                    };
+                    used.push(short.clone());
+                    var.name = short;
+                }
+            }
+            self.saved.insert(path.clone(), to_save.clone());
+            self.saved.insert(norm_path(&path), to_save);
         }
         Ok(())
     }
@@ -844,7 +998,7 @@ impl<'a> Runtime<'a> {
         let mut parts: Vec<PrintPart> = Vec::new();
         while !cur.at_end() {
             cur.match_punct('/');
-            // One variable list: variables, literals and an optional format.
+            // One variable list: variables, literals and optional formats.
             let mut group: Vec<(PrintPart, bool)> = Vec::new();
             let mut tight = false;
             while !cur.at_end() && !cur.peek_punct('/') {
@@ -857,6 +1011,29 @@ impl<'a> Runtime<'a> {
                     group.push((PrintPart::Text(s.to_string()), false));
                     continue;
                 }
+                if cur.match_punct('(') {
+                    if let Some(fw) = cur.peek_word()
+                        && let Ok(fmt) = parse_format_word(fw)
+                    {
+                        cur.next();
+                        // Apply this format to the preceding unformatted variables in the group.
+                        for (part, formatted) in group.iter_mut().rev() {
+                            if *formatted {
+                                break;
+                            }
+                            if let PrintPart::Var(_, _, ref mut fslot) = *part {
+                                *fslot = Some(fmt);
+                                *formatted = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    while !cur.at_end() && !cur.match_punct(')') {
+                        cur.next();
+                    }
+                    continue;
+                }
                 if let Some(w) = cur.peek_word() {
                     let upper = w.to_ascii_uppercase();
                     if is_format_word(&upper) {
@@ -865,7 +1042,7 @@ impl<'a> Runtime<'a> {
                         continue;
                     }
                     cur.next();
-                    group.push((PrintPart::Var(w.to_string(), false), false));
+                    group.push((PrintPart::Var(w.to_string(), false, None), false));
                     continue;
                 }
                 let tok_number = matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Number(_)));
@@ -882,7 +1059,7 @@ impl<'a> Runtime<'a> {
             }
             for (part, _) in group {
                 match part {
-                    PrintPart::Var(name, _) => parts.push(PrintPart::Var(name, tight)),
+                    PrintPart::Var(name, _, fmt) => parts.push(PrintPart::Var(name, tight, fmt)),
                     other => parts.push(other),
                 }
             }
@@ -930,6 +1107,11 @@ impl<'a> Runtime<'a> {
                         format!("{}", n)
                     };
                     rows.push(vec![Cell::Text("N".to_string()), Cell::Text(value)]);
+                } else if let Some(cc_idx) = custom_currency_index(&upper) {
+                    rows.push(vec![
+                        Cell::Text(upper.clone()),
+                        Cell::Text(self.custom_currency[cc_idx].clone()),
+                    ]);
                 } else if let Some(value) = self.settings.get(&upper) {
                     rows.push(vec![Cell::Text(upper.clone()), Cell::Text(value.clone())]);
                 }
@@ -997,6 +1179,26 @@ impl<'a> Runtime<'a> {
                         self.decimal = '.';
                         self.session.settings.decimal_char = '.';
                     }
+                }
+            } else if cur.match_id("FORMAT") {
+                cur.match_assign();
+                if let Some(w) = cur.word()
+                    && let Ok(f) = parse_format_word(w)
+                {
+                    self.default_format = f;
+                }
+            } else if cur.match_id("LEADZERO") {
+                cur.match_assign();
+                if let Some(w) = cur.word() {
+                    self.leadzero = w.eq_ignore_ascii_case("ON") || w.eq_ignore_ascii_case("YES");
+                }
+            } else if let Some(w) = cur.peek_word()
+                && let Some(cc_idx) = custom_currency_index(&w.to_ascii_uppercase())
+            {
+                cur.next();
+                cur.match_assign();
+                if let Some(s) = cur.string() {
+                    self.custom_currency[cc_idx] = s.to_string();
                 }
             } else {
                 cur.next();
@@ -1593,6 +1795,16 @@ impl<'a> Runtime<'a> {
             keep.push(expr::truthy(&value));
         }
         retain_cases(self.data_mut(), &keep);
+        if let Some(snap) = &mut self.temporary
+            && snap.dataset == self.session.active
+        {
+            let mut k = 0;
+            snap.orig_cases.retain(|_| {
+                let keep_it = keep.get(k).copied().unwrap_or(false);
+                k += 1;
+                keep_it
+            });
+        }
         Ok(())
     }
 
@@ -1634,6 +1846,14 @@ impl<'a> Runtime<'a> {
 
     pub fn missing_values(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
+        if let Some(w) = cur.peek_word()
+            && matches!(
+                w.to_ascii_uppercase().as_str(),
+                "VAL" | "VALU" | "VALUE" | "VALUES"
+            )
+        {
+            cur.next();
+        }
         loop {
             if cur.at_end() {
                 break;
@@ -1693,9 +1913,127 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    pub fn apply_dictionary(&mut self, cmd: &Command) -> Result<()> {
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("DICTIONARY");
+        let mut from_path: Option<String> = None;
+        while !cur.at_end() {
+            cur.match_punct('/');
+            if cur.match_id("FROM") {
+                cur.match_assign();
+                if let Some(s) = cur.string() {
+                    from_path = Some(s.to_string());
+                } else if let Some(w) = cur.word() {
+                    from_path = Some(w.to_string());
+                }
+            } else {
+                cur.next();
+            }
+        }
+        let Some(path) = from_path else {
+            return Ok(());
+        };
+        let src = if let Some(saved) = self.saved.get(&path) {
+            saved.clone()
+        } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
+            saved.clone()
+        } else {
+            stubhead_sav::read_path(&path)?
+        };
+        for sv in &src.dict.vars {
+            if let Some(idx) = self.data().dict.by_name(&sv.name) {
+                let dst = &mut self.data_mut().dict.vars[idx];
+                if dst.var_type.is_numeric() == sv.var_type.is_numeric() {
+                    if !sv.label.is_empty() {
+                        dst.label = sv.label.clone();
+                    }
+                    if sv.value_labels.is_some() {
+                        dst.value_labels = sv.value_labels.clone();
+                    }
+                    dst.missing = sv.missing.clone();
+                    dst.print_format = sv.print_format;
+                    dst.write_format = sv.write_format;
+                    dst.measure = sv.measure;
+                    dst.alignment = sv.alignment;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sysfile_info(&mut self, cmd: &Command) -> Result<()> {
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("INFO");
+        cur.match_punct('/');
+        cur.match_id("FILE");
+        cur.match_assign();
+        let path = if let Some(s) = cur.string() {
+            s.to_string()
+        } else if let Some(w) = cur.word() {
+            w.to_string()
+        } else {
+            return Err(Error::semantic("SYSFILE INFO requires a file".to_string()));
+        };
+        let ds = if let Some(saved) = self.saved.get(&path) {
+            saved.clone()
+        } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
+            saved.clone()
+        } else {
+            stubhead_sav::read_path(&path)?
+        };
+        let mut info = Table::new("File Information", vec!["File".into(), path]);
+        info.push_row(vec![
+            Cell::Text("Variables".into()),
+            Cell::Num(ds.dict.vars.len() as f64, 0),
+        ]);
+        info.push_row(vec![
+            Cell::Text("Cases".into()),
+            Cell::Num(ds.n_cases() as f64, 0),
+        ]);
+        info.push_row(vec![
+            Cell::Text("Type".into()),
+            Cell::Text("SPSS System File".into()),
+        ]);
+        let weight_str = match ds.dict.weight {
+            Some(wi) => ds.dict.vars[wi].name.clone(),
+            None => "Not weighted".into(),
+        };
+        info.push_row(vec![Cell::Text("Weight".into()), Cell::Text(weight_str)]);
+        self.session.emit(OutputItem::Table(info));
+
+        let saved_active = self.data().clone();
+        *self.data_mut() = ds;
+        let indices: Vec<usize> = (0..self.data().dict.vars.len()).collect();
+        self.display_dictionary(&indices);
+        *self.data_mut() = saved_active;
+        Ok(())
+    }
+
+    pub fn add_cmd(&mut self, cmd: &Command) -> Result<()> {
+        if cmd
+            .tokens
+            .first()
+            .and_then(|t| t.word())
+            .is_some_and(|w| w.eq_ignore_ascii_case("VALUE") || w.eq_ignore_ascii_case("VAL"))
+        {
+            let sub = Command {
+                name: "VALUE".to_string(),
+                tokens: cmd.tokens[1..].to_vec(),
+                line: cmd.line,
+            };
+            return self.value_labels(&sub);
+        }
+        Ok(())
+    }
+
     pub fn value_labels(&mut self, cmd: &Command) -> Result<()> {
         let mut rest = cmd.tokens.clone();
-        if rest.first().map(|t| t.is_word("LABELS")).unwrap_or(false) {
+        if rest.first().and_then(|t| t.word()).is_some_and(|w| {
+            matches!(
+                w.to_ascii_uppercase().as_str(),
+                "LAB" | "LABE" | "LABEL" | "LABELS"
+            )
+        }) {
             rest.remove(0);
         }
         loop {
@@ -1752,12 +2090,32 @@ impl<'a> Runtime<'a> {
             }
             for name in &targets {
                 if let Some(idx) = self.data().dict.by_name(name) {
+                    let var_fmt = self.data().dict.vars[idx].print_format;
+                    let is_date = matches!(
+                        var_fmt.kind,
+                        FormatKind::Date
+                            | FormatKind::Adate
+                            | FormatKind::Edate
+                            | FormatKind::SDate
+                            | FormatKind::DateTime
+                            | FormatKind::YmdHms
+                    );
                     let existing = self.data().dict.vars[idx]
                         .value_labels
                         .clone()
                         .unwrap_or_default();
                     let mut all = existing;
-                    all.labels.extend(labels.clone());
+                    for (val, lbl) in &labels {
+                        let converted = if is_date
+                            && let Value::Str(s) = val
+                            && let Some(secs) = crate::format::parse_date_string(s, var_fmt.kind)
+                        {
+                            Value::Num(secs)
+                        } else {
+                            val.clone()
+                        };
+                        all.labels.push((converted, lbl.clone()));
+                    }
                     self.data_mut().dict.vars[idx].value_labels = Some(all);
                 }
             }
@@ -1775,7 +2133,14 @@ impl<'a> Runtime<'a> {
 
     pub fn variable_labels(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        cur.match_id("LABELS");
+        if let Some(w) = cur.peek_word()
+            && matches!(
+                w.to_ascii_uppercase().as_str(),
+                "LAB" | "LABE" | "LABEL" | "LABELS"
+            )
+        {
+            cur.next();
+        }
         loop {
             if cur.at_end() {
                 break;
@@ -1876,7 +2241,14 @@ impl<'a> Runtime<'a> {
     pub fn delete_variables(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
-        cur.match_id("VARIABLES");
+        if let Some(w) = cur.peek_word()
+            && matches!(
+                w.to_ascii_uppercase().as_str(),
+                "VAR" | "VARS" | "VARI" | "VARIA" | "VARIAB" | "VARIABL" | "VARIABLE" | "VARIABLES"
+            )
+        {
+            cur.next();
+        }
         let vars = parse_var_list(self.data(), &mut cur, false)?;
         remove_variables(self.data_mut(), &vars);
         Ok(())
@@ -1922,6 +2294,14 @@ impl<'a> Runtime<'a> {
             std::cmp::Ordering::Equal
         });
         reorder_cases(self.data_mut(), &order);
+        if let Some(snap) = &mut self.temporary
+            && snap.dataset == self.session.active
+        {
+            snap.orig_cases = order
+                .iter()
+                .filter_map(|&i| snap.orig_cases.get(i).copied())
+                .collect();
+        }
         Ok(())
     }
 
@@ -2028,12 +2408,14 @@ impl<'a> Runtime<'a> {
 
     pub fn temporary(&mut self) -> Result<()> {
         self.flush()?;
+        let n = self.data().n_cases();
         let snapshot = crate::Snapshot {
             dataset: self.session.active,
             data: self.data().clone(),
             materialized: self.materialized,
             instrs: self.instrs.clone(),
             source: self.source.clone(),
+            orig_cases: (0..n).collect(),
         };
         self.temporary = Some(snapshot);
         Ok(())
@@ -2049,6 +2431,11 @@ impl<'a> Runtime<'a> {
             let total = self.data().n_cases();
             let keep: Vec<bool> = (0..total).map(|i| i < n).collect();
             retain_cases(self.data_mut(), &keep);
+            if let Some(snap) = &mut self.temporary
+                && snap.dataset == self.session.active
+            {
+                snap.orig_cases.truncate(n);
+            }
         }
         Ok(())
     }
@@ -2100,56 +2487,229 @@ impl<'a> Runtime<'a> {
     pub fn match_files(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
-        let mut keep: Vec<usize> = Vec::new();
-        let mut all = false;
+        let mut files: Vec<Dataset> = Vec::new();
+        let mut by_vars: Vec<String> = Vec::new();
+        let mut keep_names: Vec<String> = Vec::new();
+        let mut keep_all = false;
         while !cur.at_end() {
             cur.match_punct('/');
-            if cur.match_id("KEEP") {
+            if cur.match_id("FILES") {
+                continue;
+            }
+            if cur.match_id("FILE") || cur.match_id("TABLE") {
                 cur.match_assign();
-                let mut listed: Vec<usize> = Vec::new();
+                if cur.match_punct('*') {
+                    files.push(self.data().clone());
+                } else if let Some(s) = cur.string() {
+                    let ds = if let Some(saved) = self.saved.get(s) {
+                        saved.clone()
+                    } else if let Some(saved) = self.saved.get(&norm_path(s)) {
+                        saved.clone()
+                    } else {
+                        stubhead_sav::read_path(s)?
+                    };
+                    files.push(ds);
+                } else if let Some(w) = cur.word() {
+                    let ds = if let Some(saved) = self.saved.get(w) {
+                        saved.clone()
+                    } else {
+                        stubhead_sav::read_path(w)?
+                    };
+                    files.push(ds);
+                }
+            } else if cur.match_id("BY") {
+                while !cur.at_end() && !cur.peek_punct('/') {
+                    if cur.match_punct(',') {
+                        continue;
+                    }
+                    if let Some(w) = cur.word() {
+                        by_vars.push(w.to_string());
+                    } else {
+                        cur.next();
+                    }
+                }
+            } else if cur.match_id("KEEP") {
+                cur.match_assign();
                 while !cur.at_end() && !cur.peek_punct('/') {
                     if cur.match_id("ALL") {
-                        all = true;
+                        keep_all = true;
                         continue;
                     }
                     if let Some(w) = cur.peek_word() {
                         let word = w.to_string();
                         cur.next();
                         if cur.match_id("TO") {
-                            let end = cur.word().unwrap_or("");
-                            if let (Some(a), Some(b)) = (
-                                self.data().dict.by_name(&word),
-                                self.data().dict.by_name(end),
-                            ) {
-                                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                                for idx in lo..=hi {
-                                    listed.push(idx);
-                                }
+                            if let Some(end) = cur.word() {
+                                keep_names.push(format!("\u{1}{word}\u{1}{end}"));
                             }
-                        } else if let Some(idx) = self.data().dict.by_name(&word) {
-                            listed.push(idx);
+                        } else {
+                            keep_names.push(word);
                         }
                         continue;
                     }
                     cur.next();
                 }
-                keep = listed;
-            } else if cur.match_id("FILE") {
-                cur.match_assign();
-                cur.next();
             } else {
                 cur.next();
             }
         }
-        if !keep.is_empty() || all {
-            if all {
+
+        if files.len() > 1 {
+            // Merge multiple datasets (outer join on `by_vars` if specified, else by row index).
+            let mut merged_dict = Dictionary::default();
+            for ds in &files {
+                for v in &ds.dict.vars {
+                    if let Some(existing_idx) = merged_dict.by_name(&v.name) {
+                        // Widen string variables to the maximum width across input files.
+                        if let (VarType::String(w1), VarType::String(w2)) =
+                            (&merged_dict.vars[existing_idx].var_type, &v.var_type)
+                        {
+                            let w = (*w1).max(*w2);
+                            merged_dict.vars[existing_idx].var_type = VarType::String(w);
+                            merged_dict.vars[existing_idx].print_format =
+                                Format::a(w.min(255) as u8);
+                            merged_dict.vars[existing_idx].write_format =
+                                Format::a(w.min(255) as u8);
+                        }
+                    } else {
+                        merged_dict.vars.push(v.clone());
+                    }
+                }
+            }
+            let mut merged_cols: Vec<stubhead_core::Column> =
+                merged_dict.vars.iter().map(column_for).collect();
+            let n_out_vars = merged_dict.vars.len();
+
+            if by_vars.is_empty() {
+                let max_n = files.iter().map(|d| d.n_cases()).max().unwrap_or(0);
+                merged_dict.n_cases = max_n;
+                for c in 0..max_n {
+                    for vi in 0..n_out_vars {
+                        let vname = &merged_dict.vars[vi].name;
+                        let mut val_opt: Option<Value> = None;
+                        for ds in &files {
+                            if let Some(src_i) = ds.dict.by_name(vname)
+                                && c < ds.n_cases()
+                                && let Some(v) = ds.value(src_i, c)
+                            {
+                                val_opt = Some(v);
+                                break;
+                            }
+                        }
+                        push_merged_val(&mut merged_cols[vi], val_opt);
+                    }
+                }
+            } else {
+                // Collect unique sorted keys across all files.
+                let key_of = |ds: &Dataset, c: usize| -> Vec<String> {
+                    by_vars
+                        .iter()
+                        .map(|kn| {
+                            ds.dict
+                                .by_name(kn)
+                                .map(|idx| match ds.value(idx, c) {
+                                    Some(Value::Str(s)) => s.trim_end().to_string(),
+                                    Some(Value::Num(x)) if !x.is_nan() => format!("{x}"),
+                                    _ => String::new(),
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                };
+                let mut all_keys: Vec<Vec<String>> = Vec::new();
+                for ds in &files {
+                    for c in 0..ds.n_cases() {
+                        let k = key_of(ds, c);
+                        if !all_keys.contains(&k) {
+                            all_keys.push(k);
+                        }
+                    }
+                }
+                all_keys.sort();
+
+                // Map each file's cases by key.
+                let file_maps: Vec<HashMap<Vec<String>, Vec<usize>>> = files
+                    .iter()
+                    .map(|ds| {
+                        let mut m: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+                        for c in 0..ds.n_cases() {
+                            m.entry(key_of(ds, c)).or_default().push(c);
+                        }
+                        m
+                    })
+                    .collect();
+
+                let mut total_rows = 0usize;
+                for key in &all_keys {
+                    let row_count = file_maps
+                        .iter()
+                        .filter_map(|m| m.get(key).map(|v| v.len()))
+                        .max()
+                        .unwrap_or(1);
+                    for r in 0..row_count {
+                        for vi in 0..n_out_vars {
+                            let vname = &merged_dict.vars[vi].name;
+                            let mut val_opt: Option<Value> = None;
+                            for (fi, ds) in files.iter().enumerate() {
+                                if let Some(src_i) = ds.dict.by_name(vname)
+                                    && let Some(cases) = file_maps[fi].get(key)
+                                    && let Some(&src_c) = cases.get(r).or_else(|| cases.last())
+                                    && let Some(v) = ds.value(src_i, src_c)
+                                {
+                                    val_opt = Some(v);
+                                    break;
+                                }
+                            }
+                            push_merged_val(&mut merged_cols[vi], val_opt);
+                        }
+                        total_rows += 1;
+                    }
+                }
+                merged_dict.n_cases = total_rows;
+            }
+
+            let merged_ds = Dataset {
+                dict: merged_dict,
+                columns: merged_cols,
+                deleted: Vec::new(),
+            };
+            let ds_name = self.session.datasets[self.session.active].0.clone();
+            self.session.datasets[self.session.active] = (ds_name, merged_ds);
+            self.materialized = true;
+            self.source = Source::Loaded;
+            self.has_data_source = true;
+        }
+
+        if !keep_names.is_empty() || keep_all {
+            let mut keep: Vec<usize> = Vec::new();
+            for item in &keep_names {
+                if let Some(rest) = item.strip_prefix('\u{1}') {
+                    let parts: Vec<&str> = rest.split('\u{1}').collect();
+                    if parts.len() == 2
+                        && let (Some(a), Some(b)) = (
+                            self.data().dict.by_name(parts[0]),
+                            self.data().dict.by_name(parts[1]),
+                        )
+                    {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        for idx in lo..=hi {
+                            keep.push(idx);
+                        }
+                    }
+                } else if let Some(idx) = self.data().dict.by_name(item) {
+                    keep.push(idx);
+                }
+            }
+            if keep_all {
                 for idx in 0..self.data().dict.vars.len() {
                     if !keep.contains(&idx) {
                         keep.push(idx);
                     }
                 }
             }
-            reorder_variables(self.data_mut(), &keep);
+            if !keep.is_empty() {
+                reorder_variables(self.data_mut(), &keep);
+            }
         }
         Ok(())
     }
@@ -2823,6 +3383,1116 @@ impl<'a> Runtime<'a> {
             }
         }
         Ok(())
+    }
+
+    pub fn split_file(&mut self, cmd: &Command) -> Result<()> {
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("FILE");
+        if cur.match_id("OFF") || cur.at_end() {
+            self.data_mut().dict.split.clear();
+            self.split_layered = true;
+            return Ok(());
+        }
+        let mut layered = true;
+        if cur.match_id("LAYERED") {
+            layered = true;
+        } else if cur.match_id("SEPARATE") {
+            layered = false;
+        }
+        cur.match_id("BY");
+        let vars = parse_var_list(self.data(), &mut cur, false)?;
+        self.data_mut().dict.split = vars;
+        self.split_layered = layered;
+        Ok(())
+    }
+
+    pub fn dispatch_stats(&mut self, cmd: &Command) -> Result<bool> {
+        let normalized_cmd = normalize_stats_cmd(cmd);
+        let cmd = &normalized_cmd;
+        let splits = self.data().dict.split.clone();
+        if splits.is_empty() || self.data().n_cases() == 0 {
+            return stubhead_stats::dispatch(self.session, cmd);
+        }
+        let runs = split_runs(self.data(), &splits);
+        if runs.is_empty() {
+            return stubhead_stats::dispatch(self.session, cmd);
+        }
+        let full = self.data().clone();
+        if !self.split_layered {
+            for (keys, indices) in &runs {
+                let mut sub = slice_dataset(&full, indices);
+                sub.dict.split.clear();
+                let split_table = make_split_values_table(&full, &splits, keys);
+                let out_before = self.session.output.len();
+                self.session.emit(OutputItem::Table(split_table));
+                *self.data_mut() = sub;
+                let handled = stubhead_stats::dispatch(self.session, cmd);
+                match handled {
+                    Ok(true) => {
+                        let produced: Vec<OutputItem> =
+                            self.session.output.drain((out_before + 1)..).collect();
+                        for item in combine_statistics_tables(produced) {
+                            self.session.emit(item);
+                        }
+                    }
+                    Ok(false) => {
+                        self.session.output.truncate(out_before);
+                        *self.data_mut() = full;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        *self.data_mut() = full;
+                        return Err(e);
+                    }
+                }
+            }
+            *self.data_mut() = full;
+            return Ok(true);
+        }
+
+        let mut per_run: Vec<(Vec<String>, Vec<OutputItem>)> = Vec::with_capacity(runs.len());
+        for (keys, indices) in runs {
+            let mut sub = slice_dataset(&full, &indices);
+            sub.dict.split.clear();
+            let out_before = self.session.output.len();
+            *self.data_mut() = sub;
+            let handled = stubhead_stats::dispatch(self.session, cmd);
+            let produced: Vec<OutputItem> = self.session.output.drain(out_before..).collect();
+            match handled {
+                Ok(true) => per_run.push((keys, combine_statistics_tables(produced))),
+                Ok(false) => {
+                    *self.data_mut() = full;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    *self.data_mut() = full;
+                    return Err(e);
+                }
+            }
+        }
+        *self.data_mut() = full;
+
+        let split_names: Vec<String> = splits
+            .iter()
+            .map(|&idx| self.data().dict.vars[idx].name.clone())
+            .collect();
+        let merged = merge_layered_output(&split_names, per_run);
+        for item in merged {
+            self.session.emit(item);
+        }
+        Ok(true)
+    }
+
+    pub fn descriptives_cmd(&mut self, cmd: &Command) -> Result<()> {
+        self.flush()?;
+        let has_save = cmd
+            .tokens
+            .iter()
+            .any(|t| t.word().is_some_and(|w| w.eq_ignore_ascii_case("SAVE")));
+        let has_paren_target = cmd.tokens.windows(3).any(|w| {
+            matches!(w[0].kind, TokenKind::Punct('('))
+                && w[1].word().is_some()
+                && matches!(w[2].kind, TokenKind::Punct(')'))
+        });
+        if !has_save && !has_paren_target {
+            self.dispatch_stats(cmd)?;
+            return Ok(());
+        }
+
+        let mut vars_spec: Vec<(usize, Option<String>)> = Vec::new();
+        let mut listwise = false;
+        let mut include_missing = self.session.settings.include_user_missing;
+        let mut cleaned_tokens: Vec<Token> = Vec::new();
+
+        let mut i = 0usize;
+        let toks = &cmd.tokens;
+        let mut in_vars_section = true;
+        let mut in_missing_section = false;
+        let mut in_save_section = false;
+        while i < toks.len() {
+            if matches!(toks[i].kind, TokenKind::Punct('/')) {
+                in_vars_section = false;
+                in_missing_section = false;
+                in_save_section = false;
+                if let Some(next_w) = toks.get(i + 1).and_then(|t| t.word()) {
+                    let up = next_w.to_ascii_uppercase();
+                    if up == "VARIABLES" || up == "VAR" {
+                        in_vars_section = true;
+                        cleaned_tokens.push(toks[i].clone());
+                        i += 1;
+                        cleaned_tokens.push(toks[i].clone());
+                        i += 1;
+                        if toks
+                            .get(i)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Punct('=')))
+                        {
+                            cleaned_tokens.push(toks[i].clone());
+                            i += 1;
+                        }
+                        continue;
+                    } else if up == "MISSING" || up == "MIS" {
+                        in_missing_section = true;
+                    } else if up == "SAVE" {
+                        in_save_section = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                cleaned_tokens.push(toks[i].clone());
+                i += 1;
+                continue;
+            }
+            if in_save_section {
+                i += 1;
+                continue;
+            }
+            if in_missing_section {
+                if let Some(w) = toks[i].word() {
+                    let up = w.to_ascii_uppercase();
+                    if up == "LISTWISE" {
+                        listwise = true;
+                    } else if up == "INCLUDE" {
+                        include_missing = true;
+                    }
+                }
+                cleaned_tokens.push(toks[i].clone());
+                i += 1;
+                continue;
+            }
+            if in_vars_section && let Some(w) = toks[i].word() {
+                if w.eq_ignore_ascii_case("ALL") {
+                    for (idx, v) in self.data().dict.vars.iter().enumerate() {
+                        if v.is_numeric() && !vars_spec.iter().any(|(x, _)| *x == idx) {
+                            vars_spec.push((idx, None));
+                        }
+                    }
+                    cleaned_tokens.push(toks[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if let Some(start_idx) = self.data().dict.by_name(w) {
+                    cleaned_tokens.push(toks[i].clone());
+                    if toks.get(i + 1).is_some_and(|t| t.is_word("TO"))
+                        && let Some(end_w) = toks.get(i + 2).and_then(|t| t.word())
+                        && let Some(end_idx) = self.data().dict.by_name(end_w)
+                    {
+                        cleaned_tokens.push(toks[i + 1].clone());
+                        cleaned_tokens.push(toks[i + 2].clone());
+                        let (lo, hi) = if start_idx <= end_idx {
+                            (start_idx, end_idx)
+                        } else {
+                            (end_idx, start_idx)
+                        };
+                        for idx in lo..=hi {
+                            if !vars_spec.iter().any(|(x, _)| *x == idx) {
+                                vars_spec.push((idx, None));
+                            }
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    let mut explicit_target = None;
+                    if toks
+                        .get(i + 1)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
+                        && let Some(tname) = toks.get(i + 2).and_then(|t| t.word())
+                        && toks
+                            .get(i + 3)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Punct(')')))
+                    {
+                        explicit_target = Some(tname.to_string());
+                        i += 4;
+                    } else {
+                        i += 1;
+                    }
+                    if !vars_spec.iter().any(|(x, _)| *x == start_idx) {
+                        vars_spec.push((start_idx, explicit_target));
+                    }
+                    continue;
+                }
+            }
+            cleaned_tokens.push(toks[i].clone());
+            i += 1;
+        }
+
+        let mut used_names: Vec<String> = {
+            let dict = match &self.temporary {
+                Some(snap) if snap.dataset == self.session.active => &snap.data.dict,
+                _ => &self.data().dict,
+            };
+            dict.vars
+                .iter()
+                .map(|v| v.name.to_ascii_lowercase())
+                .collect()
+        };
+        let mut mappings: Vec<(usize, String, String)> = Vec::new();
+        for &(var_idx, ref explicit) in &vars_spec {
+            if !has_save && explicit.is_none() {
+                continue;
+            }
+            let src_name = self.data().dict.vars[var_idx].name.clone();
+            let target = if let Some(t) = explicit {
+                t.clone()
+            } else {
+                choose_zscore_name(&src_name, &mut used_names)
+            };
+            if !used_names.contains(&target.to_ascii_lowercase()) {
+                used_names.push(target.to_ascii_lowercase());
+            }
+            mappings.push((var_idx, src_name, target));
+        }
+
+        if !mappings.is_empty() {
+            let mut map_table = Table::new(
+                "Mapping of Variables to Z-scores",
+                vec!["Source".into(), "Target".into()],
+            );
+            for (_, src, dst) in &mappings {
+                map_table.push_row(vec![Cell::Text(src.clone()), Cell::Text(dst.clone())]);
+            }
+            self.session.emit(OutputItem::Table(map_table));
+        }
+
+        let n_cases = self.data().n_cases();
+        let all_var_indices: Vec<usize> = vars_spec.iter().map(|(idx, _)| *idx).collect();
+        let case_valid = |data: &Dataset, case: usize, idx: usize| -> Option<f64> {
+            let v = dataset_num(data, idx, case)?;
+            if v.is_nan() {
+                return None;
+            }
+            if !include_missing && data.dict.vars[idx].missing.is_missing_num(v) {
+                return None;
+            }
+            Some(v)
+        };
+        let listwise_ok: Vec<bool> = if listwise {
+            (0..n_cases)
+                .map(|c| {
+                    all_var_indices
+                        .iter()
+                        .all(|&idx| case_valid(self.data(), c, idx).is_some())
+                })
+                .collect()
+        } else {
+            vec![true; n_cases]
+        };
+
+        let mut computed_cols: Vec<(String, Vec<f64>)> = Vec::new();
+        {
+            let data = self.data();
+            let weight_idx = data.dict.weight;
+            for &(var_idx, _, ref target) in &mappings {
+                let mut sum_w = 0.0f64;
+                let mut sum_wx = 0.0f64;
+                let mut sum_wx2 = 0.0f64;
+                for c in 0..n_cases {
+                    if !listwise_ok[c] {
+                        continue;
+                    }
+                    let Some(x) = case_valid(data, c, var_idx) else {
+                        continue;
+                    };
+                    let w = match weight_idx {
+                        Some(wi) => match dataset_num(data, wi, c) {
+                            Some(wv) if wv > 0.0 && wv.is_finite() => wv,
+                            _ => continue,
+                        },
+                        None => 1.0,
+                    };
+                    sum_w += w;
+                    sum_wx += w * x;
+                    sum_wx2 += w * x * x;
+                }
+                let mean = if sum_w > 0.0 {
+                    sum_wx / sum_w
+                } else {
+                    f64::NAN
+                };
+                let sd = if sum_w > 1.0 {
+                    let var = (sum_wx2 - sum_w * mean * mean) / (sum_w - 1.0);
+                    if var > 0.0 { var.sqrt() } else { f64::NAN }
+                } else {
+                    f64::NAN
+                };
+                let mut zvals = vec![f64::NAN; n_cases];
+                if mean.is_finite() && sd.is_finite() && sd > 0.0 {
+                    for c in 0..n_cases {
+                        if !listwise_ok[c] {
+                            continue;
+                        }
+                        if let Some(x) = case_valid(data, c, var_idx) {
+                            zvals[c] = (x - mean) / sd;
+                        }
+                    }
+                }
+                computed_cols.push((target.clone(), zvals));
+            }
+        }
+
+        let cleaned_cmd = Command {
+            name: cmd.name.clone(),
+            tokens: cleaned_tokens,
+            line: cmd.line,
+        };
+        self.dispatch_stats(&cleaned_cmd)?;
+
+        for (target, zvals) in computed_cols {
+            let mut var = Variable::new(target, VarType::Numeric);
+            var.print_format = Format::new(FormatKind::F, 8, 2);
+            var.write_format = var.print_format;
+            var.measure = Measure::Scale;
+            self.write_permanent_numeric_var(var, &zvals);
+        }
+        Ok(())
+    }
+
+    pub fn rank(&mut self, cmd: &Command) -> Result<()> {
+        self.flush()?;
+        let mut cur = Cur::new(&cmd.tokens);
+        cur.match_id("VARIABLES");
+        cur.match_assign();
+
+        let mut rank_vars: Vec<(usize, bool)> = Vec::new();
+        let mut group_vars: Vec<usize> = Vec::new();
+        let mut in_by = false;
+        while !cur.at_end() && !cur.peek_punct('/') {
+            if cur.match_punct(',') {
+                continue;
+            }
+            if cur.match_id("BY") {
+                in_by = true;
+                continue;
+            }
+            if cur.match_punct('(') {
+                let mut desc = false;
+                if let Some(w) = cur.word() {
+                    let up = w.to_ascii_uppercase();
+                    if up == "D" || up == "DOWN" || up == "DESCENDING" {
+                        desc = true;
+                    }
+                }
+                while !cur.at_end() && !cur.match_punct(')') {
+                    cur.next();
+                }
+                if !in_by && let Some(last) = rank_vars.last_mut() {
+                    last.1 = desc;
+                }
+                continue;
+            }
+            let Some(w) = cur.word() else {
+                cur.next();
+                continue;
+            };
+            if w.eq_ignore_ascii_case("ALL") {
+                for (idx, v) in self.data().dict.vars.iter().enumerate() {
+                    if v.is_numeric() {
+                        if in_by {
+                            if !group_vars.contains(&idx) {
+                                group_vars.push(idx);
+                            }
+                        } else if !rank_vars.iter().any(|(x, _)| *x == idx) {
+                            rank_vars.push((idx, false));
+                        }
+                    }
+                }
+                continue;
+            }
+            let start = self
+                .data()
+                .dict
+                .by_name(w)
+                .ok_or_else(|| Error::semantic(format!("unknown variable {w}")))?;
+            if cur.match_id("TO") {
+                let end_w = cur.word().ok_or_else(|| {
+                    Error::semantic("variable name expected after TO".to_string())
+                })?;
+                let end = self
+                    .data()
+                    .dict
+                    .by_name(end_w)
+                    .ok_or_else(|| Error::semantic(format!("unknown variable {end_w}")))?;
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                for idx in lo..=hi {
+                    if in_by {
+                        if !group_vars.contains(&idx) {
+                            group_vars.push(idx);
+                        }
+                    } else if !rank_vars.iter().any(|(x, _)| *x == idx) {
+                        rank_vars.push((idx, false));
+                    }
+                }
+            } else if in_by {
+                if !group_vars.contains(&start) {
+                    group_vars.push(start);
+                }
+            } else if !rank_vars.iter().any(|(x, _)| *x == start) {
+                rank_vars.push((start, false));
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum RankFunc {
+            Rank,
+            Rfraction,
+            Percent,
+            Proportion,
+            Normal,
+            Ntiles(usize),
+            N,
+            Savage,
+        }
+        impl RankFunc {
+            fn name(&self) -> &'static str {
+                match self {
+                    RankFunc::Rank => "RANK",
+                    RankFunc::Rfraction => "RFRACTION",
+                    RankFunc::Percent => "PERCENT",
+                    RankFunc::Proportion => "PROPORTION",
+                    RankFunc::Normal => "NORMAL",
+                    RankFunc::Ntiles(_) => "NTILES",
+                    RankFunc::N => "N",
+                    RankFunc::Savage => "SAVAGE",
+                }
+            }
+            fn format(&self) -> Format {
+                match self {
+                    RankFunc::N | RankFunc::Ntiles(_) => Format::new(FormatKind::F, 6, 0),
+                    RankFunc::Rank => Format::new(FormatKind::F, 9, 3),
+                    _ => Format::new(FormatKind::F, 6, 4),
+                }
+            }
+        }
+        #[derive(Clone, Copy)]
+        enum TiesMode {
+            Mean,
+            Low,
+            High,
+            Condense,
+        }
+        let mut funcs: Vec<(RankFunc, Vec<String>)> = Vec::new();
+        let mut ties = TiesMode::Mean;
+        let mut print_table = true;
+        let mut include_missing = self.session.settings.include_user_missing;
+
+        while !cur.at_end() {
+            cur.match_punct('/');
+            let Some(sub) = cur.word() else {
+                cur.next();
+                continue;
+            };
+            let up = sub.to_ascii_uppercase();
+            let func_opt = match up.as_str() {
+                "RANK" => Some(RankFunc::Rank),
+                "RFRACTION" => Some(RankFunc::Rfraction),
+                "PERCENT" => Some(RankFunc::Percent),
+                "PROPORTION" => Some(RankFunc::Proportion),
+                "NORMAL" => Some(RankFunc::Normal),
+                "N" => Some(RankFunc::N),
+                "SAVAGE" => Some(RankFunc::Savage),
+                "NTILES" => {
+                    let mut k = 4usize;
+                    if cur.match_punct('(') {
+                        if let Some(n) = cur.number() {
+                            k = (n as usize).max(1);
+                        }
+                        while !cur.at_end() && !cur.match_punct(')') {
+                            cur.next();
+                        }
+                    }
+                    Some(RankFunc::Ntiles(k))
+                }
+                "TIES" => {
+                    cur.match_assign();
+                    if let Some(m) = cur.word() {
+                        match m.to_ascii_uppercase().as_str() {
+                            "LOW" => ties = TiesMode::Low,
+                            "HIGH" => ties = TiesMode::High,
+                            "CONDENSE" => ties = TiesMode::Condense,
+                            _ => ties = TiesMode::Mean,
+                        }
+                    }
+                    None
+                }
+                "PRINT" => {
+                    cur.match_assign();
+                    if let Some(m) = cur.word() {
+                        print_table = !m.eq_ignore_ascii_case("NO");
+                    }
+                    None
+                }
+                "MISSING" => {
+                    cur.match_assign();
+                    if let Some(m) = cur.word() {
+                        include_missing = m.eq_ignore_ascii_case("INCLUDE");
+                    }
+                    None
+                }
+                _ => {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                    None
+                }
+            };
+            if let Some(rf) = func_opt {
+                let mut into_names = Vec::new();
+                if cur.match_id("INTO") {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        if cur.match_punct(',') {
+                            continue;
+                        }
+                        if let Some(w) = cur.word() {
+                            into_names.push(w.to_string());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                funcs.push((rf, into_names));
+            }
+        }
+        if funcs.is_empty() {
+            funcs.push((RankFunc::Rank, Vec::new()));
+        }
+
+        let mut used_names: Vec<String> = {
+            let dict = match &self.temporary {
+                Some(snap) if snap.dataset == self.session.active => &snap.data.dict,
+                _ => &self.data().dict,
+            };
+            dict.vars
+                .iter()
+                .map(|v| v.name.to_ascii_lowercase())
+                .collect()
+        };
+
+        let n_cases = self.data().n_cases();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        if group_vars.is_empty() {
+            groups.push((0..n_cases).collect());
+        } else {
+            let mut key_map: HashMap<Vec<String>, usize> = HashMap::new();
+            for c in 0..n_cases {
+                let key: Vec<String> = group_vars
+                    .iter()
+                    .map(|&gi| format_cell(self.data(), gi, c))
+                    .collect();
+                if let Some(&gidx) = key_map.get(&key) {
+                    groups[gidx].push(c);
+                } else {
+                    key_map.insert(key, groups.len());
+                    groups.push(vec![c]);
+                }
+            }
+        }
+
+        let mut summary_rows: Vec<(String, String, &'static str)> = Vec::new();
+        let mut new_cols: Vec<(Variable, Vec<f64>)> = Vec::new();
+
+        for (rf, into_names) in &funcs {
+            for (vi, &(var_idx, desc)) in rank_vars.iter().enumerate() {
+                let src_name = self.data().dict.vars[var_idx].name.clone();
+                let dst_name = if let Some(explicit) = into_names.get(vi) {
+                    explicit.clone()
+                } else {
+                    choose_rank_name(rf.name(), &src_name, &mut used_names)?
+                };
+                if !used_names.contains(&dst_name.to_ascii_lowercase()) {
+                    used_names.push(dst_name.to_ascii_lowercase());
+                }
+
+                let mut out_vals = vec![f64::NAN; n_cases];
+                let data = self.data();
+                let weight_idx = data.dict.weight;
+                for grp in &groups {
+                    let mut items: Vec<(f64, f64, usize)> = Vec::new();
+                    for &c in grp {
+                        let Some(v) = dataset_num(data, var_idx, c) else {
+                            continue;
+                        };
+                        if v.is_nan() {
+                            continue;
+                        }
+                        if !include_missing && data.dict.vars[var_idx].missing.is_missing_num(v) {
+                            continue;
+                        }
+                        let w = match weight_idx {
+                            Some(wi) => match dataset_num(data, wi, c) {
+                                Some(wv) if wv > 0.0 && wv.is_finite() => wv,
+                                _ => continue,
+                            },
+                            None => 1.0,
+                        };
+                        items.push((v, w, c));
+                    }
+                    items.sort_by(|a, b| {
+                        let ord = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+                        if desc { ord.reverse() } else { ord }
+                    });
+                    let total_w: f64 = items.iter().map(|x| x.1).sum();
+                    let mut pos = 0usize;
+                    let mut cum_w = 0.0f64;
+                    let mut dense_rank = 0.0f64;
+                    while pos < items.len() {
+                        let val = items[pos].0;
+                        let mut end = pos + 1;
+                        let mut tie_w = items[pos].1;
+                        while end < items.len() && (items[end].0 - val).abs() == 0.0 {
+                            tie_w += items[end].1;
+                            end += 1;
+                        }
+                        dense_rank += 1.0;
+                        let rank_val = match ties {
+                            TiesMode::Low => cum_w + 1.0,
+                            TiesMode::High => cum_w + tie_w,
+                            TiesMode::Mean => cum_w + (tie_w + 1.0) / 2.0,
+                            TiesMode::Condense => dense_rank,
+                        };
+                        let computed = match rf {
+                            RankFunc::Rank => rank_val,
+                            RankFunc::Rfraction => {
+                                if total_w > 0.0 {
+                                    rank_val / total_w
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            RankFunc::Percent => {
+                                if total_w > 0.0 {
+                                    100.0 * rank_val / total_w
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            RankFunc::Proportion => {
+                                if total_w > 0.0 {
+                                    (rank_val - 0.375) / (total_w + 0.25)
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            RankFunc::Normal => {
+                                if total_w > 0.0 {
+                                    let p = (rank_val - 0.375) / (total_w + 0.25);
+                                    inv_normal_cdf(p)
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            RankFunc::Ntiles(k) => {
+                                if total_w > 0.0 {
+                                    ((rank_val * (*k as f64) / (total_w + 1.0)).floor() + 1.0)
+                                        .min(*k as f64)
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            RankFunc::N => total_w,
+                            RankFunc::Savage => {
+                                let n = total_w as usize;
+                                let r = rank_val.round().clamp(1.0, total_w) as usize;
+                                let mut s = -1.0;
+                                for j in 1..=r {
+                                    s += 1.0 / ((n + 1 - j) as f64);
+                                }
+                                s
+                            }
+                        };
+                        for item in &items[pos..end] {
+                            out_vals[item.2] = computed;
+                        }
+                        cum_w += tie_w;
+                        pos = end;
+                    }
+                }
+
+                let mut var = Variable::new(dst_name.clone(), VarType::Numeric);
+                var.print_format = rf.format();
+                var.write_format = var.print_format;
+                var.measure = Measure::Scale;
+                summary_rows.push((src_name, dst_name, rf.name()));
+                new_cols.push((var, out_vals));
+            }
+        }
+
+        if print_table && !summary_rows.is_empty() {
+            let mut table = Table::new(
+                "Variables Created by RANK",
+                vec![
+                    "Existing Variable".into(),
+                    "New Variable".into(),
+                    "Function".into(),
+                ],
+            );
+            for (src, dst, func) in summary_rows {
+                table.push_row(vec![
+                    Cell::Text(src),
+                    Cell::Text(dst),
+                    Cell::Text(func.to_string()),
+                ]);
+            }
+            self.session.emit(OutputItem::Table(table));
+        }
+
+        for (var, vals) in new_cols {
+            self.write_permanent_numeric_var(var, &vals);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_permanent_numeric_var(&mut self, var: Variable, temp_vals: &[f64]) {
+        if let Some(snap) = &mut self.temporary
+            && snap.dataset == self.session.active
+        {
+            let idx = add_variable(&mut snap.data, var, None);
+            ensure_columns(&mut snap.data);
+            for (temp_case, &val) in temp_vals.iter().enumerate() {
+                if let Some(&orig_case) = snap.orig_cases.get(temp_case) {
+                    set_case_value(&mut snap.data, idx, orig_case, Val::Num(val));
+                }
+            }
+        } else {
+            let idx = add_variable(self.data_mut(), var, None);
+            ensure_columns(self.data_mut());
+            for (case, &val) in temp_vals.iter().enumerate() {
+                set_case_value(self.data_mut(), idx, case, Val::Num(val));
+            }
+        }
+    }
+}
+
+fn choose_zscore_name(src_name: &str, used: &mut [String]) -> String {
+    let prefix: String = src_name.chars().take(7).collect();
+    let cand = format!("Z{prefix}");
+    if !used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+        return cand;
+    }
+    for i in 1..=999 {
+        let c = format!("ZSC{i:03}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&c)) {
+            return c;
+        }
+    }
+    cand
+}
+
+fn choose_rank_name(func_name: &str, src_name: &str, used: &mut [String]) -> Result<String> {
+    let f0 = func_name.chars().next().unwrap_or('R');
+    let src7: String = src_name.chars().take(7).collect();
+    let cand = format!("{f0}{src7}");
+    if !used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+        return Ok(cand);
+    }
+    let f3: String = func_name.chars().take(3).collect();
+    for i in 1..=999 {
+        let c = format!("{f3}{i:03}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&c)) {
+            return Ok(c);
+        }
+    }
+    let f2: String = func_name.chars().take(2).collect();
+    for i in 1..=99 {
+        let c = format!("RNK{f2}{i:02}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&c)) {
+            return Ok(c);
+        }
+    }
+    Err(Error::semantic(format!(
+        "Cannot generate variable name for ranking {src_name} with {func_name}"
+    )))
+}
+
+fn inv_normal_cdf(p: f64) -> f64 {
+    if !(p > 0.0 && p < 1.0) {
+        return f64::NAN;
+    }
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383_577_518_672_69e2,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    let p_low = 0.02425;
+    let p_high = 1.0 - p_low;
+    if p < p_low {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= p_high {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+fn split_runs(data: &Dataset, splits: &[usize]) -> Vec<(Vec<String>, Vec<usize>)> {
+    let mut runs: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+    for c in 0..data.n_cases() {
+        let key: Vec<String> = splits
+            .iter()
+            .map(|&idx| format_cell(data, idx, c))
+            .collect();
+        if let Some(last) = runs.last_mut()
+            && last.0 == key
+        {
+            last.1.push(c);
+        } else {
+            runs.push((key, vec![c]));
+        }
+    }
+    runs
+}
+
+fn slice_dataset(data: &Dataset, indices: &[usize]) -> Dataset {
+    let mut sub = Dataset {
+        dict: data.dict.clone(),
+        columns: Vec::with_capacity(data.columns.len()),
+        deleted: data.deleted.clone(),
+    };
+    sub.dict.n_cases = indices.len();
+    for col in &data.columns {
+        let values = match &col.values {
+            ColumnValues::Num(v) => ColumnValues::Num(
+                indices
+                    .iter()
+                    .map(|&i| v.get(i).copied().unwrap_or(f64::NAN))
+                    .collect(),
+            ),
+            ColumnValues::Str(v) => ColumnValues::Str(
+                indices
+                    .iter()
+                    .map(|&i| v.get(i).cloned().flatten())
+                    .collect(),
+            ),
+        };
+        sub.columns.push(stubhead_core::Column { values });
+    }
+    sub
+}
+
+fn make_split_values_table(data: &Dataset, splits: &[usize], keys: &[String]) -> Table {
+    let mut table = Table::new("Split Values", vec!["Variable".into(), "Value".into()]);
+    for (&idx, val) in splits.iter().zip(keys.iter()) {
+        table.push_row(vec![
+            Cell::Text(data.dict.vars[idx].name.clone()),
+            Cell::Text(val.clone()),
+        ]);
+    }
+    table
+}
+
+fn combine_statistics_tables(items: Vec<OutputItem>) -> Vec<OutputItem> {
+    let mut out: Vec<OutputItem> = Vec::new();
+    for item in items {
+        if let OutputItem::Table(t) = item {
+            let can_merge = if let Some(OutputItem::Table(prev)) = out.last() {
+                prev.title == "Statistics"
+                    && t.title == "Statistics"
+                    && prev.rows.len() == t.rows.len()
+                    && prev.column_titles.len() >= 3
+                    && t.column_titles.len() >= 3
+            } else {
+                false
+            };
+            if can_merge && let Some(OutputItem::Table(prev)) = out.last_mut() {
+                let stub = t.column_titles.iter().take_while(|c| c.is_empty()).count();
+                prev.column_titles
+                    .extend(t.column_titles.into_iter().skip(stub));
+                for (pr, tr) in prev.rows.iter_mut().zip(t.rows) {
+                    pr.extend(tr.into_iter().skip(stub));
+                }
+                continue;
+            }
+            out.push(OutputItem::Table(t));
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn merge_layered_output(
+    split_names: &[String],
+    per_run: Vec<(Vec<String>, Vec<OutputItem>)>,
+) -> Vec<OutputItem> {
+    if per_run.is_empty() {
+        return Vec::new();
+    }
+    let all_stats_tables = per_run.iter().all(|(_, items)| {
+        items.len() == 1
+            && matches!(&items[0], OutputItem::Table(t) if t.title == "Statistics" && t.column_titles.len() >= 3)
+    });
+    if all_stats_tables {
+        let first_table = match &per_run[0].1[0] {
+            OutputItem::Table(t) => t,
+            _ => unreachable!(),
+        };
+        let stub_cols = first_table
+            .column_titles
+            .iter()
+            .take_while(|c| c.is_empty())
+            .count();
+        let data_cols_per_run = first_table.column_titles.len() - stub_cols;
+        let total_cols = stub_cols + per_run.len() * data_cols_per_run;
+
+        let mut col_titles = vec![String::new(); total_cols];
+        if let Some(first_split) = split_names.first() {
+            col_titles[stub_cols] = first_split.clone();
+        }
+        let mut table = Table::new("Statistics", col_titles);
+
+        for (si, _) in split_names.iter().enumerate() {
+            if si > 0 {
+                let mut name_row = vec![Cell::Text(String::new()); total_cols];
+                name_row[stub_cols] = Cell::Text(split_names[si].clone());
+                table.push_row(name_row);
+            }
+            let mut val_row = vec![Cell::Text(String::new()); total_cols];
+            for (ri, (keys, _)) in per_run.iter().enumerate() {
+                if let Some(k) = keys.get(si) {
+                    val_row[stub_cols + ri * data_cols_per_run] = Cell::Text(k.clone());
+                }
+            }
+            table.push_row(val_row);
+        }
+
+        let mut var_row = vec![Cell::Text(String::new()); total_cols];
+        for (ri, (_, items)) in per_run.iter().enumerate() {
+            if let OutputItem::Table(t) = &items[0] {
+                for ci in 0..data_cols_per_run {
+                    var_row[stub_cols + ri * data_cols_per_run + ci] =
+                        Cell::Text(t.column_titles[stub_cols + ci].clone());
+                }
+            }
+        }
+        table.push_row(var_row);
+
+        for row_idx in 0..first_table.rows.len() {
+            let mut merged_row: Vec<Cell> = Vec::with_capacity(total_cols);
+            for sc in 0..stub_cols {
+                merged_row.push(
+                    first_table.rows[row_idx]
+                        .get(sc)
+                        .cloned()
+                        .unwrap_or(Cell::Empty),
+                );
+            }
+            for (_, items) in &per_run {
+                if let OutputItem::Table(t) = &items[0] {
+                    for ci in 0..data_cols_per_run {
+                        merged_row.push(
+                            t.rows
+                                .get(row_idx)
+                                .and_then(|r| r.get(stub_cols + ci))
+                                .cloned()
+                                .unwrap_or(Cell::Empty),
+                        );
+                    }
+                }
+            }
+            table.push_row(merged_row);
+        }
+        return vec![OutputItem::Table(table)];
+    }
+
+    let mut out = Vec::new();
+    for (_, items) in per_run {
+        out.extend(items);
+    }
+    out
+}
+
+fn dataset_num(data: &Dataset, idx: usize, case: usize) -> Option<f64> {
+    match data.value(idx, case) {
+        Some(Value::Num(x)) => Some(x),
+        _ => None,
+    }
+}
+
+/// Normalize SPSS subcommand abbreviations (e.g. `/STAT` -> `/STATISTICS`) and
+/// default options (e.g. `FREQUENCIES /FORMAT NOTABLE` defaults to `MEAN STDDEV MIN MAX`)
+/// before delegating to `stubhead_stats`.
+fn normalize_stats_cmd(cmd: &Command) -> Command {
+    let mut tokens = cmd.tokens.clone();
+    // Expand `/STAT` -> `/STATISTICS` and `/VAR` -> `/VARIABLES` after `/`.
+    for i in 0..tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Punct('/'))
+            && let Some(next) = tokens.get_mut(i + 1)
+            && let Some(w) = next.word()
+        {
+            let up = w.to_ascii_uppercase();
+            if up == "STAT" || up == "STATS" {
+                next.kind = TokenKind::Word("STATISTICS".to_string());
+            } else if up == "VAR" || up == "VARS" {
+                next.kind = TokenKind::Word("VARIABLES".to_string());
+            } else if up == "MIS" || up == "MISS" {
+                next.kind = TokenKind::Word("MISSING".to_string());
+            } else if up == "FOR" || up == "FMT" {
+                next.kind = TokenKind::Word("FORMAT".to_string());
+            }
+        }
+    }
+    if cmd.name.eq_ignore_ascii_case("FREQUENCIES") {
+        let has_notable = tokens
+            .iter()
+            .any(|t| t.word().is_some_and(|w| w.eq_ignore_ascii_case("NOTABLE")));
+        let has_stats = tokens.iter().any(|t| {
+            t.word().is_some_and(|w| {
+                let u = w.to_ascii_uppercase();
+                u == "STATISTICS" || u == "PERCENTILES" || u == "NTILES"
+            })
+        });
+        if has_notable && !has_stats {
+            let line = cmd.line;
+            for tok in [
+                TokenKind::Punct('/'),
+                TokenKind::Word("STATISTICS".to_string()),
+                TokenKind::Punct('='),
+                TokenKind::Word("MEAN".to_string()),
+                TokenKind::Word("STDDEV".to_string()),
+                TokenKind::Word("MINIMUM".to_string()),
+                TokenKind::Word("MAXIMUM".to_string()),
+            ] {
+                tokens.push(Token { kind: tok, line });
+            }
+        }
+    }
+    Command {
+        name: cmd.name.clone(),
+        tokens,
+        line: cmd.line,
     }
 }
 
@@ -3537,4 +5207,24 @@ pub fn install_matrix_dataset(rt: &mut Runtime, dataset: Dataset) {
     rt.materialized = true;
     rt.has_data_source = true;
     rt.instrs.clear();
+}
+
+fn custom_currency_index(word: &str) -> Option<usize> {
+    match word {
+        "CCA" => Some(0),
+        "CCB" => Some(1),
+        "CCC" => Some(2),
+        "CCD" => Some(3),
+        "CCE" => Some(4),
+        _ => None,
+    }
+}
+
+fn push_merged_val(col: &mut stubhead_core::Column, val: Option<Value>) {
+    match (&mut col.values, val) {
+        (ColumnValues::Num(v), Some(Value::Num(x))) => v.push(x),
+        (ColumnValues::Num(v), _) => v.push(f64::NAN),
+        (ColumnValues::Str(v), Some(Value::Str(s))) => v.push(Some(s)),
+        (ColumnValues::Str(v), _) => v.push(None),
+    }
 }

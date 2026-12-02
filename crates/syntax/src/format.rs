@@ -16,6 +16,7 @@ fn round_half_away(value: f64, decimals: usize) -> f64 {
 }
 
 /// Format a fixed-point number in the given width, PSPP style.
+#[allow(clippy::too_many_arguments)]
 fn fixed(
     value: f64,
     width: usize,
@@ -24,14 +25,15 @@ fn fixed(
     grouping: Option<char>,
     prefix: Option<char>,
     suffix: Option<char>,
+    leadzero: bool,
 ) -> String {
     let mut d = decimals;
     loop {
         let rounded = round_half_away(value, d);
         let magnitude = rounded.abs();
         let mut body = format!("{:.*}", d, magnitude);
-        // SPSS omits the leading zero before the decimal point (" .50").
-        if d > 0 && body.starts_with("0.") {
+        // SPSS omits the leading zero before the decimal point (" .50") unless LEADZERO=ON.
+        if !leadzero && d > 0 && body.starts_with("0.") {
             body.remove(0);
         }
         if let Some(g) = grouping {
@@ -72,6 +74,145 @@ fn fixed(
             return format!("{}{}", " ".repeat(pad), out);
         }
         if d == 0 {
+            // Fall back to compact scientific notation if it fits (PSPP style).
+            if let Some(sci) = compact_scientific(value, width, prefix, suffix) {
+                return sci;
+            }
+            return "*".repeat(width.max(1));
+        }
+        d -= 1;
+    }
+}
+
+fn compact_scientific(
+    value: f64,
+    width: usize,
+    prefix: Option<char>,
+    suffix: Option<char>,
+) -> Option<String> {
+    if !value.is_finite() || value == 0.0 {
+        return None;
+    }
+    let neg = value < 0.0;
+    let abs = value.abs();
+    let exp = abs.log10().floor() as i32;
+    let sign_c = if exp < 0 { '-' } else { '+' };
+    let exp_str = format!("E{sign_c}{:03}", exp.abs());
+    let extra = usize::from(neg)
+        + usize::from(prefix.is_some())
+        + usize::from(suffix.is_some())
+        + exp_str.len();
+    if extra + 1 > width {
+        return None;
+    }
+    let avail = width - extra;
+    let mant_raw = abs / 10f64.powi(exp);
+    let mant = if avail >= 3 {
+        let dec = avail - 2;
+        format!("{:.*}", dec, mant_raw)
+    } else {
+        format!("{:.0}", mant_raw)
+    };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    out.push_str(&mant);
+    out.push_str(&exp_str);
+    if let Some(s) = suffix {
+        out.push(s);
+    }
+    if out.chars().count() <= width {
+        let pad = width - out.chars().count();
+        Some(format!("{}{}", " ".repeat(pad), out))
+    } else {
+        None
+    }
+}
+
+fn format_custom_currency(
+    value: f64,
+    width: usize,
+    decimals: usize,
+    spec: &str,
+    leadzero: bool,
+) -> String {
+    // Spec format: "neg_prefix,prefix,suffix,neg_suffix" (delimiter is ',' or '.' or any 3rd sep).
+    let sep = if spec.contains(',') { ',' } else { '.' };
+    let parts: Vec<&str> = spec.split(sep).collect();
+    let neg_pre = parts.first().copied().unwrap_or("");
+    let pre = parts.get(1).copied().unwrap_or("");
+    let suf = parts.get(2).copied().unwrap_or("");
+    let neg_suf = parts.get(3).copied().unwrap_or("");
+    let dec_char = if sep == ',' { '.' } else { ',' };
+    let grp_char = sep;
+
+    let negative = value < 0.0;
+    let neg_suf_len = neg_suf.chars().count();
+    let right_pad = if !negative && neg_suf_len > 0 {
+        " ".repeat(neg_suf_len)
+    } else {
+        String::new()
+    };
+    let eff_pre = if negative {
+        format!("{neg_pre}{pre}")
+    } else {
+        pre.to_string()
+    };
+    let eff_suf = if negative {
+        format!("{suf}{neg_suf}")
+    } else {
+        format!("{suf}{right_pad}")
+    };
+
+    let mut d = decimals;
+    loop {
+        let rounded = round_half_away(value.abs(), d);
+        let mut body = format!("{:.*}", d, rounded);
+        if !leadzero && d > 0 && body.starts_with("0.") {
+            body.remove(0);
+        }
+        let (int_part, frac) = match body.split_once('.') {
+            Some((i, f)) => (i.to_string(), Some(f.to_string())),
+            None => (body.clone(), None),
+        };
+        let mut grouped = String::new();
+        for (idx, ch) in int_part.chars().rev().enumerate() {
+            if idx > 0 && idx % 3 == 0 {
+                grouped.push(grp_char);
+            }
+            grouped.push(ch);
+        }
+        let int_part: String = grouped.chars().rev().collect();
+        body = match frac {
+            Some(f) => format!("{int_part}{dec_char}{f}"),
+            None => int_part,
+        };
+        let out = format!("{eff_pre}{body}{eff_suf}");
+        if out.chars().count() <= width {
+            let pad = width - out.chars().count();
+            return format!("{}{}", " ".repeat(pad), out);
+        }
+        if d == 0 {
+            // Try scientific notation inside custom currency affixes.
+            let abs = value.abs();
+            if abs > 0.0 && abs.is_finite() {
+                let exp = abs.log10().floor() as i32;
+                let sign_c = if exp < 0 { '-' } else { '+' };
+                let exp_str = format!("E{sign_c}{:03}", exp.abs());
+                let extra = eff_pre.chars().count() + eff_suf.chars().count() + exp_str.len();
+                if extra < width {
+                    let mant = format!("{:.0}", abs / 10f64.powi(exp));
+                    let sci = format!("{eff_pre}{mant}{exp_str}{eff_suf}");
+                    if sci.chars().count() <= width {
+                        let pad = width - sci.chars().count();
+                        return format!("{}{}", " ".repeat(pad), sci);
+                    }
+                }
+            }
             return "*".repeat(width.max(1));
         }
         d -= 1;
@@ -101,6 +242,17 @@ fn scientific(value: f64, width: usize, decimals: usize) -> String {
 
 /// Format a numeric value with `format` the way PSPP prints it.
 pub fn format_num(format: Format, value: f64) -> String {
+    format_num_with_opts(format, value, false, false, None)
+}
+
+/// Format a numeric value with full formatting options (leading zeros, fixed width, custom currency).
+pub fn format_num_with_opts(
+    format: Format,
+    value: f64,
+    leadzero: bool,
+    keep_leading_spaces: bool,
+    custom_currency: Option<&str>,
+) -> String {
     let w = format.width as usize;
     let d = format.decimals as usize;
     if value.is_nan() {
@@ -109,7 +261,12 @@ pub fn format_num(format: Format, value: f64) -> String {
         let len = w.max(1);
         let mut buf = vec![' '; len];
         buf[idx.min(len - 1)] = '.';
-        return buf.into_iter().collect::<String>().trim_start().to_string();
+        let s: String = buf.into_iter().collect();
+        return if keep_leading_spaces {
+            s
+        } else {
+            s.trim_start().to_string()
+        };
     }
     if !value.is_finite() {
         let text = if value > 0.0 {
@@ -118,17 +275,39 @@ pub fn format_num(format: Format, value: f64) -> String {
             "-Infinity"
         };
         if w >= 3 {
-            return format!("{text:>w$}").trim_start().to_string();
+            let s = format!("{text:>w$}");
+            return if keep_leading_spaces {
+                s
+            } else {
+                s.trim_start().to_string()
+            };
         }
         return "*".repeat(w.max(1));
     }
     let out = match format.kind {
-        FormatKind::F => fixed(value, w, d, '.', None, None, None),
-        FormatKind::Comma => fixed(value, w, d, '.', Some(','), None, None),
-        FormatKind::Dot => fixed(value, w, d, ',', Some('.'), None, None),
-        FormatKind::Dollar => fixed(value, w, d, '.', Some(','), Some('$'), None),
-        FormatKind::Pct => fixed(value * 100.0, w, d, '.', Some(','), None, Some('%')),
-        FormatKind::N => fixed(value, w, d, '.', Some(','), None, None),
+        FormatKind::F => fixed(value, w, d, '.', None, None, None, leadzero),
+        FormatKind::Comma => fixed(value, w, d, '.', Some(','), None, None, leadzero),
+        FormatKind::Dot => fixed(value, w, d, ',', Some('.'), None, None, leadzero),
+        FormatKind::Dollar => fixed(value, w, d, '.', Some(','), Some('$'), None, leadzero),
+        FormatKind::Pct => fixed(
+            value * 100.0,
+            w,
+            d,
+            '.',
+            Some(','),
+            None,
+            Some('%'),
+            leadzero,
+        ),
+        FormatKind::N => fixed(value, w, d, '.', Some(','), None, None, leadzero),
+        FormatKind::Cca | FormatKind::Ccb | FormatKind::Ccc | FormatKind::Ccd | FormatKind::Cce => {
+            let spec = custom_currency.unwrap_or(",,,");
+            format_custom_currency(value, w, d, spec, leadzero)
+        }
+        FormatKind::Adate => format_spss_date(value, format.kind, w),
+        FormatKind::Date | FormatKind::Edate | FormatKind::SDate | FormatKind::DateTime => {
+            format_spss_date(value, format.kind, w)
+        }
         FormatKind::Z => {
             let rounded = round_half_away(value, d);
             let negative = rounded < 0.0;
@@ -161,7 +340,167 @@ pub fn format_num(format: Format, value: f64) -> String {
             }
         }
     };
-    out.trim_start().to_string()
+    if keep_leading_spaces {
+        out
+    } else {
+        out.trim_start().to_string()
+    }
+}
+
+// SPSS epoch: day 0 = 1582-10-14 (Gregorian calendar day 1 = 1582-10-15 = 86400s).
+const SPSS_EPOCH_DAYS: i64 = -141_428; // days_from_civil(1582, 10, 14)
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = y + i64::from(m <= 2);
+    (y, m, d)
+}
+
+const MONTHS_ABBR: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+fn parse_month_name(s: &str) -> Option<u32> {
+    let up = s.to_ascii_uppercase();
+    if up.len() < 3 {
+        return None;
+    }
+    MONTHS_ABBR
+        .iter()
+        .position(|&m| up.starts_with(m))
+        .map(|i| (i + 1) as u32)
+}
+
+fn expand_year(y: i64) -> i64 {
+    if y < 100 {
+        if y >= 70 { 1900 + y } else { 2000 + y }
+    } else {
+        y
+    }
+}
+
+/// Parse an SPSS date or datetime literal string into seconds since 1582-10-14 00:00:00.
+pub fn parse_date_string(raw: &str, kind: FormatKind) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.len() < 3 {
+        return None;
+    }
+
+    let (year, month, day) = if let Some(m) = parse_month_name(&parts[0]) {
+        // e.g. "july 10, 1982"
+        let d: u32 = parts[1].parse().ok()?;
+        let y: i64 = expand_year(parts[2].parse().ok()?);
+        (y, m, d)
+    } else if let Some(m) = parse_month_name(&parts[1]) {
+        // e.g. "12 Apr 2011 ..."
+        let d: u32 = parts[0].parse().ok()?;
+        let y: i64 = expand_year(parts[2].parse().ok()?);
+        (y, m, d)
+    } else {
+        let a: i64 = parts[0].parse().ok()?;
+        let b: i64 = parts[1].parse().ok()?;
+        let c: i64 = parts[2].parse().ok()?;
+        match kind {
+            FormatKind::Adate => (expand_year(c), a as u32, b as u32),
+            FormatKind::SDate => (expand_year(a), b as u32, c as u32),
+            _ => (expand_year(c), b as u32, a as u32),
+        }
+    };
+
+    let days = days_from_civil(year, month, day) - SPSS_EPOCH_DAYS;
+    let mut secs = (days as f64) * 86_400.0;
+    if parts.len() >= 5 {
+        let hh: f64 = parts[3].parse().ok()?;
+        let mm: f64 = parts[4].parse().ok()?;
+        let ss: f64 = parts.get(5).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        secs += hh * 3600.0 + mm * 60.0 + ss;
+    }
+    Some(secs)
+}
+
+fn format_spss_date(secs: f64, kind: FormatKind, width: usize) -> String {
+    let total_secs = secs.round() as i64;
+    let days = total_secs.div_euclid(86_400);
+    let rem = total_secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = civil_from_days(days + SPSS_EPOCH_DAYS);
+    let mon = MONTHS_ABBR
+        .get((m.saturating_sub(1)) as usize)
+        .copied()
+        .unwrap_or("JAN");
+    let body = match kind {
+        FormatKind::Adate => {
+            if width >= 10 {
+                format!("{m:02}/{d:02}/{y:04}")
+            } else {
+                format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100))
+            }
+        }
+        FormatKind::Edate => {
+            if width >= 10 {
+                format!("{d:02}.{m:02}.{y:04}")
+            } else {
+                format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100))
+            }
+        }
+        FormatKind::SDate => {
+            if width >= 10 {
+                format!("{y:04}/{m:02}/{d:02}")
+            } else {
+                format!("{:02}/{m:02}/{d:02}", y.rem_euclid(100))
+            }
+        }
+        FormatKind::Date => {
+            if width >= 11 {
+                format!("{d:02}-{mon}-{y:04}")
+            } else {
+                format!("{d:02}-{mon}-{:02}", y.rem_euclid(100))
+            }
+        }
+        FormatKind::DateTime => format!("{d:02}-{mon}-{y:04} {hh:02}:{mm:02}:{ss:02}"),
+        _ => format!("{d:02}-{mon}-{y:04}"),
+    };
+    if body.chars().count() < width {
+        format!("{}{}", " ".repeat(width - body.chars().count()), body)
+    } else {
+        body
+    }
 }
 
 /// Format one cell of a variable.

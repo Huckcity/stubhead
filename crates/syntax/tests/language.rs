@@ -113,3 +113,73 @@ fn fixed_data_list_reads_columns() {
     assert!(csv.contains("12,3"), "{csv}");
     assert!(csv.contains("45,6"), "{csv}");
 }
+
+#[test]
+fn factor_matrix_in_kmo_and_aic() {
+    let csv = execute(
+        "SET FORMAT=F20.3.\n\
+         MATRIX DATA VARIABLES=ROWTYPE_ v1 v2 v3 /N=100 /FORMAT=LOWER DIAGONAL.\n\
+         BEGIN DATA.\n\
+         MEAN 0 0 0\n\
+         SD 1 1 1\n\
+         CORR 1.00\n\
+         CORR 0.50 1.00\n\
+         CORR 0.40 0.45 1.00\n\
+         END DATA.\n\
+         FACTOR /MATRIX=IN(COR=*) /ANALYSIS=v1 v2 v3 /EXTRACTION=PC /ROTATION=NOROTATE /PRINT=KMO AIC.",
+    );
+    assert!(csv.contains("Table: KMO and Bartlett's Test"), "{csv}");
+    assert!(csv.contains("Table: Anti-Image Matrices"), "{csv}");
+    assert!(csv.contains("Table: Component Matrix"), "{csv}");
+}
+
+#[test]
+fn regression_statistics_origin_tol_and_save() {
+    let csv = execute(
+        "DATA LIST LIST NOTABLE /x y.\nBEGIN DATA.\n1 2\n2 4\n3 5\n4 8\n5 10\nEND DATA.\n\
+         REGRESSION /VARIABLES=x /DEPENDENT=y /ORIGIN /STATISTICS=DEFAULTS TOL /SAVE=PRED RESID.\n\
+         LIST.",
+    );
+    assert!(csv.contains("Table: Model Summary (y)"), "{csv}");
+    assert!(csv.contains("Collinearity Statistics"), "{csv}");
+    assert!(csv.contains("x,y,RES1,PRED1"), "{csv}");
+}
+
+#[test]
+fn examine_shapiro_wilk_and_id() {
+    let csv = execute(
+        "DATA LIST LIST NOTABLE /x * lbl (A8).\nBEGIN DATA.\n\
+         1 one\n2 two\n3 three\n4 four\n5 five\n6 six\n7 seven\n8 eight\n9 nine\n10 ten\n\
+         END DATA.\n\
+         EXAMINE x /STATISTICS=EXTREME(2) /ID=lbl /PLOT=NPPLOT.",
+    );
+    assert!(csv.contains(",,,lbl,Value"), "{csv}");
+    assert!(csv.contains("x,Highest,1,ten,10.00"), "{csv}");
+    assert!(csv.contains("Table: Tests of Normality"), "{csv}");
+    assert!(csv.contains("Shapiro-Wilk"), "{csv}");
+}
+
+#[test]
+fn descriptives_mean_only_and_listwise() {
+    let csv = execute(
+        "DATA LIST LIST NOTABLE /x y.\nBEGIN DATA.\n1 10\n2 .\n3 30\nEND DATA.\n\
+         DESCRIPTIVES ALL /STAT=MEAN /MISSING=LISTWISE.",
+    );
+    assert!(csv.contains(",N,Mean\n"), "{csv}");
+    assert!(!csv.contains("Std Dev"), "{csv}");
+    assert!(csv.contains("x,2,2.00"), "{csv}");
+}
+
+#[test]
+fn crosstabs_integer_mode_and_three_way() {
+    let csv = execute(
+        "DATA LIST LIST NOTABLE /x y z.\nBEGIN DATA.\n\
+         1 1 1\n2 2 1\n1 2 2\n2 1 2\n\
+         END DATA.\n\
+         CROSSTABS TABLES=x BY y BY z /STATISTICS=CHISQ.\n\
+         CROSSTABS VARIABLES=x (1,2) y (1,2) /TABLES=x BY y.",
+    );
+    assert!(csv.contains("Table: x × y × z"), "{csv}");
+    assert!(csv.contains("Table: Chi-Square Tests"), "{csv}");
+    assert!(csv.contains("Table: x × y\n"), "{csv}");
+}

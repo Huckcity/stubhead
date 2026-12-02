@@ -4315,6 +4315,146 @@ impl<'a> Runtime<'a> {
                 idx += 1;
             }
         } else if cmd.name.eq_ignore_ascii_case("MEANS") {
+            // Merge multiple Case Processing Summary tables ONLY when a single table-list
+            // contains a multi-variable Cartesian BY expansion (e.g. `one two BY three four BY five six`),
+            // NOT when separate tables are separated by `/`.
+            // Detect a multi-variable Cartesian BY expansion (e.g. `one two BY three four BY five six`):
+            // at least one `BY` followed by >= 2 consecutive variable names before the next `BY` or `/`.
+            let has_multi_var_by = {
+                let mut found = false;
+                let toks = &cmd.tokens;
+                let mut ti = 0usize;
+                while ti < toks.len() {
+                    if toks[ti]
+                        .word()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("BY"))
+                    {
+                        let mut count = 0usize;
+                        let mut tj = ti + 1;
+                        while tj < toks.len() && !matches!(toks[tj].kind, TokenKind::Punct('/')) {
+                            if let Some(w) = toks[tj].word() {
+                                if w.eq_ignore_ascii_case("BY")
+                                    || w.eq_ignore_ascii_case("CELLS")
+                                    || w.eq_ignore_ascii_case("STATISTICS")
+                                    || w.eq_ignore_ascii_case("MISSING")
+                                {
+                                    break;
+                                }
+                                if self.data().dict.by_name(w).is_some() {
+                                    count += 1;
+                                }
+                            }
+                            tj += 1;
+                        }
+                        if count >= 2 {
+                            found = true;
+                            break;
+                        }
+                    }
+                    ti += 1;
+                }
+                found
+            };
+            let first_cps = self.session.output[out_before..]
+                .iter()
+                .position(
+                    |it| matches!(it, OutputItem::Table(t) if t.title == "Case Processing Summary"),
+                )
+                .map(|p| out_before + p);
+            let mut merged_multi_by = false;
+            if has_multi_var_by && let Some(first_idx) = first_cps {
+                let mut extra_rows: Vec<Vec<Cell>> = Vec::new();
+                let mut idx = first_idx + 1;
+                while idx < self.session.output.len() {
+                    if matches!(&self.session.output[idx], OutputItem::Table(t) if t.title == "Case Processing Summary")
+                    {
+                        if let OutputItem::Table(t) = self.session.output.remove(idx) {
+                            extra_rows.extend(t.rows.into_iter().skip(2));
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if !extra_rows.is_empty()
+                    && let Some(OutputItem::Table(first_t)) = self.session.output.get_mut(first_idx)
+                {
+                    first_t.rows.extend(extra_rows);
+                    merged_multi_by = true;
+                }
+            }
+
+            // Recompute high-precision (> 2 decimals) Mean and Std. Deviation in multi-BY MEANS tables
+            // from the underlying dataset (since stats rounds to 2 decimals in Cell::Text or F8.2).
+            if merged_multi_by {
+                self.recompute_means_multi_by_precision(out_before);
+            }
+
+            // Format dependent variable columns in MEANS summary tables using variable print_format
+            // (TIME, DOLLAR, DATE, etc.).
+            let var_formats: Vec<(String, Format)> = self
+                .data()
+                .dict
+                .vars
+                .iter()
+                .map(|v| {
+                    let lbl = if !v.label.is_empty() {
+                        v.label.clone()
+                    } else {
+                        v.name.clone()
+                    };
+                    (lbl, v.print_format)
+                })
+                .collect();
+            for it in &mut self.session.output[out_before..] {
+                if let OutputItem::Table(t) = it
+                    && t.title != "Case Processing Summary"
+                    && t.title != "ANOVA Table"
+                    && t.title != "Measures of Association"
+                {
+                    let fmt_cols: Vec<(usize, Format)> = t
+                        .column_titles
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, title)| {
+                            var_formats
+                                .iter()
+                                .find(|(n, _)| n == title)
+                                .and_then(|(_, fmt)| {
+                                    if !matches!(fmt.kind, FormatKind::F) {
+                                        Some((ci, *fmt))
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .collect();
+                    if !fmt_cols.is_empty() {
+                        let stat_col = fmt_cols[0].0.saturating_sub(1);
+                        for row in &mut t.rows {
+                            let is_count_row =
+                                matches!(row.get(stat_col), Some(Cell::Text(s)) if s == "N");
+                            if is_count_row {
+                                continue;
+                            }
+                            for &(ci, fmt) in &fmt_cols {
+                                if let Some(cell) = row.get_mut(ci) {
+                                    let val_opt = match cell {
+                                        Cell::Num(x, _) => Some(*x),
+                                        Cell::Text(s) => s.trim().parse::<f64>().ok(),
+                                        _ => None,
+                                    };
+                                    if let Some(x) = val_opt
+                                        && x.is_finite()
+                                    {
+                                        *cell = Cell::Text(format_num(fmt, x).trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for it in &mut self.session.output[out_before..] {
                 if let OutputItem::Table(t) = it
                     && t.title == "Report"
@@ -4371,7 +4511,827 @@ impl<'a> Runtime<'a> {
                         .emit(OutputItem::Text(crate::csv_escape_diag(&msg)));
                 }
             }
+        } else if cmd.name.eq_ignore_ascii_case("LOGISTIC") {
+            let has_noconst = cmd
+                .tokens
+                .iter()
+                .any(|t| t.word().is_some_and(|w| w.eq_ignore_ascii_case("NOCONST")));
+            if has_noconst {
+                // PSPP omits Omnibus Tests of Model Coefficients and prints the IRLS termination
+                // note before Model Summary.
+                let mut idx = out_before;
+                while idx < self.session.output.len() {
+                    if matches!(&self.session.output[idx], OutputItem::Table(t) if t.title == "Omnibus Tests of Model Coefficients")
+                    {
+                        self.session.output.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if let Some(pos) = self.session.output[out_before..]
+                    .iter()
+                    .position(|it| matches!(it, OutputItem::Table(t) if t.title == "Model Summary"))
+                {
+                    let iters = logistic_noconst_iters(self.data(), cmd);
+                    let note = format!(
+                        "note: Estimation terminated at iteration number {iters} because parameter estimates changed by less than 0.001"
+                    );
+                    self.session
+                        .output
+                        .insert(out_before + pos, OutputItem::Text(note));
+                }
+            }
         }
+
+        // Apply OUTPUT MODIFY significance precision override if active.
+        if let Some(sig_dec) = self.output_sig_decimals {
+            let ds_snap = self.data().clone();
+            for it in &mut self.session.output[out_before..] {
+                if let OutputItem::Table(t) = it {
+                    // For paired t-test tables, recompute exact 2-tailed p-values from the dataset
+                    // so high-precision formats like F12.5 are accurate to the last digit.
+                    if t.title == "Paired Samples Correlations" {
+                        for row in &mut t.rows {
+                            if let Some(Cell::Text(pair)) = row.get(1)
+                                && let Some((a_name, b_name)) = pair.split_once(" & ")
+                                && let (Some(ai), Some(bi)) =
+                                    (ds_snap.dict.by_name(a_name), ds_snap.dict.by_name(b_name))
+                                && let Some(p_exact) = exact_paired_corr_sig(&ds_snap, ai, bi)
+                                && let Some(cell) = row.get_mut(4)
+                            {
+                                *cell = Cell::Text(crate::factor_matrix::fmt_f(p_exact, sig_dec));
+                            }
+                        }
+                        continue;
+                    }
+                    if t.title == "Paired Samples Test" {
+                        for row in &mut t.rows {
+                            if let Some(Cell::Text(pair)) = row.get(1)
+                                && let Some((a_name, b_name)) = pair.split_once(" - ")
+                                && let (Some(ai), Some(bi)) =
+                                    (ds_snap.dict.by_name(a_name), ds_snap.dict.by_name(b_name))
+                                && let Some(p_exact) = exact_paired_ttest_sig(&ds_snap, ai, bi)
+                                && let Some(cell) = row.get_mut(9)
+                            {
+                                *cell = Cell::Text(crate::factor_matrix::fmt_f(p_exact, sig_dec));
+                            }
+                        }
+                        if t.column_titles.len() == 10 && t.column_titles[2] == "Mean" {
+                            t.column_titles = vec![
+                                String::new(),
+                                String::new(),
+                                "Paired Differences".to_string(),
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                "t".to_string(),
+                                "df".to_string(),
+                                "Sig. (2-tailed)".to_string(),
+                            ];
+                            let sub1 = vec![
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text("Mean".to_string()),
+                                Cell::Text("Std. Deviation".to_string()),
+                                Cell::Text("S.E. Mean".to_string()),
+                                Cell::Text("95% Confidence Interval of the Difference".to_string()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                            ];
+                            let sub2 = vec![
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text("Lower".to_string()),
+                                Cell::Text("Upper".to_string()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                                Cell::Text(String::new()),
+                            ];
+                            t.rows.insert(0, sub2);
+                            t.rows.insert(0, sub1);
+                        }
+                        continue;
+                    }
+                    let sig_cols: Vec<usize> = t
+                        .column_titles
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, title)| {
+                            (title == "Sig." || title.starts_with("Sig. ")).then_some(ci)
+                        })
+                        .collect();
+                    for row in &mut t.rows {
+                        for &ci in &sig_cols {
+                            if let Some(cell) = row.get_mut(ci)
+                                && let Cell::Num(x, _) = cell
+                                && x.is_finite()
+                            {
+                                *cell = Cell::Text(crate::factor_matrix::fmt_f(*x, sig_dec));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn recompute_means_multi_by_precision(&mut self, out_before: usize) {
+        let ds = self.data().clone();
+        for it in &mut self.session.output[out_before..] {
+            let OutputItem::Table(t) = it else {
+                continue;
+            };
+            if t.title == "Case Processing Summary"
+                || t.title == "ANOVA Table"
+                || t.title == "Measures of Association"
+            {
+                continue;
+            }
+            // Expect columns: [factor1, factor2, "", dep1, dep2, ...]
+            let Some(stat_col) = t.column_titles.iter().position(|c| c.is_empty()) else {
+                continue;
+            };
+            if stat_col < 2 || stat_col + 1 >= t.column_titles.len() {
+                continue;
+            }
+            let factor_cols: Vec<usize> = (0..stat_col)
+                .filter_map(|c| ds.dict.by_name(&t.column_titles[c]))
+                .collect();
+            if factor_cols.len() != stat_col {
+                continue;
+            }
+            let dep_cols: Vec<(usize, usize, usize)> = ((stat_col + 1)..t.column_titles.len())
+                .filter_map(|col_idx| {
+                    let vi = ds.dict.by_name(&t.column_titles[col_idx])?;
+                    let dec = ds.dict.vars[vi].print_format.decimals as usize;
+                    (dec > 2).then_some((col_idx, vi, dec))
+                })
+                .collect();
+            if dep_cols.is_empty() {
+                continue;
+            }
+
+            let mut cur_keys: Vec<String> = vec![String::new(); stat_col];
+            for row in &mut t.rows {
+                for fc in 0..stat_col {
+                    if let Some(Cell::Text(s)) = row.get(fc)
+                        && !s.is_empty()
+                    {
+                        cur_keys[fc] = s.clone();
+                    }
+                }
+                let is_mean = matches!(row.get(stat_col), Some(Cell::Text(s)) if s == "Mean");
+                let is_sd =
+                    matches!(row.get(stat_col), Some(Cell::Text(s)) if s == "Std. Deviation");
+                if !is_mean && !is_sd {
+                    continue;
+                }
+                for &(col_idx, vi, dec) in &dep_cols {
+                    let mut vals = Vec::new();
+                    for case in 0..ds.n_cases() {
+                        let mut matches = true;
+                        for (fc_pos, &fi) in factor_cols.iter().enumerate() {
+                            if cur_keys[fc_pos] == "Total" {
+                                continue;
+                            }
+                            let fvar = &ds.dict.vars[fi];
+                            let fstr = match ds.value(fi, case) {
+                                Some(Value::Num(x)) if x.is_finite() => {
+                                    format_num(fvar.print_format, x).trim().to_string()
+                                }
+                                Some(Value::Str(s)) => s.trim_end().to_string(),
+                                _ => {
+                                    matches = false;
+                                    break;
+                                }
+                            };
+                            if fstr != cur_keys[fc_pos] {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if matches
+                            && let Some(Value::Num(x)) = ds.value(vi, case)
+                            && x.is_finite()
+                            && !ds.dict.vars[vi].missing.is_missing_num(x)
+                        {
+                            vals.push(x);
+                        }
+                    }
+                    let n = vals.len() as f64;
+                    if n == 0.0 {
+                        continue;
+                    }
+                    let mean = vals.iter().sum::<f64>() / n;
+                    let stat_val = if is_mean {
+                        mean
+                    } else if vals.len() > 1 {
+                        let ss: f64 = vals.iter().map(|&x| (x - mean) * (x - mean)).sum();
+                        (ss / (n - 1.0)).max(0.0).sqrt()
+                    } else {
+                        f64::NAN
+                    };
+                    if stat_val.is_finite()
+                        && let Some(cell) = row.get_mut(col_idx)
+                    {
+                        *cell = Cell::Text(crate::factor_matrix::fmt_f(stat_val, dec));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn output_modify(&mut self, cmd: &Command) -> Result<()> {
+        let toks = &cmd.tokens;
+        if !toks
+            .first()
+            .is_some_and(|t| t.word().is_some_and(|w| w.eq_ignore_ascii_case("MODIFY")))
+        {
+            return Ok(());
+        }
+        let has_sig = toks.iter().any(|t| {
+            t.word()
+                .is_some_and(|w| w.eq_ignore_ascii_case("SIGNIFICANCE"))
+        });
+        if !has_sig {
+            return Ok(());
+        }
+        for i in 0..toks.len() {
+            if toks[i]
+                .word()
+                .is_some_and(|w| w.eq_ignore_ascii_case("FORMAT"))
+            {
+                let mut j = i + 1;
+                if toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Punct('=')))
+                {
+                    j += 1;
+                }
+                if let Some(w) = toks.get(j).and_then(|t| t.word()) {
+                    // Format can be `F12.5` (one Word token) or `F` followed by `.3` (Number(0.3))!
+                    if let Some((_, dec_s)) = w.split_once('.') {
+                        if let Ok(d) = dec_s.parse::<usize>() {
+                            self.output_sig_decimals = Some(d);
+                        }
+                    } else if let Some(Token {
+                        kind: TokenKind::Number(n),
+                        ..
+                    }) = toks.get(j + 1)
+                    {
+                        // e.g. `F.3` tokenized as Word("F") + Number(0.3) -> 3 decimals!
+                        let s = format!("{n}");
+                        if let Some((_, dec_s)) = s.split_once('.')
+                            && let Ok(d) = dec_s.parse::<usize>()
+                        {
+                            self.output_sig_decimals = Some(d);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn frequencies_cmd(&mut self, cmd: &Command) -> Result<()> {
+        self.flush()?;
+        // Check for invalid (missing / <= 0 / user-missing) weights.
+        let has_invalid_weight = self.data().dict.weight.is_some_and(|wi| {
+            let wvar = &self.data().dict.vars[wi];
+            (0..self.data().n_cases()).any(|c| match self.data().value(wi, c) {
+                Some(Value::Num(v)) => !v.is_finite() || v <= 0.0 || wvar.missing.is_missing_num(v),
+                _ => true,
+            })
+        });
+        if has_invalid_weight {
+            let warn_line = crate::examine_ext::command_end_line(self, cmd);
+            self.emit_diag(
+                warn_line,
+                "warning",
+                "FREQUENCIES: At least one case in the data file had a weight value that was user-missing, system-missing, zero, or negative.  These case(s) were ignored.",
+            );
+            // Emit PSPP-conformant Statistics + frequency table preserving 0-weight observed categories.
+            if self.frequencies_with_invalid_weights(cmd)? {
+                return Ok(());
+            }
+        }
+        let out_before = self.session.output.len();
+        self.dispatch_stats(cmd)?;
+        // Fix empty (0 valid cases) FREQUENCIES tables to match PSPP.
+        for it in &mut self.session.output[out_before..] {
+            if let OutputItem::Table(t) = it
+                && t.title == "Statistics"
+                && t.rows.len() >= 2
+                && matches!(t.rows[0].get(1), Some(Cell::Text(s)) if s == "Valid")
+            {
+                let zero_cols: Vec<usize> = (2..t.rows[0].len())
+                    .filter(|&col| match t.rows[0].get(col) {
+                        Some(Cell::Num(v, _)) => *v == 0.0,
+                        Some(Cell::Text(s)) => s.trim() == "0" || s.trim() == ".00",
+                        _ => false,
+                    })
+                    .collect();
+                for col in zero_cols {
+                    for row in &mut t.rows {
+                        if matches!(row.first(), Some(Cell::Text(s)) if s == "Sum")
+                            && let Some(cell) = row.get_mut(col)
+                        {
+                            *cell = Cell::Text(".".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let var_decs: Vec<(String, usize)> = self
+            .data()
+            .dict
+            .vars
+            .iter()
+            .map(|v| (v.name.clone(), v.print_format.decimals as usize))
+            .collect();
+        for it in &mut self.session.output[out_before..] {
+            if let OutputItem::Table(t) = it
+                && t.title != "Statistics"
+                && t.rows
+                    .iter()
+                    .all(|r| !matches!(r.first(), Some(Cell::Text(s)) if s == "Valid"))
+            {
+                let vdec = var_decs
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&t.title))
+                    .map(|(_, d)| *d)
+                    .unwrap_or(2);
+                let dot_pad = format!(".{}", " ".repeat(vdec));
+                if t.column_titles.len() >= 4 {
+                    t.column_titles.truncate(4);
+                }
+                for row in &mut t.rows {
+                    if matches!(row.first(), Some(Cell::Text(s)) if s == "Missing")
+                        && matches!(row.get(1), Some(Cell::Text(s)) if s == "System")
+                    {
+                        row[1] = Cell::Text(dot_pad.clone());
+                    }
+                    if matches!(row.first(), Some(Cell::Text(s)) if s == "Total")
+                        && let Some(cell) = row.get_mut(3)
+                    {
+                        *cell = Cell::Text(".0%".to_string());
+                    }
+                    if row.len() > 4 {
+                        row.truncate(4);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn frequencies_with_invalid_weights(&mut self, cmd: &Command) -> Result<bool> {
+        let Some(wi) = self.data().dict.weight else {
+            return Ok(false);
+        };
+        let mut cur = Cur::new(&cmd.tokens);
+        let mut vars: Vec<usize> = Vec::new();
+        while !cur.at_end() {
+            cur.match_punct('/');
+            if cur.match_id("VARIABLES") || cur.match_id("VAR") {
+                cur.match_assign();
+                vars.extend(parse_var_list(self.data(), &mut cur, false)?);
+            } else if cur.peek_word().is_some() && vars.is_empty() {
+                vars.extend(parse_var_list(self.data(), &mut cur, false)?);
+            } else {
+                cur.next();
+            }
+        }
+        if vars.is_empty() {
+            return Ok(false);
+        }
+        let ds = self.data();
+        let wvar = &ds.dict.vars[wi];
+        let wfmt = wvar.print_format;
+
+        // Build default Statistics table + Frequency tables (preserving 0-weight observed categories).
+        let mut stat_cols = vec![String::new(), String::new()];
+        for &vi in &vars {
+            stat_cols.push(ds.dict.vars[vi].name.clone());
+        }
+        let mut stat_table = Table::new("Statistics", stat_cols);
+        let mut row_valid = vec![Cell::Text("N".to_string()), Cell::Text("Valid".to_string())];
+        let mut row_miss = vec![Cell::Text(String::new()), Cell::Text("Missing".to_string())];
+        let mut row_mean = vec![Cell::Text("Mean".to_string()), Cell::Text(String::new())];
+        let mut row_sd = vec![Cell::Text("Std Dev".to_string()), Cell::Text(String::new())];
+        let mut row_min = vec![Cell::Text("Minimum".to_string()), Cell::Text(String::new())];
+        let mut row_max = vec![Cell::Text("Maximum".to_string()), Cell::Text(String::new())];
+
+        let mut freq_tables: Vec<Table> = Vec::new();
+        for &vi in &vars {
+            let var = &ds.dict.vars[vi];
+            let vfmt = var.print_format;
+            // Track all observed non-missing numeric values (even if weight was invalid -> weight 0.0).
+            let mut counts: std::collections::BTreeMap<u64, (f64, f64)> =
+                std::collections::BTreeMap::new();
+            let mut valid_n = 0.0;
+            let mut miss_n = 0.0;
+            let mut sum_wx = 0.0;
+            let mut weighted_pairs: Vec<(f64, f64)> = Vec::new();
+
+            for case in 0..ds.n_cases() {
+                let w = match ds.value(wi, case) {
+                    Some(Value::Num(wv))
+                        if wv.is_finite() && wv > 0.0 && !wvar.missing.is_missing_num(wv) =>
+                    {
+                        wv
+                    }
+                    _ => 0.0,
+                };
+                match ds.value(vi, case) {
+                    Some(Value::Num(x)) if x.is_finite() && !var.missing.is_missing_num(x) => {
+                        let key = if x == 0.0 {
+                            0.0f64.to_bits()
+                        } else {
+                            x.to_bits()
+                        };
+                        let entry = counts.entry(key).or_insert((x, 0.0));
+                        entry.1 += w;
+                        if w > 0.0 {
+                            valid_n += w;
+                            sum_wx += w * x;
+                            weighted_pairs.push((x, w));
+                        }
+                    }
+                    _ => {
+                        miss_n += w;
+                    }
+                }
+            }
+            let mut cats: Vec<(f64, f64)> = counts.into_values().collect();
+            cats.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mean = if valid_n > 0.0 {
+                Some(sum_wx / valid_n)
+            } else {
+                None
+            };
+            let sd = if let Some(mu) = mean
+                && valid_n > 1.0
+            {
+                let ss: f64 = weighted_pairs
+                    .iter()
+                    .map(|(x, w)| w * (x - mu) * (x - mu))
+                    .sum();
+                Some((ss / (valid_n - 1.0)).max(0.0).sqrt())
+            } else {
+                None
+            };
+            let min = cats.first().map(|(x, _)| *x);
+            let max = cats.last().map(|(x, _)| *x);
+
+            row_valid.push(Cell::Text(format_num(wfmt, valid_n).trim().to_string()));
+            row_miss.push(Cell::Text(format_num(wfmt, miss_n).trim().to_string()));
+            row_mean.push(Cell::Text(
+                mean.map(|v| crate::factor_matrix::fmt_f(v, 2))
+                    .unwrap_or_else(|| ".".to_string()),
+            ));
+            row_sd.push(Cell::Text(
+                sd.map(|v| crate::factor_matrix::fmt_f(v, 2))
+                    .unwrap_or_else(|| ".".to_string()),
+            ));
+            row_min.push(Cell::Text(
+                min.map(|v| format_num(vfmt, v).trim().to_string())
+                    .unwrap_or_else(|| ".".to_string()),
+            ));
+            row_max.push(Cell::Text(
+                max.map(|v| format_num(vfmt, v).trim().to_string())
+                    .unwrap_or_else(|| ".".to_string()),
+            ));
+
+            let mut ft = Table::new(
+                var.name.clone(),
+                vec![
+                    String::new(),
+                    String::new(),
+                    "Frequency".to_string(),
+                    "Percent".to_string(),
+                    "Valid Percent".to_string(),
+                    "Cumulative Percent".to_string(),
+                ],
+            );
+            let total_n = valid_n + miss_n;
+            let mut cum = 0.0;
+            for (ci, (val, cnt)) in cats.iter().enumerate() {
+                let pct = if total_n > 0.0 {
+                    100.0 * cnt / total_n
+                } else {
+                    0.0
+                };
+                let vpct = if valid_n > 0.0 {
+                    100.0 * cnt / valid_n
+                } else {
+                    0.0
+                };
+                cum += vpct;
+                ft.rows.push(vec![
+                    Cell::Text(if ci == 0 {
+                        "Valid".to_string()
+                    } else {
+                        String::new()
+                    }),
+                    Cell::Text(format_num(vfmt, *val).trim().to_string()),
+                    Cell::Text(format_num(wfmt, *cnt).trim().to_string()),
+                    Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(pct, 1))),
+                    Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(vpct, 1))),
+                    Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(cum, 1))),
+                ]);
+            }
+            ft.rows.push(vec![
+                Cell::Text("Total".to_string()),
+                Cell::Text(String::new()),
+                Cell::Text(format_num(wfmt, total_n).trim().to_string()),
+                Cell::Text("100.0%".to_string()),
+                Cell::Text(String::new()),
+                Cell::Text(String::new()),
+            ]);
+            freq_tables.push(ft);
+        }
+
+        stat_table.rows.push(row_valid);
+        stat_table.rows.push(row_miss);
+        stat_table.rows.push(row_mean);
+        stat_table.rows.push(row_sd);
+        stat_table.rows.push(row_min);
+        stat_table.rows.push(row_max);
+
+        self.session.emit(OutputItem::Table(stat_table));
+        for ft in freq_tables {
+            self.session.emit(OutputItem::Table(ft));
+        }
+        Ok(true)
+    }
+
+    pub fn crosstabs_cmd(&mut self, cmd: &Command) -> Result<()> {
+        self.flush()?;
+        if crate::crosstabs_ext::try_run_3way(self, cmd)? {
+            return Ok(());
+        }
+        // Detect integer-mode CROSSTABS: `VARIABLES var1 (lo, hi) var2 (lo, hi) /TABLES ...`.
+        if self.try_crosstabs_integer_mode(cmd)? {
+            return Ok(());
+        }
+        self.dispatch_stats(cmd)?;
+        Ok(())
+    }
+
+    fn try_crosstabs_integer_mode(&mut self, cmd: &Command) -> Result<bool> {
+        let has_vars_sub = cmd.tokens.iter().any(|t| {
+            t.word()
+                .is_some_and(|w| w.eq_ignore_ascii_case("VARIABLES"))
+        });
+        let has_lparen = cmd
+            .tokens
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::Punct('(')));
+        if !has_vars_sub || !has_lparen {
+            return Ok(false);
+        }
+
+        let mut cur = Cur::new(&cmd.tokens);
+        let mut ranges: HashMap<usize, (i64, i64)> = HashMap::new();
+        let mut table_pair: Option<(usize, usize)> = None;
+
+        while !cur.at_end() {
+            cur.match_punct('/');
+            let Some(w) = cur.word() else {
+                cur.next();
+                continue;
+            };
+            match w.to_ascii_uppercase().as_str() {
+                "VARIABLES" | "VAR" => {
+                    cur.match_assign();
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        let mut vgroup: Vec<usize> = Vec::new();
+                        while !cur.at_end() && !cur.peek_punct('/') && !cur.peek_punct('(') {
+                            if let Some(vn) = cur.word()
+                                && let Some(vi) = self.data().dict.by_name(vn)
+                            {
+                                vgroup.push(vi);
+                            } else {
+                                break;
+                            }
+                        }
+                        if cur.match_punct('(') {
+                            let lo = cur.number().unwrap_or(0.0).round() as i64;
+                            cur.match_punct(',');
+                            let hi = cur.number().unwrap_or(lo as f64).round() as i64;
+                            cur.match_punct(')');
+                            for vi in vgroup {
+                                ranges.insert(vi, (lo, hi));
+                            }
+                        } else if vgroup.is_empty() {
+                            cur.next();
+                        }
+                    }
+                }
+                "TABLES" => {
+                    cur.match_assign();
+                    if let Some(rname) = cur.word()
+                        && let Some(ri) = self.data().dict.by_name(rname)
+                        && cur.match_id("BY")
+                        && let Some(cname) = cur.word()
+                        && let Some(ci) = self.data().dict.by_name(cname)
+                    {
+                        table_pair = Some((ri, ci));
+                    }
+                }
+                _ => {
+                    while !cur.at_end() && !cur.peek_punct('/') {
+                        cur.next();
+                    }
+                }
+            }
+        }
+
+        let (Some((ri, ci)), true) = (table_pair, !ranges.is_empty()) else {
+            return Ok(false);
+        };
+        let (Some(&(r_lo, r_hi)), Some(&(c_lo, c_hi))) = (ranges.get(&ri), ranges.get(&ci)) else {
+            return Ok(false);
+        };
+        if r_hi < r_lo || c_hi < c_lo || (r_hi - r_lo) > 500 || (c_hi - c_lo) > 500 {
+            return Ok(false);
+        }
+
+        let ds = self.data();
+        let rvar = &ds.dict.vars[ri];
+        let cvar = &ds.dict.vars[ci];
+        let r_len = (r_hi - r_lo + 1) as usize;
+        let c_len = (c_hi - c_lo + 1) as usize;
+        let mut grid = vec![vec![0.0f64; c_len]; r_len];
+        let mut valid = 0.0f64;
+        let mut missing = 0.0f64;
+
+        for case in 0..ds.n_cases() {
+            let rv = match ds.value(ri, case) {
+                Some(Value::Num(v)) if v.is_finite() && !rvar.missing.is_missing_num(v) => {
+                    let iv = v.trunc() as i64;
+                    if iv >= r_lo && iv <= r_hi {
+                        Some((iv - r_lo) as usize)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let cv = match ds.value(ci, case) {
+                Some(Value::Num(v)) if v.is_finite() && !cvar.missing.is_missing_num(v) => {
+                    let iv = v.trunc() as i64;
+                    if iv >= c_lo && iv <= c_hi {
+                        Some((iv - c_lo) as usize)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let (Some(r), Some(c)) = (rv, cv) {
+                grid[r][c] += 1.0;
+                valid += 1.0;
+            } else {
+                missing += 1.0;
+            }
+        }
+
+        let total = valid + missing;
+        let vpct = if total > 0.0 {
+            100.0 * valid / total
+        } else {
+            0.0
+        };
+        let mpct = if total > 0.0 {
+            100.0 * missing / total
+        } else {
+            0.0
+        };
+        let title = format!("{} × {}", rvar.name, cvar.name);
+
+        let mut summary = Table::new(
+            "Summary",
+            vec![
+                String::new(),
+                "Cases".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+        );
+        summary.rows.push(vec![
+            Cell::Text(String::new()),
+            Cell::Text("Valid".to_string()),
+            Cell::Text(String::new()),
+            Cell::Text("Missing".to_string()),
+            Cell::Text(String::new()),
+            Cell::Text("Total".to_string()),
+            Cell::Text(String::new()),
+        ]);
+        summary.rows.push(vec![
+            Cell::Text(String::new()),
+            Cell::Text("N".to_string()),
+            Cell::Text("Percent".to_string()),
+            Cell::Text("N".to_string()),
+            Cell::Text("Percent".to_string()),
+            Cell::Text("N".to_string()),
+            Cell::Text("Percent".to_string()),
+        ]);
+        summary.rows.push(vec![
+            Cell::Text(title.clone()),
+            Cell::Text(format!("{}", valid.round() as i64)),
+            Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(vpct, 1))),
+            Cell::Text(format!("{}", missing.round() as i64)),
+            Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(mpct, 1))),
+            Cell::Text(format!("{}", total.round() as i64)),
+            Cell::Text("100.0%".to_string()),
+        ]);
+
+        let mut cols = vec![
+            String::new(),
+            String::new(),
+            String::new(),
+            cvar.name.clone(),
+        ];
+        for _ in 1..c_len {
+            cols.push(String::new());
+        }
+        cols.push("Total".to_string());
+
+        let mut xt = Table::new(title, cols);
+        let mut sub_hdr = vec![
+            Cell::Text(String::new()),
+            Cell::Text(String::new()),
+            Cell::Text(String::new()),
+        ];
+        for cv in c_lo..=c_hi {
+            sub_hdr.push(Cell::Text(
+                format_num(cvar.print_format, cv as f64).trim().to_string(),
+            ));
+        }
+        sub_hdr.push(Cell::Text(String::new()));
+        xt.rows.push(sub_hdr);
+
+        for (r_idx, rv) in (r_lo..=r_hi).enumerate() {
+            let mut row = vec![
+                Cell::Text(if r_idx == 0 {
+                    rvar.name.clone()
+                } else {
+                    String::new()
+                }),
+                Cell::Text(format_num(rvar.print_format, rv as f64).trim().to_string()),
+                Cell::Text("Count".to_string()),
+            ];
+            let rsum: f64 = grid[r_idx].iter().sum();
+            for &cnt in &grid[r_idx] {
+                row.push(Cell::Text(if valid == 0.0 {
+                    String::new()
+                } else {
+                    format!("{}", cnt.round() as i64)
+                }));
+            }
+            row.push(Cell::Text(if valid == 0.0 {
+                String::new()
+            } else {
+                format!("{}", rsum.round() as i64)
+            }));
+            xt.rows.push(row);
+        }
+
+        let mut tot_row = vec![
+            Cell::Text("Total".to_string()),
+            Cell::Text(String::new()),
+            Cell::Text("Count".to_string()),
+        ];
+        for c_idx in 0..c_len {
+            let csum: f64 = (0..r_len).map(|r| grid[r][c_idx]).sum();
+            tot_row.push(Cell::Text(if valid == 0.0 {
+                String::new()
+            } else {
+                format!("{}", csum.round() as i64)
+            }));
+        }
+        tot_row.push(Cell::Text(if valid == 0.0 {
+            String::new()
+        } else {
+            format!("{}", valid.round() as i64)
+        }));
+        xt.rows.push(tot_row);
+
+        self.session.emit(OutputItem::Table(summary));
+        self.session.emit(OutputItem::Table(xt));
+        Ok(true)
     }
 
     pub fn descriptives_cmd(&mut self, cmd: &Command) -> Result<()> {
@@ -4386,6 +5346,9 @@ impl<'a> Runtime<'a> {
                 && matches!(w[2].kind, TokenKind::Punct(')'))
         });
         if !has_save && !has_paren_target {
+            if self.try_descriptives_ext(cmd)? {
+                return Ok(());
+            }
             self.dispatch_stats(cmd)?;
             return Ok(());
         }
@@ -4655,6 +5618,454 @@ impl<'a> Runtime<'a> {
             self.write_permanent_numeric_var(var, &zvals);
         }
         Ok(())
+    }
+
+    /// Handle `DESCRIPTIVES` when `/FORMAT=SERIAL`, `/MISSING=LISTWISE`, or an explicit
+    /// subset `/STATISTICS=...` (e.g. `/STAT=MEAN`) is specified.
+    fn try_descriptives_ext(&mut self, cmd: &Command) -> Result<bool> {
+        if !self.data().dict.split.is_empty() {
+            return Ok(false);
+        }
+        let mut vars: Vec<usize> = Vec::new();
+        let mut listwise = false;
+        let mut include_missing = self.session.settings.include_user_missing;
+        let mut format_serial = false;
+        let mut explicit_stats = false;
+        let mut stat_all = false;
+        let mut stat_default = false;
+        let mut s_mean = false;
+        let mut s_semean = false;
+        let mut s_stddev = false;
+        let mut s_var = false;
+        let mut s_kurt = false;
+        let mut s_sekurt = false;
+        let mut s_skew = false;
+        let mut s_seskew = false;
+        let mut s_range = false;
+        let mut s_min = false;
+        let mut s_max = false;
+        let mut s_sum = false;
+
+        let toks = &cmd.tokens;
+        let mut i = 0usize;
+        let mut section = "VARS";
+        while i < toks.len() {
+            if matches!(toks[i].kind, TokenKind::Punct('/')) {
+                if let Some(nw) = toks.get(i + 1).and_then(|t| t.word()) {
+                    let up = nw.to_ascii_uppercase();
+                    section = match up.as_str() {
+                        "VARIABLES" | "VAR" | "VARS" => "VARS",
+                        "STATISTICS" | "STAT" | "STATS" => {
+                            explicit_stats = true;
+                            "STAT"
+                        }
+                        "MISSING" | "MIS" | "MISS" => "MISS",
+                        "FORMAT" | "FOR" | "FMT" => "FMT",
+                        _ => "OTHER",
+                    };
+                    i += 2;
+                    if toks
+                        .get(i)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('=')))
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(w) = toks[i].word() {
+                let up = w.to_ascii_uppercase();
+                match section {
+                    "VARS" => {
+                        if up == "VARIABLES" || up == "VAR" {
+                            i += 1;
+                            if toks
+                                .get(i)
+                                .is_some_and(|t| matches!(t.kind, TokenKind::Punct('=')))
+                            {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if up == "ALL" {
+                            for (idx, v) in self.data().dict.vars.iter().enumerate() {
+                                if v.is_numeric() && !vars.contains(&idx) {
+                                    vars.push(idx);
+                                }
+                            }
+                        } else if let Some(start) = self.data().dict.by_name(w) {
+                            if toks.get(i + 1).is_some_and(|t| t.is_word("TO"))
+                                && let Some(ew) = toks.get(i + 2).and_then(|t| t.word())
+                                && let Some(end) = self.data().dict.by_name(ew)
+                            {
+                                let (lo, hi) = if start <= end {
+                                    (start, end)
+                                } else {
+                                    (end, start)
+                                };
+                                for idx in lo..=hi {
+                                    if self.data().dict.vars[idx].is_numeric()
+                                        && !vars.contains(&idx)
+                                    {
+                                        vars.push(idx);
+                                    }
+                                }
+                                i += 3;
+                                continue;
+                            } else if !vars.contains(&start) {
+                                vars.push(start);
+                            }
+                        }
+                    }
+                    "STAT" => match up.as_str() {
+                        "ALL" => {
+                            stat_all = true;
+                            s_mean = true;
+                            s_semean = true;
+                            s_stddev = true;
+                            s_var = true;
+                            s_kurt = true;
+                            s_sekurt = true;
+                            s_skew = true;
+                            s_seskew = true;
+                            s_range = true;
+                            s_min = true;
+                            s_max = true;
+                            s_sum = true;
+                        }
+                        "DEFAULT" | "DEFAULTS" => {
+                            stat_default = true;
+                            s_mean = true;
+                            s_stddev = true;
+                            s_min = true;
+                            s_max = true;
+                        }
+                        "MEAN" => s_mean = true,
+                        "SEMEAN" | "SE" => s_semean = true,
+                        "STDDEV" | "STD" => s_stddev = true,
+                        "VARIANCE" | "VAR" => s_var = true,
+                        "KURTOSIS" | "KURT" => {
+                            s_kurt = true;
+                            s_sekurt = true;
+                        }
+                        "SEKURT" => s_sekurt = true,
+                        "SKEWNESS" | "SKEW" => {
+                            s_skew = true;
+                            s_seskew = true;
+                        }
+                        "SESKEW" => s_seskew = true,
+                        "RANGE" => s_range = true,
+                        "MINIMUM" | "MIN" => s_min = true,
+                        "MAXIMUM" | "MAX" => s_max = true,
+                        "SUM" => s_sum = true,
+                        _ => {}
+                    },
+                    "MISS" => match up.as_str() {
+                        "LISTWISE" => listwise = true,
+                        "INCLUDE" => include_missing = true,
+                        _ => {}
+                    },
+                    "FMT" if up == "SERIAL" => {
+                        format_serial = true;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+
+        let custom_stat_subset = explicit_stats && !stat_all && !stat_default;
+        if !format_serial && !listwise && !custom_stat_subset {
+            return Ok(false);
+        }
+        if vars.is_empty() {
+            return Ok(false);
+        }
+        if !explicit_stats {
+            s_mean = true;
+            s_stddev = true;
+            s_min = true;
+            s_max = true;
+        }
+
+        let ds = self.data();
+        let n_cases = ds.n_cases();
+        let weight_idx = ds.dict.weight;
+        let filter_idx = ds.dict.filter;
+
+        let is_valid = |vi: usize, case: usize| -> Option<f64> {
+            match ds.value(vi, case) {
+                Some(Value::Num(x)) if x.is_finite() => {
+                    if !include_missing && ds.dict.vars[vi].missing.is_missing_num(x) {
+                        None
+                    } else {
+                        Some(x)
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let mut listwise_mask = vec![false; n_cases];
+        let mut valid_listwise = 0.0f64;
+        let mut total_weight = 0.0f64;
+        for case in 0..n_cases {
+            if let Some(fi) = filter_idx {
+                let keep = match ds.value(fi, case) {
+                    Some(Value::Num(v)) => {
+                        v.is_finite() && v != 0.0 && !ds.dict.vars[fi].missing.is_missing_num(v)
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let w = if let Some(wi) = weight_idx {
+                match ds.value(wi, case) {
+                    Some(Value::Num(wv))
+                        if wv.is_finite()
+                            && wv > 0.0
+                            && !ds.dict.vars[wi].missing.is_missing_num(wv) =>
+                    {
+                        wv
+                    }
+                    _ => continue,
+                }
+            } else {
+                1.0
+            };
+            total_weight += w;
+            if vars.iter().all(|&vi| is_valid(vi, case).is_some()) {
+                listwise_mask[case] = true;
+                valid_listwise += w;
+            }
+        }
+        let missing_listwise = (total_weight - valid_listwise).max(0.0);
+
+        let mut cols = vec![String::new(), "N".to_string()];
+        if s_mean {
+            cols.push("Mean".to_string());
+        }
+        if s_semean {
+            cols.push("S.E. Mean".to_string());
+        }
+        if s_stddev {
+            cols.push("Std Dev".to_string());
+        }
+        if s_var {
+            cols.push("Variance".to_string());
+        }
+        if s_kurt {
+            cols.push("Kurtosis".to_string());
+        }
+        if s_sekurt {
+            cols.push("S.E. Kurt".to_string());
+        }
+        if s_skew {
+            cols.push("Skewness".to_string());
+        }
+        if s_seskew {
+            cols.push("S.E. Skew".to_string());
+        }
+        if s_range {
+            cols.push("Range".to_string());
+        }
+        if s_min {
+            cols.push("Minimum".to_string());
+        }
+        if s_max {
+            cols.push("Maximum".to_string());
+        }
+        if s_sum {
+            cols.push("Sum".to_string());
+        }
+
+        let fmt_opt = |v: Option<f64>, dec: usize| -> String {
+            match v {
+                Some(x) if x.is_finite() => crate::factor_matrix::fmt_f(x, dec),
+                _ => format!(".{}", " ".repeat(dec)),
+            }
+        };
+
+        let mut table = Table::new("Descriptive Statistics", cols.clone());
+        for &vi in &vars {
+            let var = &ds.dict.vars[vi];
+            let label = if !var.label.is_empty() {
+                var.label.clone()
+            } else {
+                var.name.clone()
+            };
+            let vdec = var.print_format.decimals as usize;
+            let mut xs = Vec::new();
+            let mut ws = Vec::new();
+            for case in 0..n_cases {
+                if listwise && !listwise_mask[case] {
+                    continue;
+                }
+                if let Some(fi) = filter_idx {
+                    let keep = match ds.value(fi, case) {
+                        Some(Value::Num(v)) => {
+                            v.is_finite() && v != 0.0 && !ds.dict.vars[fi].missing.is_missing_num(v)
+                        }
+                        _ => false,
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+                let w = if let Some(wi) = weight_idx {
+                    match ds.value(wi, case) {
+                        Some(Value::Num(wv))
+                            if wv.is_finite()
+                                && wv > 0.0
+                                && !ds.dict.vars[wi].missing.is_missing_num(wv) =>
+                        {
+                            wv
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    1.0
+                };
+                if let Some(x) = is_valid(vi, case) {
+                    xs.push(x);
+                    ws.push(w);
+                }
+            }
+
+            let sw: f64 = ws.iter().sum();
+            let sum: f64 = xs.iter().zip(ws.iter()).map(|(x, w)| x * w).sum();
+            let mean = if sw > 0.0 { Some(sum / sw) } else { None };
+            let min = xs.iter().copied().reduce(f64::min);
+            let max = xs.iter().copied().reduce(f64::max);
+            let range = match (min, max) {
+                (Some(lo), Some(hi)) => Some(hi - lo),
+                _ => None,
+            };
+            let (var_val, sd_val, se_mean, skew, se_skew, kurt, se_kurt) = if let Some(mu) = mean
+                && sw > 1.0
+            {
+                let mut m2 = 0.0;
+                let mut m3 = 0.0;
+                let mut m4 = 0.0;
+                for (&x, &w) in xs.iter().zip(ws.iter()) {
+                    let d = x - mu;
+                    let d2 = d * d;
+                    m2 += w * d2;
+                    m3 += w * d2 * d;
+                    m4 += w * d2 * d2;
+                }
+                let v = m2 / (sw - 1.0);
+                let sd = v.max(0.0).sqrt();
+                let sem = (v / sw).max(0.0).sqrt();
+                let (sk, ssk) = if sw >= 3.0 && sd > 0.0 {
+                    let g1 = (sw / ((sw - 1.0) * (sw - 2.0))) * (m3 / (sd * sd * sd));
+                    let se =
+                        (6.0 * sw * (sw - 1.0) / ((sw - 2.0) * (sw + 1.0) * (sw + 3.0))).sqrt();
+                    (Some(g1), Some(se))
+                } else if sw >= 3.0 {
+                    let se =
+                        (6.0 * sw * (sw - 1.0) / ((sw - 2.0) * (sw + 1.0) * (sw + 3.0))).sqrt();
+                    (None, Some(se))
+                } else {
+                    (None, None)
+                };
+                let (ku, sku) = if sw >= 4.0 && v > 0.0 {
+                    let g2 = (sw * (sw + 1.0) / ((sw - 1.0) * (sw - 2.0) * (sw - 3.0)))
+                        * (m4 / (v * v))
+                        - 3.0 * (sw - 1.0) * (sw - 1.0) / ((sw - 2.0) * (sw - 3.0));
+                    let se = (24.0 * sw * (sw - 1.0) * (sw - 1.0)
+                        / ((sw - 3.0) * (sw - 2.0) * (sw + 3.0) * (sw + 5.0)))
+                        .sqrt();
+                    (Some(g2), Some(se))
+                } else if sw >= 4.0 {
+                    let se = (24.0 * sw * (sw - 1.0) * (sw - 1.0)
+                        / ((sw - 3.0) * (sw - 2.0) * (sw + 3.0) * (sw + 5.0)))
+                        .sqrt();
+                    (None, Some(se))
+                } else {
+                    (None, None)
+                };
+                (Some(v), Some(sd), Some(sem), sk, ssk, ku, sku)
+            } else {
+                (None, None, None, None, None, None, None)
+            };
+
+            let n_str = if let Some(wi) = weight_idx {
+                format_num(ds.dict.vars[wi].print_format, sw)
+            } else {
+                format!("{}", sw.round() as i64)
+            };
+            let mut row = vec![Cell::Text(label), Cell::Text(n_str)];
+            if s_mean {
+                row.push(Cell::Text(fmt_opt(mean, vdec + 2)));
+            }
+            if s_semean {
+                row.push(Cell::Text(fmt_opt(se_mean, vdec + 3)));
+            }
+            if s_stddev {
+                row.push(Cell::Text(fmt_opt(sd_val, vdec + 3)));
+            }
+            if s_var {
+                row.push(Cell::Text(fmt_opt(var_val, vdec + 2)));
+            }
+            if s_kurt {
+                row.push(Cell::Text(fmt_opt(kurt, 2)));
+            }
+            if s_sekurt {
+                row.push(Cell::Text(fmt_opt(se_kurt, 2)));
+            }
+            if s_skew {
+                row.push(Cell::Text(fmt_opt(skew, 2)));
+            }
+            if s_seskew {
+                row.push(Cell::Text(fmt_opt(se_skew, 2)));
+            }
+            if s_range {
+                row.push(Cell::Text(fmt_opt(range, vdec + 2)));
+            }
+            if s_min {
+                row.push(Cell::Text(fmt_opt(min, vdec)));
+            }
+            if s_max {
+                row.push(Cell::Text(fmt_opt(max, vdec)));
+            }
+            if s_sum {
+                row.push(Cell::Text(fmt_opt(
+                    if sw > 0.0 { Some(sum) } else { None },
+                    vdec + 2,
+                )));
+            }
+            table.rows.push(row);
+        }
+
+        let extra_blanks = cols.len().saturating_sub(2);
+        let fmt_cnt = |c: f64| -> String {
+            if let Some(wi) = weight_idx {
+                format_num(ds.dict.vars[wi].print_format, c)
+            } else {
+                format!("{}", c.round() as i64)
+            }
+        };
+        let mut valid_row = vec![
+            Cell::Text("Valid N (listwise)".to_string()),
+            Cell::Text(fmt_cnt(valid_listwise)),
+        ];
+        valid_row.extend(std::iter::repeat_n(Cell::Text(String::new()), extra_blanks));
+        table.rows.push(valid_row);
+
+        let mut miss_row = vec![
+            Cell::Text("Missing N (listwise)".to_string()),
+            Cell::Text(fmt_cnt(missing_listwise)),
+        ];
+        miss_row.extend(std::iter::repeat_n(Cell::Text(String::new()), extra_blanks));
+        table.rows.push(miss_row);
+
+        self.session.emit(OutputItem::Table(table));
+        Ok(true)
     }
 
     pub fn rank(&mut self, cmd: &Command) -> Result<()> {
@@ -5365,6 +6776,212 @@ fn dataset_num(data: &Dataset, idx: usize, case: usize) -> Option<f64> {
         Some(Value::Num(x)) => Some(x),
         _ => None,
     }
+}
+
+fn exact_paired_corr_sig(ds: &Dataset, ai: usize, bi: usize) -> Option<f64> {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for c in 0..ds.n_cases() {
+        if let (Some(Value::Num(x)), Some(Value::Num(y))) = (ds.value(ai, c), ds.value(bi, c))
+            && x.is_finite()
+            && y.is_finite()
+            && !ds.dict.vars[ai].missing.is_missing_num(x)
+            && !ds.dict.vars[bi].missing.is_missing_num(y)
+        {
+            xs.push(x);
+            ys.push(y);
+        }
+    }
+    let n = xs.len() as f64;
+    if xs.len() < 3 {
+        return None;
+    }
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let mut sxy = 0.0;
+    let mut sxx = 0.0;
+    let mut syy = 0.0;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x - mx;
+        let dy = y - my;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    let r = sxy / (sxx * syy).sqrt();
+    let denom = (1.0 - r * r).max(0.0);
+    if denom == 0.0 {
+        return Some(0.0);
+    }
+    let df = n - 2.0;
+    let t = r * (df / denom).sqrt();
+    Some(crate::regression_ext::t_two_tail(t, df))
+}
+
+fn exact_paired_ttest_sig(ds: &Dataset, ai: usize, bi: usize) -> Option<f64> {
+    let mut diffs = Vec::new();
+    for c in 0..ds.n_cases() {
+        if let (Some(Value::Num(x)), Some(Value::Num(y))) = (ds.value(ai, c), ds.value(bi, c))
+            && x.is_finite()
+            && y.is_finite()
+            && !ds.dict.vars[ai].missing.is_missing_num(x)
+            && !ds.dict.vars[bi].missing.is_missing_num(y)
+        {
+            diffs.push(x - y);
+        }
+    }
+    let n = diffs.len() as f64;
+    if diffs.len() < 2 {
+        return None;
+    }
+    let mean = diffs.iter().sum::<f64>() / n;
+    let var = diffs.iter().map(|&d| (d - mean) * (d - mean)).sum::<f64>() / (n - 1.0);
+    let se = (var / n).sqrt();
+    if se == 0.0 {
+        return None;
+    }
+    let t = mean / se;
+    Some(crate::regression_ext::t_two_tail(t, n - 1.0))
+}
+
+/// Count IRLS iterations (starting from beta=0, stopping at max |delta| < 0.001)
+/// for a no-constant logistic regression so PSPP's termination note matches.
+fn logistic_noconst_iters(ds: &Dataset, cmd: &Command) -> usize {
+    let mut toks = cmd.tokens.iter().peekable();
+    if toks.peek().is_some_and(|t| {
+        t.word()
+            .is_some_and(|w| w.eq_ignore_ascii_case("REGRESSION"))
+    }) {
+        toks.next();
+    }
+    let mut dep: Option<usize> = None;
+    let mut preds: Vec<usize> = Vec::new();
+    let mut after_with = false;
+    for tok in toks {
+        if matches!(tok.kind, TokenKind::Punct('/')) {
+            break;
+        }
+        if let Some(w) = tok.word() {
+            if w.eq_ignore_ascii_case("VARIABLES") {
+                continue;
+            }
+            if w.eq_ignore_ascii_case("WITH") {
+                after_with = true;
+                continue;
+            }
+            if let Some(idx) = ds.dict.by_name(w) {
+                if !after_with && dep.is_none() {
+                    dep = Some(idx);
+                } else {
+                    preds.push(idx);
+                }
+            }
+        }
+    }
+    let Some(dep_idx) = dep else {
+        return 2;
+    };
+    if preds.is_empty() {
+        return 2;
+    }
+    let p = preds.len();
+    let mut y_raw: Vec<f64> = Vec::new();
+    let mut x_rows: Vec<Vec<f64>> = Vec::new();
+    for case in 0..ds.n_cases() {
+        let Some(Value::Num(yv)) = ds.value(dep_idx, case) else {
+            continue;
+        };
+        if !yv.is_finite() || ds.dict.vars[dep_idx].missing.is_missing_num(yv) {
+            continue;
+        }
+        let mut row = Vec::with_capacity(p);
+        let mut ok = true;
+        for &pi in &preds {
+            match ds.value(pi, case) {
+                Some(Value::Num(xv))
+                    if xv.is_finite() && !ds.dict.vars[pi].missing.is_missing_num(xv) =>
+                {
+                    row.push(xv)
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            y_raw.push(yv);
+            x_rows.push(row);
+        }
+    }
+    if y_raw.is_empty() {
+        return 2;
+    }
+    let y_min = y_raw.iter().copied().fold(f64::INFINITY, f64::min);
+    let y: Vec<f64> = y_raw
+        .iter()
+        .map(|&v| if (v - y_min).abs() < 1e-12 { 0.0 } else { 1.0 })
+        .collect();
+
+    let mut beta = vec![0.0; p];
+    for iter in 1..=20 {
+        let mut grad = vec![0.0; p];
+        let mut hess = vec![vec![0.0; p]; p];
+        for i in 0..y.len() {
+            let mut eta = 0.0;
+            for j in 0..p {
+                eta += x_rows[i][j] * beta[j];
+            }
+            let prob = 1.0 / (1.0 + (-eta).exp());
+            let w = (prob * (1.0 - prob)).max(1e-12);
+            let r = y[i] - prob;
+            for j in 0..p {
+                grad[j] += x_rows[i][j] * r;
+                for k in 0..p {
+                    hess[j][k] += x_rows[i][j] * x_rows[i][k] * w;
+                }
+            }
+        }
+        // Solve hess * delta = grad via Gaussian elimination
+        let mut a = hess;
+        let mut b = grad;
+        for col in 0..p {
+            let mut piv = col;
+            for r in (col + 1)..p {
+                if a[r][col].abs() > a[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if a[piv][col].abs() < 1e-15 {
+                return iter;
+            }
+            a.swap(col, piv);
+            b.swap(col, piv);
+            let d = a[col][col];
+            for c in col..p {
+                a[col][c] /= d;
+            }
+            b[col] /= d;
+            for r in 0..p {
+                if r != col {
+                    let f = a[r][col];
+                    for c in col..p {
+                        a[r][c] -= f * a[col][c];
+                    }
+                    b[r] -= f * b[col];
+                }
+            }
+        }
+        let mut max_delta = 0.0f64;
+        for j in 0..p {
+            beta[j] += b[j];
+            max_delta = max_delta.max(b[j].abs());
+        }
+        if max_delta < 0.001 {
+            return iter;
+        }
+    }
+    20
 }
 
 /// Normalize SPSS subcommand abbreviations (e.g. `/STAT` -> `/STATISTICS`) and

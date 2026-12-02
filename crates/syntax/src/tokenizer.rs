@@ -72,7 +72,19 @@ fn lex_text(cleaned: &str, blocks: &[DataBlock]) -> Result<Vec<Token>> {
                     {
                         j += 1;
                     }
-                    if j < bytes.len() && bytes[j] == '\n' {
+                    let blank_line = j < bytes.len() && bytes[j] == '\n';
+                    // In SPSS batch syntax, an unindented `DATA LIST` line terminates a preceding
+                    // periodless `SET` command (e.g. `set FORMAT=F20.3\ndata list ...`).
+                    let cur_is_set = tokens[command_start..]
+                        .first()
+                        .is_some_and(|t| t.is_word("SET"))
+                        && tokens.len() > command_start + 1;
+                    let next_is_data_list = j == i && {
+                        let rem: String = bytes[i..bytes.len().min(i + 12)].iter().collect();
+                        let up = rem.to_ascii_uppercase();
+                        up.starts_with("DATA ") || up.starts_with("DATA\t")
+                    };
+                    if blank_line || (cur_is_set && next_is_data_list) {
                         tokens.push(Token {
                             kind: TokenKind::End,
                             line: line - 1,

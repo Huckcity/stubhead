@@ -17,7 +17,10 @@ use stubhead_core::{
 };
 
 pub mod commands;
+pub mod crosstabs_ext;
+pub mod examine_ext;
 pub mod expr;
+pub mod factor_matrix;
 pub mod format;
 pub mod impls;
 pub mod matrix;
@@ -25,6 +28,7 @@ pub mod matrix_lang;
 pub mod mrsets;
 pub mod npar;
 pub mod quick_cluster;
+pub mod regression_ext;
 pub mod spreadsheet;
 pub mod tokenizer;
 
@@ -355,6 +359,8 @@ pub struct Runtime<'a> {
     pub source_name: String,
     pub source_lines: Vec<String>,
     pub pending_warnings: Vec<String>,
+    /// Override decimal places for `Sig.` columns set by `OUTPUT MODIFY /TABLECELLS SELECT=[SIGNIFICANCE] FORMAT=...`.
+    pub output_sig_decimals: Option<usize>,
 }
 
 impl<'a> Runtime<'a> {
@@ -404,6 +410,7 @@ impl<'a> Runtime<'a> {
             source_name: String::new(),
             source_lines: Vec::new(),
             pending_warnings: Vec::new(),
+            output_sig_decimals: None,
         }
     }
 

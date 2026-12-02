@@ -1,4 +1,5 @@
-import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { chmod, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createHmac, createPrivateKey, randomUUID, sign as signBytes, timingSafeEqual } from "node:crypto";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -6,27 +7,35 @@ import { homedir, tmpdir } from "node:os";
 const SITE_DIR = import.meta.dir;
 const PUBLIC_DIR = resolve(SITE_DIR, "public");
 const DEMO_PATH = resolve(SITE_DIR, "demo", "demo.sav");
-const STUBHEAD = resolve(SITE_DIR, "..", "target", "release", "stubhead");
+const STUBHEAD = Bun.env.STUBHEAD_BIN || resolve(SITE_DIR, "..", "target", "release", "stubhead");
 const STRIPE_CLI = Bun.env.STRIPE_CLI_PATH || join(homedir(), ".local", "bin", "stripe");
-const LICENCE_STORE_PATH = join(homedir(), ".local", "share", "stubhead", "issued-licences.json");
+const DATA_DIR = Bun.env.STUBHEAD_DATA_DIR || join(homedir(), ".local", "share", "stubhead");
+const DB_PATH = Bun.env.STUBHEAD_DB_PATH || join(DATA_DIR, "stubhead.db");
+const LEGACY_LICENCE_STORE_PATH = join(DATA_DIR, "issued-licences.json");
+const DATASETS_ROOT = Bun.env.STUBHEAD_DATA_DIR ? join(DATA_DIR, "datasets") : tmpdir();
+
 const DATASET_TTL_MS = 60 * 60 * 1000;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_MULTIPART_OVERHEAD_BYTES = 1024 * 1024;
 const MAX_SYNTAX_BYTES = 512 * 1024;
+const MAX_JSON_BODY_BYTES = MAX_SYNTAX_BYTES + 64 * 1024;
 const MAX_CHILD_STDOUT_BYTES = 20 * 1024 * 1024;
 const MAX_CHILD_STDERR_BYTES = 1024 * 1024;
 const MAX_CONCURRENT_CHILDREN = 4;
+const MAX_PROJECTS_PER_OWNER = 100;
 const RATE_WINDOW_MS = 60_000;
 const MAX_WEBHOOK_BYTES = 5 * 1024 * 1024;
+
 const datasets = new Map<string, DatasetRecord>();
 const rateBuckets = new Map<string, { startedAt: number; count: number }>();
-const issuedLicences = new Map<string, StoredLicence>();
 const licenceIssuance = new Map<string, Promise<StoredLicence>>();
-const processedStripeEvents = new Set<string>();
 const stripeEventTasks = new Map<string, Promise<string>>();
 let activeCliProcesses = 0;
 
 type Tier = "pro" | "team" | "site";
+type LicenceStatus = "active" | "revoked";
+type OutputFormat = "csv" | "html" | "both";
+
 type Variable = {
   index: number;
   name: string;
@@ -37,7 +46,9 @@ type Variable = {
   measure: string;
   value_labels: Array<{ value: number | string; label: string }> | null;
 };
+
 type SavValue = number | string | null;
+
 type DatasetSummary = {
   filename: string;
   file_label: string;
@@ -45,6 +56,7 @@ type DatasetSummary = {
   variables: Variable[];
   preview: { columns: string[]; rows: SavValue[][] };
 };
+
 type DatasetRecord = {
   id: string;
   directory: string;
@@ -53,6 +65,7 @@ type DatasetRecord = {
   isDemo: boolean;
   summary: DatasetSummary;
 };
+
 type StoredLicence = {
   sessionId: string;
   email: string;
@@ -61,12 +74,56 @@ type StoredLicence = {
   expiresAt: number;
   subscriptionId?: string;
   customerId?: string;
+  seatsLimit: number;
+  status: LicenceStatus;
+  revokedAt?: number;
+  revokeReason?: string;
+  createdAt: number;
+  updatedAt: number;
 };
+
+type TeamSeatRecord = {
+  id: string;
+  parentSessionId: string;
+  seatEmail: string;
+  key: string;
+  expiresAt: number;
+  status: LicenceStatus;
+  createdAt: number;
+  revokedAt: number | null;
+};
+
+type ProjectRecord = {
+  id: string;
+  ownerEmail: string;
+  name: string;
+  syntax: string;
+  datasetFilename: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+type BatchJobRecord = {
+  id: string;
+  ownerEmail: string;
+  status: string;
+  datasetFilename: string;
+  syntax: string;
+  format: string;
+  outputCsv: string | null;
+  outputHtml: string | null;
+  exitCode: number | null;
+  stderr: string | null;
+  createdAt: number;
+  completedAt: number | null;
+};
+
 type LicenceIssueOptions = {
   subscriptionId?: string;
   customerId?: string;
   renew?: boolean;
 };
+
 type LicencePayload = {
   email: string;
   exp: number;
@@ -78,7 +135,26 @@ type LicencePayload = {
   v: 1;
 };
 
-const plans: Record<Tier, { priceId: string; paymentLinkId: string; paymentLink: string; name: string; price: string; seats: number; seatLabel: string }> = {
+type VerifiedLicenceClaims = {
+  key: string;
+  email: string;
+  tier: Tier;
+  seats: number;
+  expiresAt: number;
+  order: string;
+  isSeat: boolean;
+  parentSessionId?: string;
+  seatId?: string;
+};
+
+type AuthResult =
+  | { ok: true; claims: VerifiedLicenceClaims }
+  | { ok: false; status: number; code: string; error: string; revoked?: boolean };
+
+const plans: Record<
+  Tier,
+  { priceId: string; paymentLinkId: string; paymentLink: string; name: string; price: string; seats: number; seatLabel: string }
+> = {
   pro: {
     priceId: Bun.env.STUBHEAD_PRICE_PRO || "price_1Uhzr4RCupACf0ZEfIdxmOML",
     paymentLinkId: Bun.env.STUBHEAD_PAYMENT_LINK_ID_PRO || "plink_1UhzrIRCupACf0ZE6IHVx6Ak",
@@ -108,13 +184,571 @@ const plans: Record<Tier, { priceId: string; paymentLinkId: string; paymentLink:
   },
 };
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isTier(value: unknown): value is Tier {
+  return value === "pro" || value === "team" || value === "site";
+}
+
+function isValidEmail(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return Response.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
+    },
+  });
+}
+
+function cookieSecurityAttr(request: Request): string {
+  const forwardedProto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  return forwardedProto === "https" || new URL(request.url).protocol === "https:" ? "; Secure" : "";
+}
+
+function buildLicenceCookie(key: string, expiresAt: number, request: Request): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const maxAge = expiresAt === 0 ? 366 * 24 * 60 * 60 : Math.max(0, expiresAt - nowSec);
+  return `sh_licence=${encodeURIComponent(key)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSecurityAttr(request)}`;
+}
+
+function clearLicenceCookie(request: Request): string {
+  return `sh_licence=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${cookieSecurityAttr(request)}`;
+}
+
+// ── SQLite Durable Store ─────────────────────────────────────────────────────
+
+type LicenceRow = {
+  session_id: string;
+  email: string;
+  tier: string;
+  key: string;
+  expires_at: number;
+  subscription_id: string | null;
+  customer_id: string | null;
+  seats_limit: number;
+  status: string;
+  revoked_at: number | null;
+  revoke_reason: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type TeamSeatRow = {
+  id: string;
+  parent_session_id: string;
+  seat_email: string;
+  key: string;
+  expires_at: number;
+  status: string;
+  created_at: number;
+  revoked_at: number | null;
+};
+
+type DatasetRow = {
+  id: string;
+  directory: string;
+  filename: string;
+  expires_at: number;
+  is_demo: number;
+  summary_json: string;
+};
+
+type ProjectRow = {
+  id: string;
+  owner_email: string;
+  name: string;
+  syntax: string;
+  dataset_filename: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type BatchJobRow = {
+  id: string;
+  owner_email: string;
+  status: string;
+  dataset_filename: string;
+  syntax: string;
+  format: string;
+  output_csv: string | null;
+  output_html: string | null;
+  exit_code: number | null;
+  stderr: string | null;
+  created_at: number;
+  completed_at: number | null;
+};
+
+function mapLicenceRow(row: LicenceRow): StoredLicence {
+  return {
+    sessionId: row.session_id,
+    email: row.email,
+    tier: isTier(row.tier) ? row.tier : "pro",
+    key: row.key,
+    expiresAt: row.expires_at,
+    ...(row.subscription_id ? { subscriptionId: row.subscription_id } : {}),
+    ...(row.customer_id ? { customerId: row.customer_id } : {}),
+    seatsLimit: row.seats_limit,
+    status: row.status === "revoked" ? "revoked" : "active",
+    ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
+    ...(row.revoke_reason ? { revokeReason: row.revoke_reason } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapSeatRow(row: TeamSeatRow): TeamSeatRecord {
+  return {
+    id: row.id,
+    parentSessionId: row.parent_session_id,
+    seatEmail: row.seat_email,
+    key: row.key,
+    expiresAt: row.expires_at,
+    status: row.status === "revoked" ? "revoked" : "active",
+    createdAt: row.created_at,
+    revokedAt: row.revoked_at,
+  };
+}
+
+function mapProjectRow(row: ProjectRow): ProjectRecord {
+  return {
+    id: row.id,
+    ownerEmail: row.owner_email,
+    name: row.name,
+    syntax: row.syntax,
+    datasetFilename: row.dataset_filename,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapBatchJobRow(row: BatchJobRow): BatchJobRecord {
+  return {
+    id: row.id,
+    ownerEmail: row.owner_email,
+    status: row.status,
+    datasetFilename: row.dataset_filename,
+    syntax: row.syntax,
+    format: row.format,
+    outputCsv: row.output_csv,
+    outputHtml: row.output_html,
+    exitCode: row.exit_code,
+    stderr: row.stderr,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+}
+
+let db!: Database;
+
+async function initDatabase(): Promise<void> {
+  const dbDir = dirname(DB_PATH);
+  await mkdir(dbDir, { recursive: true, mode: 0o700 });
+  await chmod(dbDir, 0o700);
+  if (Bun.env.STUBHEAD_DATA_DIR) {
+    await mkdir(DATASETS_ROOT, { recursive: true, mode: 0o700 });
+    await chmod(DATASETS_ROOT, 0o700);
+  }
+
+  db = new Database(DB_PATH, { create: true });
+  await chmod(DB_PATH, 0o600).catch(() => {});
+
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS licences (
+      session_id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      tier TEXT NOT NULL,
+      key TEXT NOT NULL UNIQUE,
+      expires_at INTEGER NOT NULL,
+      subscription_id TEXT,
+      customer_id TEXT,
+      seats_limit INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      revoked_at INTEGER,
+      revoke_reason TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_licences_key ON licences(key);
+    CREATE INDEX IF NOT EXISTS idx_licences_sub ON licences(subscription_id);
+    CREATE INDEX IF NOT EXISTS idx_licences_cust ON licences(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_licences_email ON licences(email);
+
+    CREATE TABLE IF NOT EXISTS team_seats (
+      id TEXT PRIMARY KEY,
+      parent_session_id TEXT NOT NULL,
+      seat_email TEXT NOT NULL,
+      key TEXT NOT NULL UNIQUE,
+      expires_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_seats_parent ON team_seats(parent_session_id);
+    CREATE INDEX IF NOT EXISTS idx_team_seats_key ON team_seats(key);
+
+    CREATE TABLE IF NOT EXISTS processed_stripe_events (
+      event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      processed_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS datasets (
+      id TEXT PRIMARY KEY,
+      directory TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      is_demo INTEGER NOT NULL,
+      summary_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      owner_email TEXT NOT NULL,
+      name TEXT NOT NULL,
+      syntax TEXT NOT NULL,
+      dataset_filename TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_email);
+
+    CREATE TABLE IF NOT EXISTS batch_jobs (
+      id TEXT PRIMARY KEY,
+      owner_email TEXT NOT NULL,
+      status TEXT NOT NULL,
+      dataset_filename TEXT NOT NULL,
+      syntax TEXT NOT NULL,
+      format TEXT NOT NULL,
+      output_csv TEXT,
+      output_html TEXT,
+      exit_code INTEGER,
+      stderr TEXT,
+      created_at INTEGER NOT NULL,
+      completed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_batch_jobs_owner ON batch_jobs(owner_email);
+  `);
+
+  await migrateLegacyLicences();
+  await restorePersistedDatasets();
+}
+
+async function migrateLegacyLicences(): Promise<void> {
+  const countRow = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM licences").get();
+  if ((countRow?.count ?? 0) > 0) return;
+
+  const file = Bun.file(LEGACY_LICENCE_STORE_PATH);
+  if (!(await file.exists())) return;
+
+  let parsed: unknown;
+  try {
+    parsed = await file.json();
+  } catch {
+    throw new Error("Legacy issued-licences.json could not be parsed.");
+  }
+
+  let records: unknown[] = [];
+  let eventIds: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    records = parsed;
+  } else if (isObject(parsed) && Array.isArray(parsed.licences)) {
+    records = parsed.licences;
+    if (Array.isArray(parsed.processedEventIds)) eventIds = parsed.processedEventIds;
+  } else {
+    throw new Error("Legacy issued licence store has an invalid shape.");
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const insertLicence = db.prepare(`
+    INSERT OR IGNORE INTO licences (
+      session_id, email, tier, key, expires_at, subscription_id, customer_id,
+      seats_limit, status, revoked_at, revoke_reason, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?)
+  `);
+  const insertEvent = db.prepare(`
+    INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, outcome, processed_at)
+    VALUES (?, 'legacy.import', 'imported', ?)
+  `);
+
+  const migrateTx = db.transaction(() => {
+    for (const value of records) {
+      if (
+        !isObject(value) ||
+        typeof value.sessionId !== "string" ||
+        typeof value.email !== "string" ||
+        !isTier(value.tier) ||
+        typeof value.key !== "string" ||
+        typeof value.expiresAt !== "number"
+      ) {
+        continue;
+      }
+      const subscriptionId = typeof value.subscriptionId === "string" ? value.subscriptionId : null;
+      const customerId = typeof value.customerId === "string" ? value.customerId : null;
+      insertLicence.run(
+        value.sessionId,
+        value.email,
+        value.tier,
+        value.key,
+        value.expiresAt,
+        subscriptionId,
+        customerId,
+        plans[value.tier].seats,
+        nowSec,
+        nowSec,
+      );
+    }
+    for (const eventId of eventIds) {
+      if (typeof eventId === "string") insertEvent.run(eventId, nowSec);
+    }
+  });
+  migrateTx();
+}
+
+async function restorePersistedDatasets(): Promise<void> {
+  const rows = db
+    .query<DatasetRow, []>("SELECT id, directory, filename, expires_at, is_demo, summary_json FROM datasets")
+    .all();
+  const now = Date.now();
+  const deleteStmt = db.prepare("DELETE FROM datasets WHERE id = ?");
+  for (const row of rows) {
+    const savFile = Bun.file(join(row.directory, "dataset.sav"));
+    if (row.expires_at <= now || !(await savFile.exists())) {
+      deleteStmt.run(row.id);
+      await rm(row.directory, { recursive: true, force: true }).catch(() => {});
+      continue;
+    }
+    try {
+      const summary = JSON.parse(row.summary_json) as DatasetSummary;
+      datasets.set(row.id, {
+        id: row.id,
+        directory: row.directory,
+        filename: row.filename,
+        expiresAt: row.expires_at,
+        isDemo: row.is_demo === 1,
+        summary,
+      });
+    } catch {
+      deleteStmt.run(row.id);
+    }
+  }
+}
+
+function saveDatasetRecord(record: DatasetRecord): void {
+  datasets.set(record.id, record);
+  db.prepare(
+    `INSERT OR REPLACE INTO datasets (id, directory, filename, expires_at, is_demo, summary_json)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(record.id, record.directory, record.filename, record.expiresAt, record.isDemo ? 1 : 0, JSON.stringify(record.summary));
+}
+
+async function removeDataset(id: string): Promise<void> {
+  const entry = datasets.get(id);
+  datasets.delete(id);
+  db.prepare("DELETE FROM datasets WHERE id = ?").run(id);
+  if (entry) {
+    await rm(entry.directory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function dbGetLicenceBySession(sessionId: string): StoredLicence | null {
+  const row = db.query<LicenceRow, [string]>("SELECT * FROM licences WHERE session_id = ?").get(sessionId);
+  return row ? mapLicenceRow(row) : null;
+}
+
+function dbGetLicenceByKey(key: string): StoredLicence | null {
+  const row = db.query<LicenceRow, [string]>("SELECT * FROM licences WHERE key = ?").get(key);
+  return row ? mapLicenceRow(row) : null;
+}
+
+function dbGetLicencesBySubscription(subscriptionId: string): StoredLicence[] {
+  return db
+    .query<LicenceRow, [string]>("SELECT * FROM licences WHERE subscription_id = ?")
+    .all(subscriptionId)
+    .map(mapLicenceRow);
+}
+
+function dbGetLicencesByCustomer(customerId: string): StoredLicence[] {
+  return db
+    .query<LicenceRow, [string]>("SELECT * FROM licences WHERE customer_id = ?")
+    .all(customerId)
+    .map(mapLicenceRow);
+}
+
+function dbGetLicencesByEmail(email: string): StoredLicence[] {
+  return db
+    .query<LicenceRow, [string]>("SELECT * FROM licences WHERE lower(email) = lower(?)")
+    .all(email)
+    .map(mapLicenceRow);
+}
+
+function dbUpsertLicence(record: StoredLicence): void {
+  db.prepare(`
+    INSERT INTO licences (
+      session_id, email, tier, key, expires_at, subscription_id, customer_id,
+      seats_limit, status, revoked_at, revoke_reason, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id) DO UPDATE SET
+      email = excluded.email,
+      tier = excluded.tier,
+      key = excluded.key,
+      expires_at = excluded.expires_at,
+      subscription_id = COALESCE(excluded.subscription_id, licences.subscription_id),
+      customer_id = COALESCE(excluded.customer_id, licences.customer_id),
+      seats_limit = excluded.seats_limit,
+      status = excluded.status,
+      revoked_at = excluded.revoked_at,
+      revoke_reason = excluded.revoke_reason,
+      updated_at = excluded.updated_at
+  `).run(
+    record.sessionId,
+    record.email,
+    record.tier,
+    record.key,
+    record.expiresAt,
+    record.subscriptionId ?? null,
+    record.customerId ?? null,
+    record.seatsLimit,
+    record.status,
+    record.revokedAt ?? null,
+    record.revokeReason ?? null,
+    record.createdAt,
+    record.updatedAt,
+  );
+}
+
+function dbRevokeLicencesAndSeats(sessionIds: string[], reason: string): number {
+  if (!sessionIds.length) return 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const revokeLicence = db.prepare(`
+    UPDATE licences
+    SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?), revoke_reason = ?, updated_at = ?
+    WHERE session_id = ?
+  `);
+  const revokeSeats = db.prepare(`
+    UPDATE team_seats
+    SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+    WHERE parent_session_id = ? AND status = 'active'
+  `);
+  let revokedCount = 0;
+  const tx = db.transaction(() => {
+    for (const sid of sessionIds) {
+      const res = revokeLicence.run(nowSec, reason, nowSec, sid);
+      if (res.changes > 0) revokedCount += 1;
+      revokeSeats.run(nowSec, sid);
+    }
+  });
+  tx();
+  return revokedCount;
+}
+
+function dbHasProcessedStripeEvent(eventId: string): boolean {
+  const row = db
+    .query<{ event_id: string }, [string]>("SELECT event_id FROM processed_stripe_events WHERE event_id = ?")
+    .get(eventId);
+  return row !== null;
+}
+
+function dbRecordProcessedStripeEvent(eventId: string, eventType: string, outcome: string): void {
+  const nowSec = Math.floor(Date.now() / 1000);
+  db.prepare(
+    `INSERT OR IGNORE INTO processed_stripe_events (event_id, event_type, outcome, processed_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(eventId, eventType, outcome, nowSec);
+}
+
+function dbGetSeatByKey(key: string): TeamSeatRecord | null {
+  const row = db.query<TeamSeatRow, [string]>("SELECT * FROM team_seats WHERE key = ?").get(key);
+  return row ? mapSeatRow(row) : null;
+}
+
+function dbGetSeatById(id: string): TeamSeatRecord | null {
+  const row = db.query<TeamSeatRow, [string]>("SELECT * FROM team_seats WHERE id = ?").get(id);
+  return row ? mapSeatRow(row) : null;
+}
+
+function dbListSeatsForParent(parentSessionId: string): TeamSeatRecord[] {
+  return db
+    .query<TeamSeatRow, [string]>("SELECT * FROM team_seats WHERE parent_session_id = ? ORDER BY created_at DESC")
+    .all(parentSessionId)
+    .map(mapSeatRow);
+}
+
+function dbCountActiveSeats(parentSessionId: string): number {
+  const row = db
+    .query<{ count: number }, [string]>(
+      "SELECT COUNT(*) AS count FROM team_seats WHERE parent_session_id = ? AND status = 'active'",
+    )
+    .get(parentSessionId);
+  return row?.count ?? 0;
+}
+
+function dbInsertTeamSeat(seat: TeamSeatRecord): void {
+  db.prepare(`
+    INSERT INTO team_seats (id, parent_session_id, seat_email, key, expires_at, status, created_at, revoked_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    seat.id,
+    seat.parentSessionId,
+    seat.seatEmail,
+    seat.key,
+    seat.expiresAt,
+    seat.status,
+    seat.createdAt,
+    seat.revokedAt,
+  );
+}
+
+function dbRevokeTeamSeat(id: string, parentSessionId: string): number | null {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = db
+    .prepare(
+      `UPDATE team_seats SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+       WHERE id = ? AND parent_session_id = ?`,
+    )
+    .run(nowSec, id, parentSessionId);
+  return res.changes > 0 ? nowSec : null;
+}
+
+// ── Plan Validation & Rate Limiting ──────────────────────────────────────────
+
+function checkoutTierForPrice(priceId: string): Tier | null {
+  for (const tier of ["pro", "team", "site"] as const) {
+    if (plans[tier].priceId === priceId) return tier;
+  }
+  return null;
+}
+
+function tierForPaymentLink(paymentLinkId: string): Tier | null {
+  for (const tier of ["pro", "team", "site"] as const) {
+    if (plans[tier].paymentLinkId === paymentLinkId) return tier;
+  }
+  return null;
+}
+
 function validatePlanConfiguration(): void {
   const deployed = Boolean(Bun.env.FLY_APP_NAME) || Bun.env.NODE_ENV === "production";
   const priceIds = new Set<string>();
   const paymentLinkIds = new Set<string>();
   for (const tier of ["pro", "team", "site"] as const) {
     const suffix = tier.toUpperCase();
-    const envValues = [Bun.env[`STUBHEAD_PRICE_${suffix}`], Bun.env[`STUBHEAD_PAYMENT_LINK_ID_${suffix}`], Bun.env[`STUBHEAD_PAYMENT_LINK_${suffix}`]];
+    const envValues = [
+      Bun.env[`STUBHEAD_PRICE_${suffix}`],
+      Bun.env[`STUBHEAD_PAYMENT_LINK_ID_${suffix}`],
+      Bun.env[`STUBHEAD_PAYMENT_LINK_${suffix}`],
+    ];
     if ((deployed || envValues.some(Boolean)) && envValues.some((value) => !value)) {
       throw new Error(`Stripe ${tier} plan needs matching price, payment-link id, and payment-link URL environment values.`);
     }
@@ -123,25 +757,24 @@ function validatePlanConfiguration(): void {
       throw new Error(`Stripe ${tier} plan has an invalid price or payment-link id.`);
     }
     const link = new URL(plan.paymentLink);
-    if (link.protocol !== "https:" || link.hostname !== "buy.stripe.com") throw new Error(`Stripe ${tier} plan must use a fixed buy.stripe.com link.`);
-    if (priceIds.has(plan.priceId) || paymentLinkIds.has(plan.paymentLinkId)) throw new Error("Stripe plan ids must map to exactly one tier.");
+    if (link.protocol !== "https:" || link.hostname !== "buy.stripe.com") {
+      throw new Error(`Stripe ${tier} plan must use a fixed buy.stripe.com link.`);
+    }
+    if (priceIds.has(plan.priceId) || paymentLinkIds.has(plan.paymentLinkId)) {
+      throw new Error("Stripe plan ids must map to exactly one tier.");
+    }
     priceIds.add(plan.priceId);
     paymentLinkIds.add(plan.paymentLinkId);
     if (checkoutTierForPrice(plan.priceId) !== tier || tierForPaymentLink(plan.paymentLinkId) !== tier) {
       throw new Error(`Stripe ${tier} plan has no unique price-to-link mapping.`);
     }
   }
-  if (deployed && (!Bun.env.STUBHEAD_STRIPE_WEBHOOK_SECRET || (!Bun.env.STUBHEAD_SIGNING_KEY_PEM && !Bun.env.STUBHEAD_SIGNING_KEY_PATH))) {
+  if (
+    deployed &&
+    (!Bun.env.STUBHEAD_STRIPE_WEBHOOK_SECRET || (!Bun.env.STUBHEAD_SIGNING_KEY_PEM && !Bun.env.STUBHEAD_SIGNING_KEY_PATH))
+  ) {
     throw new Error("Fly requires the Stripe webhook secret and a licence signing key.");
   }
-}
-
-function isObject(value: unknown): value is object {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 function rateAllowed(ip: string, route: string, limit: number): boolean {
@@ -156,6 +789,8 @@ function rateAllowed(ip: string, route: string, limit: number): boolean {
   current.count += 1;
   return true;
 }
+
+// ── Stream & Process Helpers ─────────────────────────────────────────────────
 
 async function readBodyCapped(stream: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
   if (!stream) return new Uint8Array();
@@ -181,6 +816,21 @@ async function readBodyCapped(stream: ReadableStream<Uint8Array> | null, maxByte
   return body;
 }
 
+async function readJsonCapped(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > maxBytes) return { ok: false, response: json({ error: "Request body is too large." }, 413) };
+  const rawBody = await readBodyCapped(request.body, maxBytes);
+  if (!rawBody) return { ok: false, response: json({ error: "Request body is too large." }, 413) };
+  try {
+    return { ok: true, data: JSON.parse(new TextDecoder().decode(rawBody)) };
+  } catch {
+    return { ok: false, response: json({ error: "Request body must be valid JSON." }, 400) };
+  }
+}
+
 async function readStreamCapped(stream: ReadableStream<Uint8Array>, maxBytes: number, kill: () => void): Promise<string> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
@@ -203,13 +853,6 @@ async function readStreamCapped(stream: ReadableStream<Uint8Array>, maxBytes: nu
     offset += chunk.byteLength;
   }
   return new TextDecoder().decode(output);
-}
-
-async function removeDataset(id: string): Promise<void> {
-  const entry = datasets.get(id);
-  if (!entry) return;
-  datasets.delete(id);
-  await rm(entry.directory, { recursive: true, force: true }).catch(() => {});
 }
 
 async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
@@ -244,10 +887,22 @@ async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
   }
 }
 
+const HOSTED_FORBIDDEN_VERBS = new Set(["HOST", "INCLUDE", "INSERT", "FILE", "HANDLE", "GET", "SAVE", "XSAVE", "ERASE"]);
+
+function detectForbiddenHostedVerb(source: string): string | null {
+  const upper = source.toUpperCase();
+  for (const word of upper.split(/[^A-Z0-9_@]+/)) {
+    if (word && HOSTED_FORBIDDEN_VERBS.has(word)) return word;
+  }
+  return null;
+}
+
+// ── Dataset Inspection ───────────────────────────────────────────────────────
+
 function readVariable(value: unknown, fallbackIndex: number): Variable | null {
-  if (!isObject(value) || !("name" in value) || typeof value.name !== "string") return null;
+  if (!isObject(value) || typeof value.name !== "string") return null;
   let valueLabels: Variable["value_labels"] = null;
-  if ("value_labels" in value && Array.isArray(value.value_labels)) {
+  if (Array.isArray(value.value_labels)) {
     const entries: unknown[] = value.value_labels;
     valueLabels = entries.flatMap((entry) => {
       if (!isObject(entry) || !("value" in entry) || !("label" in entry)) return [];
@@ -256,22 +911,22 @@ function readVariable(value: unknown, fallbackIndex: number): Variable | null {
     });
   }
   return {
-    index: "index" in value && typeof value.index === "number" ? value.index : fallbackIndex,
+    index: typeof value.index === "number" ? value.index : fallbackIndex,
     name: value.name,
-    type: "type" in value && typeof value.type === "string" ? value.type : "unknown",
-    ...( "width" in value && typeof value.width === "number" ? { width: value.width } : {}),
-    label: "label" in value && typeof value.label === "string" ? value.label : "",
-    format: "format" in value && typeof value.format === "string" ? value.format : "",
-    measure: "measure" in value && typeof value.measure === "string" ? value.measure : "unknown",
+    type: typeof value.type === "string" ? value.type : "unknown",
+    ...(typeof value.width === "number" ? { width: value.width } : {}),
+    label: typeof value.label === "string" ? value.label : "",
+    format: typeof value.format === "string" ? value.format : "",
+    measure: typeof value.measure === "string" ? value.measure : "unknown",
     value_labels: valueLabels,
   };
 }
 
 function readSavDump(value: unknown): { nCases: number; variables: Variable[]; data: object; fileLabel: string } {
-  if (!isObject(value) || !("n_cases" in value) || typeof value.n_cases !== "number" || !Number.isSafeInteger(value.n_cases) || value.n_cases < 0) {
+  if (!isObject(value) || typeof value.n_cases !== "number" || !Number.isSafeInteger(value.n_cases) || value.n_cases < 0) {
     throw new Error("Stubhead returned an unreadable dataset description.");
   }
-  if (!("variables" in value) || !Array.isArray(value.variables) || !("data" in value) || !isObject(value.data)) {
+  if (!Array.isArray(value.variables) || !isObject(value.data)) {
     throw new Error("Stubhead returned an unreadable dataset description.");
   }
   const rawVariables: unknown[] = value.variables;
@@ -283,8 +938,15 @@ function readSavDump(value: unknown): { nCases: number; variables: Variable[]; d
     nCases: value.n_cases,
     variables,
     data: value.data,
-    fileLabel: "file_label" in value && typeof value.file_label === "string" ? value.file_label : "",
+    fileLabel: typeof value.file_label === "string" ? value.file_label : "",
   };
+}
+
+async function createDatasetTempDir(): Promise<string> {
+  await mkdir(DATASETS_ROOT, { recursive: true, mode: 0o700 });
+  const directory = await mkdtemp(join(DATASETS_ROOT, "stubhead-"));
+  await chmod(directory, 0o700);
+  return directory;
 }
 
 async function inspectPath(directory: string, datasetPath: string, filename: string, isDemo: boolean): Promise<DatasetRecord> {
@@ -323,6 +985,22 @@ async function inspectPath(directory: string, datasetPath: string, filename: str
   };
 }
 
+function validateUploadedFile(upload: unknown): { ok: true; file: File } | { ok: false; response: Response } {
+  if (!(upload instanceof File)) {
+    return { ok: false, response: json({ error: "Choose a .sav or .zsav file to inspect." }, 400) };
+  }
+  if (!upload.name || upload.name.includes("/") || upload.name.includes("\\") || upload.name === "." || upload.name === "..") {
+    return { ok: false, response: json({ error: "File paths are not accepted. Choose a file from your device." }, 400) };
+  }
+  const extension = extname(upload.name).toLowerCase();
+  if (extension !== ".sav" && extension !== ".zsav") {
+    return { ok: false, response: json({ error: "Only .sav and .zsav files are supported." }, 415) };
+  }
+  if (upload.size < 1) return { ok: false, response: json({ error: "This file is empty." }, 400) };
+  if (upload.size > MAX_UPLOAD_BYTES) return { ok: false, response: json({ error: "Upload exceeds the 100 MB limit." }, 413) };
+  return { ok: true, file: upload };
+}
+
 async function inspectUpload(request: Request): Promise<Response> {
   const contentType = request.headers.get("content-type") || "";
   const contentLength = Number(request.headers.get("content-length") || 0);
@@ -339,23 +1017,16 @@ async function inspectUpload(request: Request): Promise<Response> {
   } catch {
     return json({ error: "Choose a valid .sav or .zsav file to inspect." }, 400);
   }
-  const upload = form.get("file");
-  if (!(upload instanceof File)) return json({ error: "Choose a .sav or .zsav file to inspect." }, 400);
-  if (!upload.name || upload.name.includes("/") || upload.name.includes("\\") || upload.name === "." || upload.name === "..") {
-    return json({ error: "File paths are not accepted. Choose a file from your device." }, 400);
-  }
-  const extension = extname(upload.name).toLowerCase();
-  if (extension !== ".sav" && extension !== ".zsav") return json({ error: "Only .sav and .zsav files are supported." }, 415);
-  if (upload.size < 1) return json({ error: "This file is empty." }, 400);
-  if (upload.size > MAX_UPLOAD_BYTES) return json({ error: "Upload exceeds the 100 MB limit." }, 413);
+  const checked = validateUploadedFile(form.get("file"));
+  if (!checked.ok) return checked.response;
+  const upload = checked.file;
 
-  const directory = await mkdtemp(join(tmpdir(), "stubhead-"));
-  await chmod(directory, 0o700);
+  const directory = await createDatasetTempDir();
   const datasetPath = join(directory, "dataset.sav");
   try {
     await Bun.write(datasetPath, upload);
     const record = await inspectPath(directory, datasetPath, upload.name, false);
-    datasets.set(record.id, record);
+    saveDatasetRecord(record);
     return json({ datasetId: record.id, ...record.summary });
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
@@ -368,13 +1039,12 @@ async function inspectUpload(request: Request): Promise<Response> {
 }
 
 async function loadDemo(): Promise<Response> {
-  const directory = await mkdtemp(join(tmpdir(), "stubhead-"));
-  await chmod(directory, 0o700);
+  const directory = await createDatasetTempDir();
   const datasetPath = join(directory, "dataset.sav");
   try {
     await copyFile(DEMO_PATH, datasetPath);
     const record = await inspectPath(directory, datasetPath, "stubhead-survey-demo.sav", true);
-    datasets.set(record.id, record);
+    saveDatasetRecord(record);
     return json({ datasetId: record.id, ...record.summary });
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
@@ -386,6 +1056,7 @@ async function loadDemo(): Promise<Response> {
   }
 }
 
+// ── Licence Signing, Verification & Auth ─────────────────────────────────────
 
 function readCookie(request: Request, name: string): string | null {
   for (const part of (request.headers.get("cookie") || "").split(";")) {
@@ -400,31 +1071,308 @@ function readCookie(request: Request, name: string): string | null {
   return null;
 }
 
-async function verifyLicence(key: string): Promise<boolean> {
-  if (key.length > 10_000) return false;
-  const result = await runStubhead(["licence", "verify", key], SITE_DIR, 15_000);
-  return result.exitCode === 0;
+function extractLicenceKey(request: Request): string | null {
+  const auth = request.headers.get("authorization");
+  if (auth && /^bearer\s+/i.test(auth)) {
+    const token = auth.replace(/^bearer\s+/i, "").trim();
+    if (token) return token;
+  }
+  return readCookie(request, "sh_licence");
+}
+
+function parseVerifiedLicencePayload(key: string): LicencePayload | null {
+  const parts = key.trim().split(".");
+  if (parts.length !== 3 || parts[0] !== "SBH1") return null;
+  try {
+    const raw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObject(parsed)) return null;
+    if (
+      parsed.v !== 1 ||
+      parsed.product !== "stubhead" ||
+      !isTier(parsed.tier) ||
+      typeof parsed.email !== "string" ||
+      typeof parsed.seats !== "number" ||
+      typeof parsed.iat !== "number" ||
+      typeof parsed.exp !== "number"
+    ) {
+      return null;
+    }
+    const order = typeof parsed.order === "string" ? parsed.order : "";
+    return {
+      v: 1,
+      product: "stubhead",
+      tier: parsed.tier,
+      email: parsed.email,
+      seats: parsed.seats,
+      iat: parsed.iat,
+      exp: parsed.exp,
+      order,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseSeatOrder(order: string): { parentSessionId: string; seatId: string } | null {
+  if (!order.startsWith("seat:")) return null;
+  const rest = order.slice("seat:".length);
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon <= 0 || lastColon >= rest.length - 1) return null;
+  return {
+    parentSessionId: rest.slice(0, lastColon),
+    seatId: rest.slice(lastColon + 1),
+  };
+}
+
+async function verifyLicenceDetails(
+  key: string,
+): Promise<{ valid: true; claims: VerifiedLicenceClaims } | { valid: false; revoked?: boolean }> {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length > 10_000) return { valid: false };
+  const result = await runStubhead(["licence", "verify", trimmed], SITE_DIR, 15_000);
+  if (result.exitCode !== 0) return { valid: false };
+
+  const payload = parseVerifiedLicencePayload(trimmed);
+  if (!payload) return { valid: false };
+
+  // Check revocation state in SQLite (both by exact key and by order / seat hierarchy)
+  const dbLicenceByKey = dbGetLicenceByKey(trimmed);
+  if (dbLicenceByKey && dbLicenceByKey.status !== "active") {
+    return { valid: false, revoked: true };
+  }
+
+  const dbSeatByKey = dbGetSeatByKey(trimmed);
+  if (dbSeatByKey) {
+    if (dbSeatByKey.status !== "active") return { valid: false, revoked: true };
+    const parent = dbGetLicenceBySession(dbSeatByKey.parentSessionId);
+    if (parent && parent.status !== "active") return { valid: false, revoked: true };
+  }
+
+  const seatOrder = parseSeatOrder(payload.order);
+  if (seatOrder) {
+    const dbSeatById = dbGetSeatById(seatOrder.seatId);
+    if (dbSeatById && dbSeatById.status !== "active") return { valid: false, revoked: true };
+    const parent = dbGetLicenceBySession(seatOrder.parentSessionId);
+    if (parent && parent.status !== "active") return { valid: false, revoked: true };
+  } else if (payload.order) {
+    const dbLicenceByOrder = dbGetLicenceBySession(payload.order);
+    if (dbLicenceByOrder && dbLicenceByOrder.status !== "active") {
+      return { valid: false, revoked: true };
+    }
+  }
+
+  const isSeat = Boolean(seatOrder || dbSeatByKey);
+  const claims: VerifiedLicenceClaims = {
+    key: trimmed,
+    email: payload.email,
+    tier: payload.tier,
+    seats: payload.seats,
+    expiresAt: payload.exp,
+    order: payload.order,
+    isSeat,
+    ...(seatOrder
+      ? { parentSessionId: seatOrder.parentSessionId, seatId: seatOrder.seatId }
+      : dbSeatByKey
+        ? { parentSessionId: dbSeatByKey.parentSessionId, seatId: dbSeatByKey.id }
+        : {}),
+  };
+  return { valid: true, claims };
+}
+
+async function authenticateRequest(request: Request, missingStatus = 401): Promise<AuthResult> {
+  const key = extractLicenceKey(request);
+  if (!key) {
+    return {
+      ok: false,
+      status: missingStatus,
+      code: "LICENCE_REQUIRED",
+      error: "A valid licence is required for this action.",
+    };
+  }
+  try {
+    const checked = await verifyLicenceDetails(key);
+    if (!checked.valid) {
+      if (checked.revoked) {
+        return {
+          ok: false,
+          status: 403,
+          code: "LICENCE_REVOKED",
+          error: "This licence key has been revoked.",
+          revoked: true,
+        };
+      }
+      return {
+        ok: false,
+        status: missingStatus,
+        code: "LICENCE_REQUIRED",
+        error: "A valid licence is required for this action.",
+      };
+    }
+    return { ok: true, claims: checked.claims };
+  } catch (error) {
+    if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
+      return { ok: false, status: 503, code: "AT_CAPACITY", error: "The workbench is at capacity. Try again shortly." };
+    }
+    return {
+      ok: false,
+      status: 503,
+      code: "VERIFICATION_UNAVAILABLE",
+      error: "Licence verification is temporarily unavailable.",
+    };
+  }
+}
+
+async function signAndVerifyLicence(payload: LicencePayload): Promise<string> {
+  const payloadJson = JSON.stringify(payload);
+  const keyPath = Bun.env.STUBHEAD_SIGNING_KEY_PATH || join(homedir(), ".config", "stubhead", "licence-signing.pem");
+  const privateKeyPem = Bun.env.STUBHEAD_SIGNING_KEY_PEM || (await Bun.file(keyPath).text());
+  const privateKey = createPrivateKey(privateKeyPem);
+  const signature = signBytes(null, Buffer.from(payloadJson, "utf8"), privateKey).toString("base64url");
+  const key = `SBH1.${Buffer.from(payloadJson, "utf8").toString("base64url")}.${signature}`;
+  const verified = await runStubhead(["licence", "verify", key], SITE_DIR, 15_000);
+  if (verified.exitCode !== 0) throw new Error("The issued key failed Stubhead verification.");
+  return key;
+}
+
+async function createLicence(sessionId: string, email: string, tier: Tier, options: LicenceIssueOptions = {}): Promise<StoredLicence> {
+  const existing = dbGetLicenceBySession(sessionId);
+  if (existing && !options.renew) {
+    const needsMetaUpdate =
+      (options.subscriptionId && options.subscriptionId !== existing.subscriptionId) ||
+      (options.customerId && options.customerId !== existing.customerId);
+    if (needsMetaUpdate) {
+      const updated: StoredLicence = {
+        ...existing,
+        ...(options.subscriptionId ? { subscriptionId: options.subscriptionId } : {}),
+        ...(options.customerId ? { customerId: options.customerId } : {}),
+        updatedAt: Math.floor(Date.now() / 1000),
+      };
+      dbUpsertLicence(updated);
+      return updated;
+    }
+    return existing;
+  }
+
+  const pending = licenceIssuance.get(sessionId);
+  if (pending) {
+    await pending;
+    if (!options.renew) {
+      const refreshed = dbGetLicenceBySession(sessionId);
+      if (refreshed) return refreshed;
+    }
+    return createLicence(sessionId, email, tier, options);
+  }
+
+  const operation = (async () => {
+    const previous = dbGetLicenceBySession(sessionId);
+    if (previous && !options.renew) return previous;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload: LicencePayload = {
+      email,
+      exp: nowSec + 366 * 24 * 60 * 60,
+      iat: nowSec,
+      order: sessionId,
+      product: "stubhead",
+      seats: plans[tier].seats,
+      tier,
+      v: 1,
+    };
+    const key = await signAndVerifyLicence(payload);
+    const record: StoredLicence = {
+      sessionId,
+      email,
+      tier,
+      key,
+      expiresAt: payload.exp,
+      ...(options.subscriptionId
+        ? { subscriptionId: options.subscriptionId }
+        : previous?.subscriptionId
+          ? { subscriptionId: previous.subscriptionId }
+          : {}),
+      ...(options.customerId
+        ? { customerId: options.customerId }
+        : previous?.customerId
+          ? { customerId: previous.customerId }
+          : {}),
+      seatsLimit: plans[tier].seats,
+      status: "active",
+      createdAt: previous?.createdAt ?? nowSec,
+      updatedAt: nowSec,
+    };
+    dbUpsertLicence(record);
+    return record;
+  })();
+
+  licenceIssuance.set(sessionId, operation);
+  try {
+    return await operation;
+  } finally {
+    licenceIssuance.delete(sessionId);
+  }
+}
+
+// ── Syntax Execution, Export & Batch ─────────────────────────────────────────
+
+function parseOutputFormat(value: unknown, fallback: OutputFormat = "csv"): OutputFormat | null {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (value === "csv" || value === "html" || value === "both") return value;
+  return null;
+}
+
+async function executeSyntaxOnDataset(
+  directory: string,
+  datasetPath: string,
+  userSyntax: string,
+  format: OutputFormat,
+): Promise<{ csv: string; html: string | null; exitCode: number | null; stderr: string }> {
+  const forbidden = detectForbiddenHostedVerb(userSyntax);
+  if (forbidden) {
+    return {
+      csv: "",
+      html: null,
+      exitCode: 1,
+      stderr: `stubhead: ${forbidden} is not available when a dataset is supplied with --data\n`,
+    };
+  }
+  const scriptPath = join(directory, `script-${randomUUID()}.sps`);
+  await Bun.write(scriptPath, userSyntax);
+  try {
+    if (format === "html") {
+      const res = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
+      return { csv: "", html: res.stdout, exitCode: res.exitCode, stderr: res.stderr };
+    }
+    const csvRes = await runStubhead(["run", scriptPath, "--data", datasetPath], directory);
+    if (format === "csv" || csvRes.exitCode !== 0) {
+      return { csv: csvRes.stdout, html: null, exitCode: csvRes.exitCode, stderr: csvRes.stderr };
+    }
+    const htmlRes = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
+    return {
+      csv: csvRes.stdout,
+      html: htmlRes.exitCode === 0 ? htmlRes.stdout : null,
+      exitCode: csvRes.exitCode,
+      stderr: csvRes.stderr || htmlRes.stderr,
+    };
+  } finally {
+    await rm(scriptPath, { force: true }).catch(() => {});
+  }
 }
 
 async function runSyntax(request: Request): Promise<Response> {
-  const maxBodyBytes = MAX_SYNTAX_BYTES + 64 * 1024;
-  const contentLength = Number(request.headers.get("content-length") || 0);
-  if (contentLength > maxBodyBytes) return json({ error: "Syntax is limited to 512 KB." }, 413);
-  const rawBody = await readBodyCapped(request.body, maxBodyBytes);
-  if (!rawBody) return json({ error: "Syntax is limited to 512 KB." }, 413);
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(rawBody));
-  } catch {
-    return json({ error: "Request body must be JSON." }, 400);
-  }
-  if (!isObject(payload) || !("datasetId" in payload) || typeof payload.datasetId !== "string" || !("syntax" in payload) || typeof payload.syntax !== "string") {
+  const parsedBody = await readJsonCapped(request, MAX_JSON_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload) || typeof payload.datasetId !== "string" || typeof payload.syntax !== "string") {
     return json({ error: "A datasetId and syntax string are required." }, 400);
   }
+  const format = parseOutputFormat(payload.format, "csv");
+  if (!format) return json({ error: "Format must be csv, html, or both." }, 400);
+
   const datasetId = payload.datasetId;
   const userSyntax = payload.syntax;
-  if (new TextEncoder().encode(userSyntax).byteLength > MAX_SYNTAX_BYTES) return json({ error: "Syntax is limited to 512 KB." }, 413);
+  if (new TextEncoder().encode(userSyntax).byteLength > MAX_SYNTAX_BYTES) {
+    return json({ error: "Syntax is limited to 512 KB." }, 413);
+  }
   const record = datasets.get(datasetId);
   if (!record || record.expiresAt <= Date.now()) {
     if (record) await removeDataset(record.id);
@@ -432,41 +1380,675 @@ async function runSyntax(request: Request): Promise<Response> {
   }
 
   if (!record.isDemo) {
-    const key = readCookie(request, "sh_licence");
-    let validLicence = false;
-    if (key) {
-      try {
-        validLicence = await verifyLicence(key);
-      } catch (error) {
-        if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
-          return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
-        }
-        return json({ error: "Licence verification is temporarily unavailable." }, 503);
-      }
-    }
-    if (!validLicence) {
-      return json({ error: "A valid licence is required to run syntax on an uploaded dataset.", code: "LICENCE_REQUIRED" }, 402);
+    const auth = await authenticateRequest(request, 402);
+    if (!auth.ok) {
+      return json(
+        {
+          error: auth.revoked
+            ? "This licence has been revoked."
+            : "A valid licence is required to run syntax on an uploaded dataset.",
+          code: auth.code,
+        },
+        auth.status,
+      );
     }
   }
 
-  const syntaxPath = join(record.directory, "script.sps");
-  await Bun.write(syntaxPath, userSyntax);
   try {
-    const result = await runStubhead(["run", syntaxPath, "--data", join(record.directory, "dataset.sav")], record.directory);
-    return json({ csv: result.stdout, exitCode: result.exitCode, stderr: result.stderr });
+    const result = await executeSyntaxOnDataset(record.directory, join(record.directory, "dataset.sav"), userSyntax, format);
+    if (format === "csv") {
+      return json({ csv: result.csv, exitCode: result.exitCode, stderr: result.stderr });
+    }
+    return json({ csv: result.csv, html: result.html, exitCode: result.exitCode, stderr: result.stderr });
   } catch (error) {
     if (error instanceof Error && error.message === "STUBHEAD_TIMEOUT") {
-      return json({ csv: "", exitCode: null, stderr: "Run exceeded the 30-second time limit." });
+      return json({ csv: "", html: null, exitCode: null, stderr: "Run exceeded the 30-second time limit." });
     }
-    if (error instanceof Error && error.message === "CLI_OUTPUT_LIMIT") return json({ error: "Analysis output exceeded the 20 MB safety limit." }, 413);
-    if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
+    if (error instanceof Error && error.message === "CLI_OUTPUT_LIMIT") {
+      return json({ error: "Analysis output exceeded the 20 MB safety limit." }, 413);
+    }
+    if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
+      return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
+    }
     return json({ error: "Stubhead could not start the analysis." }, 500);
   }
 }
 
-function isTier(value: unknown): value is Tier {
-  return value === "pro" || value === "team" || value === "site";
+async function exportRun(request: Request): Promise<Response> {
+  const parsedBody = await readJsonCapped(request, MAX_JSON_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload) || typeof payload.datasetId !== "string" || typeof payload.syntax !== "string") {
+    return json({ error: "A datasetId and syntax string are required." }, 400);
+  }
+  const format = payload.format;
+  if (format !== "xlsx" && format !== "spv" && format !== "html" && format !== "csv") {
+    return json({ error: "Format must be xlsx, spv, html, or csv." }, 400);
+  }
+  const userSyntax = payload.syntax;
+  if (new TextEncoder().encode(userSyntax).byteLength > MAX_SYNTAX_BYTES) {
+    return json({ error: "Syntax is limited to 512 KB." }, 413);
+  }
+  const record = datasets.get(payload.datasetId);
+  if (!record || record.expiresAt <= Date.now()) {
+    if (record) await removeDataset(record.id);
+    return json({ error: "This dataset has expired. Load it again to continue." }, 404);
+  }
+  if (!record.isDemo) {
+    const auth = await authenticateRequest(request, 402);
+    if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+  }
+  const forbidden = detectForbiddenHostedVerb(userSyntax);
+  if (forbidden) {
+    return json({ error: `${forbidden} is not available in hosted mode.` }, 400);
+  }
+
+  const runId = randomUUID();
+  const scriptPath = join(record.directory, `export-${runId}.sps`);
+  const outPath = join(record.directory, `export-${runId}.${format}`);
+  await Bun.write(scriptPath, userSyntax);
+  try {
+    const datasetPath = join(record.directory, "dataset.sav");
+    if (format === "csv" || format === "html") {
+      const args = ["run", scriptPath, "--data", datasetPath, ...(format === "html" ? ["--html"] : [])];
+      const res = await runStubhead(args, record.directory);
+      if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+      const mime = format === "html" ? "text/html; charset=utf-8" : "text/csv; charset=utf-8";
+      return new Response(res.stdout, {
+        headers: {
+          "Content-Type": mime,
+          "Content-Disposition": `attachment; filename="stubhead-output.${format}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    const flag = format === "xlsx" ? "--xlsx" : "--spv";
+    const res = await runStubhead(["run", scriptPath, "--data", datasetPath, flag, outPath], record.directory);
+    if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+    const bytes = await Bun.file(outPath).arrayBuffer();
+    const mime =
+      format === "xlsx"
+        ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        : "application/octet-stream";
+    return new Response(bytes, {
+      headers: {
+        "Content-Type": mime,
+        "Content-Disposition": `attachment; filename="stubhead-output.${format}"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "STUBHEAD_TIMEOUT") {
+      return json({ error: "Export exceeded the 30-second time limit." }, 504);
+    }
+    if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
+      return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
+    }
+    return json({ error: "Export failed." }, 500);
+  } finally {
+    await rm(scriptPath, { force: true }).catch(() => {});
+    await rm(outPath, { force: true }).catch(() => {});
+  }
 }
+
+async function createBatchJob(request: Request): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const contentType = (request.headers.get("content-type") || "").toLowerCase();
+
+  let tempDirToClean: string | null = null;
+  let workingDir = "";
+  let datasetPath = "";
+  let datasetFilename = "";
+  let userSyntax = "";
+  let format: OutputFormat = "csv";
+
+  try {
+    if (contentType.startsWith("multipart/form-data;")) {
+      const contentLength = Number(request.headers.get("content-length") || 0);
+      const maxRequestBytes = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES;
+      if (contentLength > maxRequestBytes) return json({ error: "Upload exceeds the 100 MB limit." }, 413);
+      const body = await readBodyCapped(request.body, maxRequestBytes);
+      if (!body) return json({ error: "Upload exceeds the 100 MB limit." }, 413);
+      let form: FormData;
+      try {
+        form = await new Request(request.url, {
+          method: "POST",
+          headers: { "content-type": request.headers.get("content-type") || "" },
+          body,
+        }).formData();
+      } catch {
+        return json({ error: "Invalid multipart form data." }, 400);
+      }
+      const checkedFile = validateUploadedFile(form.get("file"));
+      if (!checkedFile.ok) return checkedFile.response;
+      const syntaxField = form.get("syntax");
+      if (typeof syntaxField !== "string" || !syntaxField.trim()) {
+        return json({ error: "A non-empty syntax string is required." }, 400);
+      }
+      if (new TextEncoder().encode(syntaxField).byteLength > MAX_SYNTAX_BYTES) {
+        return json({ error: "Syntax is limited to 512 KB." }, 413);
+      }
+      const parsedFmt = parseOutputFormat(form.get("format"), "csv");
+      if (!parsedFmt) return json({ error: "Format must be csv, html, or both." }, 400);
+
+      tempDirToClean = await createDatasetTempDir();
+      workingDir = tempDirToClean;
+      datasetPath = join(workingDir, "dataset.sav");
+      await Bun.write(datasetPath, checkedFile.file);
+      datasetFilename = checkedFile.file.name;
+      userSyntax = syntaxField;
+      format = parsedFmt;
+    } else {
+      const parsedBody = await readJsonCapped(request, MAX_JSON_BODY_BYTES);
+      if (!parsedBody.ok) return parsedBody.response;
+      const payload = parsedBody.data;
+      if (!isObject(payload) || typeof payload.datasetId !== "string" || typeof payload.syntax !== "string" || !payload.syntax.trim()) {
+        return json({ error: "A datasetId and non-empty syntax string are required." }, 400);
+      }
+      if (new TextEncoder().encode(payload.syntax).byteLength > MAX_SYNTAX_BYTES) {
+        return json({ error: "Syntax is limited to 512 KB." }, 413);
+      }
+      const parsedFmt = parseOutputFormat(payload.format, "csv");
+      if (!parsedFmt) return json({ error: "Format must be csv, html, or both." }, 400);
+
+      const record = datasets.get(payload.datasetId);
+      if (!record || record.expiresAt <= Date.now()) {
+        if (record) await removeDataset(record.id);
+        return json({ error: "This dataset has expired. Load it again to continue." }, 404);
+      }
+      workingDir = record.directory;
+      datasetPath = join(record.directory, "dataset.sav");
+      datasetFilename = record.filename;
+      userSyntax = payload.syntax;
+      format = parsedFmt;
+    }
+
+    const jobId = randomUUID();
+    const createdAt = Math.floor(Date.now() / 1000);
+    let execResult: { csv: string; html: string | null; exitCode: number | null; stderr: string };
+    try {
+      execResult = await executeSyntaxOnDataset(workingDir, datasetPath, userSyntax, format);
+    } catch (error) {
+      if (error instanceof Error && error.message === "STUBHEAD_TIMEOUT") {
+        execResult = { csv: "", html: null, exitCode: null, stderr: "Run exceeded the 30-second time limit." };
+      } else if (error instanceof Error && error.message === "CLI_OUTPUT_LIMIT") {
+        return json({ error: "Analysis output exceeded the 20 MB safety limit." }, 413);
+      } else if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
+        return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
+      } else {
+        return json({ error: "Stubhead could not start the batch analysis." }, 500);
+      }
+    }
+
+    const completedAt = Math.floor(Date.now() / 1000);
+    const status = execResult.exitCode === 0 ? "completed" : "failed";
+    const outputCsv = format === "html" ? null : execResult.csv;
+    const outputHtml = execResult.html;
+
+    db.prepare(`
+      INSERT INTO batch_jobs (
+        id, owner_email, status, dataset_filename, syntax, format,
+        output_csv, output_html, exit_code, stderr, created_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      jobId,
+      ownerEmail,
+      status,
+      datasetFilename,
+      userSyntax,
+      format,
+      outputCsv,
+      outputHtml,
+      execResult.exitCode,
+      execResult.stderr,
+      createdAt,
+      completedAt,
+    );
+
+    return json(
+      {
+        id: jobId,
+        status,
+        datasetFilename,
+        format,
+        exitCode: execResult.exitCode,
+        csv: outputCsv,
+        html: outputHtml,
+        stderr: execResult.stderr,
+        createdAt,
+        completedAt,
+      },
+      201,
+    );
+  } finally {
+    if (tempDirToClean) {
+      await rm(tempDirToClean, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function listBatchJobs(request: Request): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const rows = db
+    .query<BatchJobRow, [string]>(
+      `SELECT id, owner_email, status, dataset_filename, syntax, format,
+              NULL AS output_csv, NULL AS output_html, exit_code, NULL AS stderr,
+              created_at, completed_at
+       FROM batch_jobs
+       WHERE owner_email = ?
+       ORDER BY created_at DESC
+       LIMIT 50`,
+    )
+    .all(ownerEmail);
+
+  return json({
+    jobs: rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      datasetFilename: row.dataset_filename,
+      format: row.format,
+      exitCode: row.exit_code,
+      createdAt: row.created_at,
+      completedAt: row.completed_at,
+    })),
+  });
+}
+
+async function getBatchJob(request: Request, jobId: string): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const row = db
+    .query<BatchJobRow, [string, string]>("SELECT * FROM batch_jobs WHERE id = ? AND owner_email = ?")
+    .get(jobId, ownerEmail);
+  if (!row) return json({ error: "Batch job not found." }, 404);
+  const job = mapBatchJobRow(row);
+  return json({
+    id: job.id,
+    status: job.status,
+    datasetFilename: job.datasetFilename,
+    syntax: job.syntax,
+    format: job.format,
+    exitCode: job.exitCode,
+    csv: job.outputCsv,
+    html: job.outputHtml,
+    stderr: job.stderr,
+    createdAt: job.createdAt,
+    completedAt: job.completedAt,
+  });
+}
+
+// ── Account / Activation Endpoints ───────────────────────────────────────────
+
+async function handleMe(request: Request): Promise<Response> {
+  const key = extractLicenceKey(request);
+  if (!key) return json({ authenticated: false });
+  try {
+    const checked = await verifyLicenceDetails(key);
+    if (!checked.valid) {
+      return json({ authenticated: false, ...(checked.revoked ? { revoked: true } : {}) });
+    }
+    const { claims } = checked;
+    return json({
+      authenticated: true,
+      email: claims.email,
+      tier: claims.tier,
+      seats: claims.seats,
+      expiresAt: claims.expiresAt,
+      isSeat: claims.isSeat,
+    });
+  } catch {
+    return json({ authenticated: false });
+  }
+}
+
+async function handleActivate(request: Request): Promise<Response> {
+  const parsedBody = await readJsonCapped(request, 32 * 1024);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload) || typeof payload.key !== "string" || !payload.key.trim()) {
+    return json({ error: "Provide a valid SBH1 licence key." }, 400);
+  }
+  const key = payload.key.trim();
+  try {
+    const checked = await verifyLicenceDetails(key);
+    if (!checked.valid) {
+      if (checked.revoked) {
+        return json({ error: "This licence key has been revoked.", code: "LICENCE_REVOKED" }, 403);
+      }
+      return json({ error: "Invalid or expired licence key.", code: "INVALID_LICENCE" }, 401);
+    }
+    const { claims } = checked;
+    return json(
+      {
+        authenticated: true,
+        email: claims.email,
+        tier: claims.tier,
+        seats: claims.seats,
+        expiresAt: claims.expiresAt,
+        isSeat: claims.isSeat,
+      },
+      200,
+      { "Set-Cookie": buildLicenceCookie(claims.key, claims.expiresAt, request) },
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message === "CLI_CONCURRENCY_LIMIT") {
+      return json({ error: "The workbench is at capacity. Try again shortly." }, 503);
+    }
+    return json({ error: "Licence verification is temporarily unavailable." }, 503);
+  }
+}
+
+function handleLogout(request: Request): Response {
+  return json({ authenticated: false }, 200, { "Set-Cookie": clearLicenceCookie(request) });
+}
+
+// ── Team Seats Management ────────────────────────────────────────────────────
+
+async function requireTeamParent(
+  request: Request,
+): Promise<
+  | { ok: true; claims: VerifiedLicenceClaims; parentSessionId: string; seatsLimit: number }
+  | { ok: false; response: Response }
+> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return { ok: false, response: json({ error: auth.error, code: auth.code }, auth.status) };
+  const { claims } = auth;
+  if (claims.isSeat) {
+    return {
+      ok: false,
+      response: json({ error: "Team seats can only be managed by the primary Team or Site licence holder." }, 403),
+    };
+  }
+  if (claims.tier !== "team" && claims.tier !== "site") {
+    return {
+      ok: false,
+      response: json({ error: "Team seat management requires an active Team or Site licence." }, 403),
+    };
+  }
+  const dbParent = (claims.order ? dbGetLicenceBySession(claims.order) : null) || dbGetLicenceByKey(claims.key);
+  const parentSessionId = dbParent?.sessionId || claims.order || claims.key;
+  const seatsLimit = dbParent ? dbParent.seatsLimit : plans[claims.tier].seats;
+  return { ok: true, claims, parentSessionId, seatsLimit };
+}
+
+async function listTeamSeats(request: Request): Promise<Response> {
+  const parent = await requireTeamParent(request);
+  if (!parent.ok) return parent.response;
+
+  const seats = dbListSeatsForParent(parent.parentSessionId);
+  const activeCount = seats.filter((s) => s.status === "active").length;
+  const remaining = parent.seatsLimit === 0 ? null : Math.max(0, parent.seatsLimit - activeCount);
+  return json({
+    tier: parent.claims.tier,
+    seatsLimit: parent.seatsLimit,
+    activeCount,
+    remaining,
+    seats: seats.map((s) => ({
+      id: s.id,
+      email: s.seatEmail,
+      key: s.key,
+      expiresAt: s.expiresAt,
+      status: s.status,
+      createdAt: s.createdAt,
+      revokedAt: s.revokedAt,
+    })),
+  });
+}
+
+async function createTeamSeat(request: Request): Promise<Response> {
+  const parent = await requireTeamParent(request);
+  if (!parent.ok) return parent.response;
+
+  const parsedBody = await readJsonCapped(request, 16 * 1024);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload) || !isValidEmail(payload.email)) {
+    return json({ error: "Provide a valid email address for the team seat." }, 400);
+  }
+  const seatEmail = payload.email.trim();
+
+  const activeCount = dbCountActiveSeats(parent.parentSessionId);
+  if (parent.seatsLimit > 0 && activeCount >= parent.seatsLimit) {
+    return json(
+      { error: `All ${parent.seatsLimit} seats are in use. Revoke a seat before adding another.`, code: "SEAT_LIMIT_REACHED" },
+      409,
+    );
+  }
+
+  const seatId = randomUUID();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const seatPayload: LicencePayload = {
+    email: seatEmail,
+    exp: parent.claims.expiresAt,
+    iat: nowSec,
+    order: `seat:${parent.parentSessionId}:${seatId}`,
+    product: "stubhead",
+    seats: 1,
+    tier: parent.claims.tier,
+    v: 1,
+  };
+
+  let seatKey: string;
+  try {
+    seatKey = await signAndVerifyLicence(seatPayload);
+  } catch {
+    return json({ error: "Could not issue a signed seat key right now." }, 500);
+  }
+
+  // Re-check seat count atomically in a transaction right before insert
+  let limitExceeded = false;
+  const insertTx = db.transaction(() => {
+    const currentActive = dbCountActiveSeats(parent.parentSessionId);
+    if (parent.seatsLimit > 0 && currentActive >= parent.seatsLimit) {
+      limitExceeded = true;
+      return;
+    }
+    dbInsertTeamSeat({
+      id: seatId,
+      parentSessionId: parent.parentSessionId,
+      seatEmail,
+      key: seatKey,
+      expiresAt: parent.claims.expiresAt,
+      status: "active",
+      createdAt: nowSec,
+      revokedAt: null,
+    });
+  });
+  insertTx();
+
+  if (limitExceeded) {
+    return json(
+      { error: `All ${parent.seatsLimit} seats are in use. Revoke a seat before adding another.`, code: "SEAT_LIMIT_REACHED" },
+      409,
+    );
+  }
+
+  return json(
+    {
+      id: seatId,
+      email: seatEmail,
+      key: seatKey,
+      expiresAt: parent.claims.expiresAt,
+      status: "active",
+      createdAt: nowSec,
+    },
+    201,
+  );
+}
+
+async function deleteTeamSeat(request: Request, seatId: string): Promise<Response> {
+  const parent = await requireTeamParent(request);
+  if (!parent.ok) return parent.response;
+
+  const revokedAt = dbRevokeTeamSeat(seatId, parent.parentSessionId);
+  if (revokedAt === null) return json({ error: "Team seat not found." }, 404);
+  return json({ id: seatId, status: "revoked", revokedAt });
+}
+
+// ── Saved Projects ───────────────────────────────────────────────────────────
+
+async function listProjects(request: Request): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const rows = db
+    .query<ProjectRow, [string]>("SELECT * FROM projects WHERE owner_email = ? ORDER BY updated_at DESC")
+    .all(ownerEmail)
+    .map(mapProjectRow);
+
+  return json({
+    projects: rows.map((p) => ({
+      id: p.id,
+      name: p.name,
+      syntax: p.syntax,
+      datasetFilename: p.datasetFilename,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+    })),
+  });
+}
+
+async function createProject(request: Request): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const parsedBody = await readJsonCapped(request, MAX_JSON_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload) || typeof payload.name !== "string" || typeof payload.syntax !== "string") {
+    return json({ error: "A project name and syntax string are required." }, 400);
+  }
+  const name = payload.name.trim();
+  if (!name || name.length > 200) return json({ error: "Project name must be between 1 and 200 characters." }, 400);
+  if (new TextEncoder().encode(payload.syntax).byteLength > MAX_SYNTAX_BYTES) {
+    return json({ error: "Syntax is limited to 512 KB." }, 413);
+  }
+  let datasetFilename: string | null = null;
+  if (payload.datasetFilename !== undefined && payload.datasetFilename !== null) {
+    if (typeof payload.datasetFilename !== "string" || payload.datasetFilename.length > 255) {
+      return json({ error: "Invalid datasetFilename." }, 400);
+    }
+    datasetFilename = payload.datasetFilename.trim() || null;
+  }
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const countRow = db
+    .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM projects WHERE owner_email = ?")
+    .get(ownerEmail);
+  if ((countRow?.count ?? 0) >= MAX_PROJECTS_PER_OWNER) {
+    return json({ error: `You can save up to ${MAX_PROJECTS_PER_OWNER} projects.` }, 409);
+  }
+
+  const id = randomUUID();
+  const nowSec = Math.floor(Date.now() / 1000);
+  db.prepare(`
+    INSERT INTO projects (id, owner_email, name, syntax, dataset_filename, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, ownerEmail, name, payload.syntax, datasetFilename, nowSec, nowSec);
+
+  return json({ id, name, syntax: payload.syntax, datasetFilename, createdAt: nowSec, updatedAt: nowSec }, 201);
+}
+
+async function getProject(request: Request, projectId: string): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const row = db
+    .query<ProjectRow, [string, string]>("SELECT * FROM projects WHERE id = ? AND owner_email = ?")
+    .get(projectId, ownerEmail);
+  if (!row) return json({ error: "Project not found." }, 404);
+  const p = mapProjectRow(row);
+  return json({
+    id: p.id,
+    name: p.name,
+    syntax: p.syntax,
+    datasetFilename: p.datasetFilename,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  });
+}
+
+async function updateProject(request: Request, projectId: string): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const existingRow = db
+    .query<ProjectRow, [string, string]>("SELECT * FROM projects WHERE id = ? AND owner_email = ?")
+    .get(projectId, ownerEmail);
+  if (!existingRow) return json({ error: "Project not found." }, 404);
+
+  const parsedBody = await readJsonCapped(request, MAX_JSON_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const payload = parsedBody.data;
+  if (!isObject(payload)) return json({ error: "Request body must be a JSON object." }, 400);
+
+  let nextName = existingRow.name;
+  if (payload.name !== undefined) {
+    if (typeof payload.name !== "string" || !payload.name.trim() || payload.name.trim().length > 200) {
+      return json({ error: "Project name must be between 1 and 200 characters." }, 400);
+    }
+    nextName = payload.name.trim();
+  }
+  let nextSyntax = existingRow.syntax;
+  if (payload.syntax !== undefined) {
+    if (typeof payload.syntax !== "string") return json({ error: "Syntax must be a string." }, 400);
+    if (new TextEncoder().encode(payload.syntax).byteLength > MAX_SYNTAX_BYTES) {
+      return json({ error: "Syntax is limited to 512 KB." }, 413);
+    }
+    nextSyntax = payload.syntax;
+  }
+  let nextDatasetFilename = existingRow.dataset_filename;
+  if (payload.datasetFilename !== undefined) {
+    if (payload.datasetFilename === null) {
+      nextDatasetFilename = null;
+    } else if (typeof payload.datasetFilename === "string" && payload.datasetFilename.length <= 255) {
+      nextDatasetFilename = payload.datasetFilename.trim() || null;
+    } else {
+      return json({ error: "Invalid datasetFilename." }, 400);
+    }
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  db.prepare(`
+    UPDATE projects
+    SET name = ?, syntax = ?, dataset_filename = ?, updated_at = ?
+    WHERE id = ? AND owner_email = ?
+  `).run(nextName, nextSyntax, nextDatasetFilename, nowSec, projectId, ownerEmail);
+
+  return json({
+    id: projectId,
+    name: nextName,
+    syntax: nextSyntax,
+    datasetFilename: nextDatasetFilename,
+    createdAt: existingRow.created_at,
+    updatedAt: nowSec,
+  });
+}
+
+async function deleteProject(request: Request, projectId: string): Promise<Response> {
+  const auth = await authenticateRequest(request, 401);
+  if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
+
+  const ownerEmail = auth.claims.email.toLowerCase();
+  const res = db.prepare("DELETE FROM projects WHERE id = ? AND owner_email = ?").run(projectId, ownerEmail);
+  if (res.changes === 0) return json({ error: "Project not found." }, 404);
+  return json({ deleted: true, id: projectId });
+}
+
+// ── Stripe Checkout & Webhooks ───────────────────────────────────────────────
 
 function checkoutRedirect(request: Request, ip: string): Response {
   if (!rateAllowed(ip, "checkout", 20)) return new Response("Too many checkout requests. Try again in a minute.", { status: 429 });
@@ -514,58 +2096,56 @@ async function runStripe(args: string[], timeoutMs = 30_000) {
   }
 }
 
-function checkoutTierForPrice(priceId: string): Tier | null {
-  for (const tier of ["pro", "team", "site"] as const) {
-    if (plans[tier].priceId === priceId) return tier;
-  }
-  return null;
-}
 function stripeReference(value: unknown): string | null {
   if (typeof value === "string") return value;
-  if (isObject(value) && "id" in value && typeof value.id === "string") return value.id;
+  if (isObject(value) && typeof value.id === "string") return value.id;
   return null;
 }
 
-function tierForPaymentLink(paymentLinkId: string): Tier | null {
-  for (const tier of ["pro", "team", "site"] as const) {
-    if (plans[tier].paymentLinkId === paymentLinkId) return tier;
-  }
-  return null;
-}
-
-function tierFromCheckoutSession(session: object): Tier | null {
+function tierFromCheckoutSession(session: Record<string, unknown>): Tier | null {
   if ("line_items" in session) {
-    if (!isObject(session.line_items) || !("data" in session.line_items) || !Array.isArray(session.line_items.data)) return null;
+    if (!isObject(session.line_items) || !Array.isArray(session.line_items.data)) return null;
     const items: unknown[] = session.line_items.data;
-    if (items.length !== 1 || !isObject(items[0]) || !("quantity" in items[0]) || items[0].quantity !== 1 || !("price" in items[0])) return null;
+    if (items.length !== 1 || !isObject(items[0]) || items[0].quantity !== 1 || !("price" in items[0])) return null;
     const priceId = stripeReference(items[0].price);
     return priceId ? checkoutTierForPrice(priceId) : null;
   }
-  if ("payment_link" in session && typeof session.payment_link === "string") return tierForPaymentLink(session.payment_link);
+  if (typeof session.payment_link === "string") return tierForPaymentLink(session.payment_link);
   return null;
 }
 
-function emailFromStripeObject(value: object): string | null {
+function emailFromStripeObject(value: Record<string, unknown>): string | null {
   let email: unknown;
-  if ("customer_details" in value && isObject(value.customer_details) && "email" in value.customer_details) email = value.customer_details.email;
-  if (typeof email !== "string" && "customer_email" in value) email = value.customer_email;
-  if (typeof email !== "string" || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  if (isObject(value.customer_details) && typeof value.customer_details.email === "string") {
+    email = value.customer_details.email;
+  }
+  if (typeof email !== "string" && typeof value.customer_email === "string") email = value.customer_email;
+  if (typeof email !== "string" && isObject(value.billing_details) && typeof value.billing_details.email === "string") {
+    email = value.billing_details.email;
+  }
+  if (typeof email !== "string" && typeof value.receipt_email === "string") email = value.receipt_email;
+  if (!isValidEmail(email)) return null;
   return email.trim();
 }
 
-function paidCheckout(session: object): boolean {
-  return "payment_status" in session && session.payment_status === "paid";
+function paidCheckout(session: Record<string, unknown>): boolean {
+  return session.payment_status === "paid";
 }
 
-function tierFromInvoice(invoice: object): Tier | null {
-  if (!("lines" in invoice) || !isObject(invoice.lines) || !("data" in invoice.lines) || !Array.isArray(invoice.lines.data)) return null;
-  if ("has_more" in invoice.lines && invoice.lines.has_more === true) return null;
+function tierFromInvoice(invoice: Record<string, unknown>): Tier | null {
+  if (!isObject(invoice.lines) || !Array.isArray(invoice.lines.data)) return null;
+  if (invoice.lines.has_more === true) return null;
   const lines: unknown[] = invoice.lines.data;
   const tiers = new Set<Tier>();
   for (const line of lines) {
     if (!isObject(line)) return null;
     let priceId: string | null = "price" in line ? stripeReference(line.price) : null;
-    if (!priceId && "pricing" in line && isObject(line.pricing) && "price_details" in line.pricing && isObject(line.pricing.price_details) && "price" in line.pricing.price_details) {
+    if (
+      !priceId &&
+      isObject(line.pricing) &&
+      isObject(line.pricing.price_details) &&
+      "price" in line.pricing.price_details
+    ) {
       priceId = stripeReference(line.pricing.price_details.price);
     }
     if (!priceId) return null;
@@ -576,9 +2156,24 @@ function tierFromInvoice(invoice: object): Tier | null {
   return tiers.size === 1 ? [...tiers][0] : null;
 }
 
-function invoiceSubscriptionId(invoice: object): string | null {
+function tierFromSubscription(subscription: Record<string, unknown>): Tier | null {
+  if (!isObject(subscription.items) || !Array.isArray(subscription.items.data)) return null;
+  const items: unknown[] = subscription.items.data;
+  const tiers = new Set<Tier>();
+  for (const item of items) {
+    if (!isObject(item)) return null;
+    const priceId = "price" in item ? stripeReference(item.price) : null;
+    if (!priceId) return null;
+    const tier = checkoutTierForPrice(priceId);
+    if (!tier) return null;
+    tiers.add(tier);
+  }
+  return tiers.size === 1 ? [...tiers][0] : null;
+}
+
+function invoiceSubscriptionId(invoice: Record<string, unknown>): string | null {
   if ("subscription" in invoice) return stripeReference(invoice.subscription);
-  if ("parent" in invoice && isObject(invoice.parent) && "subscription_details" in invoice.parent && isObject(invoice.parent.subscription_details) && "subscription" in invoice.parent.subscription_details) {
+  if (isObject(invoice.parent) && isObject(invoice.parent.subscription_details) && "subscription" in invoice.parent.subscription_details) {
     return stripeReference(invoice.parent.subscription_details.subscription);
   }
   return null;
@@ -594,146 +2189,20 @@ async function verifiedPurchase(sessionId: string): Promise<{ email: string; tie
     return null;
   }
   if (!isObject(parsed)) return null;
-  const paid = "payment_status" in parsed && parsed.payment_status === "paid";
-  if (!paid || !("line_items" in parsed) || !isObject(parsed.line_items) || !("data" in parsed.line_items) || !Array.isArray(parsed.line_items.data)) return null;
+  if (parsed.payment_status !== "paid" || !isObject(parsed.line_items) || !Array.isArray(parsed.line_items.data)) return null;
   const items: unknown[] = parsed.line_items.data;
-  if (items.length !== 1 || !isObject(items[0]) || !("price" in items[0]) || !isObject(items[0].price) || !("id" in items[0].price) || typeof items[0].price.id !== "string") return null;
-  if (!("quantity" in items[0]) || items[0].quantity !== 1) return null;
+  if (items.length !== 1 || !isObject(items[0]) || !isObject(items[0].price) || typeof items[0].price.id !== "string") return null;
+  if (items[0].quantity !== 1) return null;
   const tier = checkoutTierForPrice(items[0].price.id);
   if (!tier) return null;
-
-  let email: unknown;
-  if ("customer_details" in parsed && isObject(parsed.customer_details) && "email" in parsed.customer_details) email = parsed.customer_details.email;
-  if (typeof email !== "string" && "customer_email" in parsed) email = parsed.customer_email;
-  if (typeof email !== "string" || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
-  return { email: email.trim(), tier };
+  const email = emailFromStripeObject(parsed);
+  if (!email) return null;
+  return { email, tier };
 }
-
-function licenceIndex(sessionId: string, email: string): string {
-  return `${sessionId}\0${email.toLowerCase()}`;
-}
-
-async function persistLicences(): Promise<void> {
-  const directory = dirname(LICENCE_STORE_PATH);
-  const temporaryPath = `${LICENCE_STORE_PATH}.${randomUUID()}.tmp`;
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  await chmod(directory, 0o700);
-  try {
-    await Bun.write(temporaryPath, JSON.stringify({ licences: [...issuedLicences.values()], processedEventIds: [...processedStripeEvents] }));
-    await chmod(temporaryPath, 0o600);
-    await rename(temporaryPath, LICENCE_STORE_PATH);
-    await chmod(LICENCE_STORE_PATH, 0o600);
-  } finally {
-    await rm(temporaryPath, { force: true });
-  }
-}
-
-async function loadLicences(): Promise<void> {
-  const file = Bun.file(LICENCE_STORE_PATH);
-  if (!(await file.exists())) return;
-  const parsed: unknown = await file.json();
-  let records: unknown[];
-  if (Array.isArray(parsed)) {
-    records = parsed;
-  } else if (isObject(parsed) && "licences" in parsed && Array.isArray(parsed.licences)) {
-    records = parsed.licences;
-    if ("processedEventIds" in parsed && Array.isArray(parsed.processedEventIds)) {
-      for (const eventId of parsed.processedEventIds as unknown[]) {
-        if (typeof eventId === "string") processedStripeEvents.add(eventId);
-      }
-    }
-  } else {
-    throw new Error("Issued licence store has an invalid shape.");
-  }
-  for (const value of records) {
-    if (!isObject(value) || !("sessionId" in value) || typeof value.sessionId !== "string" || !("email" in value) || typeof value.email !== "string" || !("tier" in value) || !isTier(value.tier) || !("key" in value) || typeof value.key !== "string" || !("expiresAt" in value) || typeof value.expiresAt !== "number") {
-      throw new Error("Issued licence store contains an invalid record.");
-    }
-    const subscriptionId = "subscriptionId" in value ? value.subscriptionId : undefined;
-    const customerId = "customerId" in value ? value.customerId : undefined;
-    if ((subscriptionId !== undefined && typeof subscriptionId !== "string") || (customerId !== undefined && typeof customerId !== "string")) {
-      throw new Error("Issued licence store contains an invalid Stripe reference.");
-    }
-    issuedLicences.set(licenceIndex(value.sessionId, value.email), {
-      sessionId: value.sessionId,
-      email: value.email,
-      tier: value.tier,
-      key: value.key,
-      expiresAt: value.expiresAt,
-      ...(typeof subscriptionId === "string" ? { subscriptionId } : {}),
-      ...(typeof customerId === "string" ? { customerId } : {}),
-    });
-  }
-}
-
-async function createLicence(sessionId: string, email: string, tier: Tier, options: LicenceIssueOptions = {}): Promise<StoredLicence> {
-  const index = licenceIndex(sessionId, email);
-  const existing = issuedLicences.get(index);
-  if (existing && !options.renew) {
-    const updated = {
-      ...existing,
-      ...(options.subscriptionId ? { subscriptionId: options.subscriptionId } : {}),
-      ...(options.customerId ? { customerId: options.customerId } : {}),
-    };
-    if (updated.subscriptionId !== existing.subscriptionId || updated.customerId !== existing.customerId) {
-      issuedLicences.set(index, updated);
-      await persistLicences();
-    }
-    return updated;
-  }
-  const pending = licenceIssuance.get(index);
-  if (pending) {
-    await pending;
-    if (!options.renew) return issuedLicences.get(index) || pending;
-    return createLicence(sessionId, email, tier, options);
-  }
-  const operation = (async () => {
-    const previous = issuedLicences.get(index);
-    if (previous && !options.renew) return previous;
-    const iat = Math.floor(Date.now() / 1000);
-    const payload: LicencePayload = {
-      email,
-      exp: iat + 366 * 24 * 60 * 60,
-      iat,
-      order: sessionId,
-      product: "stubhead",
-      seats: plans[tier].seats,
-      tier,
-      v: 1,
-    };
-    const payloadJson = JSON.stringify(payload);
-    const keyPath = Bun.env.STUBHEAD_SIGNING_KEY_PATH || join(homedir(), ".config", "stubhead", "licence-signing.pem");
-    const privateKeyPem = Bun.env.STUBHEAD_SIGNING_KEY_PEM || await Bun.file(keyPath).text();
-    const privateKey = createPrivateKey(privateKeyPem);
-    const signature = signBytes(null, Buffer.from(payloadJson, "utf8"), privateKey).toString("base64url");
-    const key = `SBH1.${Buffer.from(payloadJson, "utf8").toString("base64url")}.${signature}`;
-    const verified = await runStubhead(["licence", "verify", key], SITE_DIR, 15_000);
-    if (verified.exitCode !== 0) throw new Error("The issued key failed Stubhead verification.");
-    const record: StoredLicence = {
-      sessionId,
-      email,
-      tier,
-      key,
-      expiresAt: payload.exp,
-      ...(options.subscriptionId ? { subscriptionId: options.subscriptionId } : previous?.subscriptionId ? { subscriptionId: previous.subscriptionId } : {}),
-      ...(options.customerId ? { customerId: options.customerId } : previous?.customerId ? { customerId: previous.customerId } : {}),
-    };
-    issuedLicences.set(index, record);
-    await persistLicences();
-    return record;
-  })();
-  licenceIssuance.set(index, operation);
-  try {
-    return await operation;
-  } finally {
-    licenceIssuance.delete(index);
-  }
-}
-
 
 async function pause(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
+  const { promise, resolve: done } = Promise.withResolvers<void>();
+  setTimeout(done, ms);
   await promise;
 }
 
@@ -758,8 +2227,9 @@ function verifyStripeSignature(rawBody: Buffer, header: string | null, secret: s
 
 async function processStripeEvent(eventId: string, eventType: string, data: unknown): Promise<string> {
   let outcome = "ignored";
+
   if (eventType === "checkout.session.completed" && isObject(data)) {
-    const sessionId = "id" in data && typeof data.id === "string" ? data.id : null;
+    const sessionId = typeof data.id === "string" ? data.id : null;
     const tier = paidCheckout(data) ? tierFromCheckoutSession(data) : null;
     const email = emailFromStripeObject(data);
     if (sessionId && /^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId) && tier && email) {
@@ -768,19 +2238,95 @@ async function processStripeEvent(eventId: string, eventType: string, data: unkn
       await createLicence(sessionId, email, tier, { subscriptionId, customerId });
       outcome = "issued";
     }
-  } else if (eventType === "invoice.paid" && isObject(data) && "billing_reason" in data && data.billing_reason === "subscription_cycle") {
+  } else if (eventType === "invoice.paid" && isObject(data) && data.billing_reason === "subscription_cycle") {
     const subscriptionId = invoiceSubscriptionId(data);
     const tier = tierFromInvoice(data);
     const customerId = "customer" in data ? stripeReference(data.customer) : null;
     const invoiceEmail = emailFromStripeObject(data);
-    const current = subscriptionId ? [...issuedLicences.values()].find((licence) => licence.subscriptionId === subscriptionId) : undefined;
-    if (current && tier === current.tier && (!invoiceEmail || invoiceEmail.toLowerCase() === current.email.toLowerCase()) && (!customerId || !current.customerId || customerId === current.customerId)) {
-      await createLicence(current.sessionId, current.email, current.tier, { subscriptionId, customerId: customerId || undefined, renew: true });
+    const candidates = subscriptionId ? dbGetLicencesBySubscription(subscriptionId) : [];
+    const current = candidates.find((licence) => licence.status === "active");
+    if (
+      current &&
+      tier === current.tier &&
+      (!invoiceEmail || invoiceEmail.toLowerCase() === current.email.toLowerCase()) &&
+      (!customerId || !current.customerId || customerId === current.customerId)
+    ) {
+      await createLicence(current.sessionId, current.email, current.tier, {
+        subscriptionId: subscriptionId || undefined,
+        customerId: customerId || undefined,
+        renew: true,
+      });
       outcome = "renewed";
     }
+  } else if (eventType === "charge.refunded" && isObject(data)) {
+    const amountRefunded = typeof data.amount_refunded === "number" ? data.amount_refunded : 0;
+    const refunded = data.refunded === true;
+    if (amountRefunded > 0 || refunded) {
+      let targets: StoredLicence[] = [];
+      const customerId = "customer" in data ? stripeReference(data.customer) : null;
+      if (customerId) targets = dbGetLicencesByCustomer(customerId);
+
+      if (!targets.length && isObject(data.metadata)) {
+        const metaSession =
+          (typeof data.metadata.session_id === "string" && data.metadata.session_id) ||
+          (typeof data.metadata.order === "string" && data.metadata.order) ||
+          null;
+        if (metaSession) {
+          const found = dbGetLicenceBySession(metaSession);
+          if (found) targets = [found];
+        }
+      }
+
+      if (!targets.length) {
+        const email = emailFromStripeObject(data);
+        if (email) targets = dbGetLicencesByEmail(email);
+      }
+
+      const revokedCount = dbRevokeLicencesAndSeats(
+        targets.map((t) => t.sessionId),
+        "refunded",
+      );
+      if (revokedCount > 0) outcome = "revoked";
+    }
+  } else if (eventType === "customer.subscription.deleted" && isObject(data)) {
+    const subscriptionId = typeof data.id === "string" ? data.id : null;
+    if (subscriptionId) {
+      const targets = dbGetLicencesBySubscription(subscriptionId);
+      const revokedCount = dbRevokeLicencesAndSeats(
+        targets.map((t) => t.sessionId),
+        "subscription_canceled",
+      );
+      if (revokedCount > 0) outcome = "revoked";
+    }
+  } else if (eventType === "customer.subscription.updated" && isObject(data)) {
+    const subscriptionId = typeof data.id === "string" ? data.id : null;
+    const status = typeof data.status === "string" ? data.status : null;
+    if (subscriptionId && status) {
+      const targets = dbGetLicencesBySubscription(subscriptionId);
+      if (status === "canceled" || status === "unpaid") {
+        const reason = status === "unpaid" ? "subscription_unpaid" : "subscription_canceled";
+        const revokedCount = dbRevokeLicencesAndSeats(
+          targets.map((t) => t.sessionId),
+          reason,
+        );
+        if (revokedCount > 0) outcome = "revoked";
+      } else if (status === "active" && targets.length > 0) {
+        const newTier = tierFromSubscription(data);
+        const current = targets[0];
+        if (newTier && (newTier !== current.tier || current.status !== "active")) {
+          const customerId = "customer" in data ? stripeReference(data.customer) || undefined : undefined;
+          await createLicence(current.sessionId, current.email, newTier, {
+            subscriptionId,
+            customerId,
+            renew: true,
+          });
+          outcome = "updated";
+        }
+      }
+    }
   }
-  processedStripeEvents.add(eventId);
-  await persistLicences();
+
+  dbRecordProcessedStripeEvent(eventId, eventType, outcome);
   return outcome;
 }
 
@@ -799,11 +2345,12 @@ async function stripeWebhook(request: Request): Promise<Response> {
   } catch {
     return json({ error: "Signed webhook body is not valid JSON." }, 400);
   }
-  if (!isObject(event) || !("id" in event) || typeof event.id !== "string" || !("type" in event) || typeof event.type !== "string" || !("data" in event) || !isObject(event.data) || !("object" in event.data)) {
+  if (!isObject(event) || typeof event.id !== "string" || typeof event.type !== "string" || !isObject(event.data) || !("object" in event.data)) {
     return json({ error: "Signed webhook event is incomplete." }, 400);
   }
   const eventId = event.id;
-  if (processedStripeEvents.has(eventId)) return json({ received: true, duplicate: true });
+  if (dbHasProcessedStripeEvent(eventId)) return json({ received: true, duplicate: true });
+
   const pending = stripeEventTasks.get(eventId);
   if (pending) {
     try {
@@ -813,6 +2360,7 @@ async function stripeWebhook(request: Request): Promise<Response> {
       return json({ error: "Webhook processing failed; Stripe may retry." }, 500);
     }
   }
+
   const task = processStripeEvent(eventId, event.type, event.data.object);
   stripeEventTasks.set(eventId, task);
   try {
@@ -824,9 +2372,8 @@ async function stripeWebhook(request: Request): Promise<Response> {
   }
 }
 
-function storedLicenceForSession(sessionId: string): StoredLicence | null {
-  return [...issuedLicences.values()].find((licence) => licence.sessionId === sessionId) || null;
-}
+// ── Thanks & Resend Pages ────────────────────────────────────────────────────
+
 function htmlEscape(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
     if (character === "&") return "&amp;";
@@ -843,41 +2390,57 @@ function licencePage(record: StoredLicence, request: Request, heading = "Payment
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(heading)} — Stubhead</title><link rel="stylesheet" href="/styles.css"><script type="module" src="/thanks.ts"></script></head>
 <body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">ORDER / VERIFIED</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> ${htmlEscape(tier.name.toUpperCase())} · ${htmlEscape(tier.price.toUpperCase())}</p><h1>${htmlEscape(heading)}.<br><em>Your key is ready.</em></h1><p class="licence-intro">A signed ${htmlEscape(tier.name)} licence has been issued for <strong>${htmlEscape(record.email)}</strong>. Keep this key somewhere safe; it also unlocks syntax runs on uploaded files.</p><div class="licence-sheet"><div class="licence-meta"><span>LICENCE KEY / SBH1</span><span>EXPIRES ${htmlEscape(expiry)}</span></div><label class="visually-hidden" for="licence-key">Your Stubhead licence key</label><textarea id="licence-key" readonly spellcheck="false">${htmlEscape(record.key)}</textarea><div class="licence-actions"><button id="copy-licence" class="button button-primary" type="button">Copy key</button><button id="download-licence" class="button button-secondary" type="button">Download .licence</button><span id="licence-feedback" role="status" aria-live="polite"></span></div></div><p class="licence-note">The same key is available again at <a href="/resend?session_id=${encodeURIComponent(record.sessionId)}">your resend page</a>. Keep your original checkout email for support.</p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
-  const forwardedProto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
-  const secure = forwardedProto === "https" || new URL(request.url).protocol === "https:" ? "; Secure" : "";
-  const maxAge = Math.max(0, record.expiresAt - Math.floor(Date.now() / 1000));
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Set-Cookie": `sh_licence=${encodeURIComponent(record.key)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`,
+      "Set-Cookie": buildLicenceCookie(record.key, record.expiresAt, request),
     },
   });
 }
 
 function messagePage(status: number, title: string, message: string): Response {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(title)} — Stubhead</title><link rel="stylesheet" href="/styles.css"></head><body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">CHECKOUT / STATUS</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> NO KEY ISSUED</p><h1>${htmlEscape(title)}.</h1><p class="licence-intro">${htmlEscape(message)}</p><a class="back-link" href="/#pricing">← Review plans</a></main></div></body></html>`;
-  return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
 }
 
 async function thanks(request: Request, ip: string): Promise<Response> {
-  if (!rateAllowed(ip, "thanks", 10)) return messagePage(429, "Please wait a moment", "Too many verification requests came from this connection. Try again in a minute.");
+  if (!rateAllowed(ip, "thanks", 20)) {
+    return messagePage(429, "Please wait a moment", "Too many verification requests came from this connection. Try again in a minute.");
+  }
   const sessionId = new URL(request.url).searchParams.get("session_id") || "";
-  if (!/^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId)) return messagePage(400, "Checkout reference not recognised", "Use the checkout link from Stubhead and return with its session reference.");
+  if (!/^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId)) {
+    return messagePage(400, "Checkout reference not recognised", "Use the checkout link from Stubhead and return with its session reference.");
+  }
 
-  let record = storedLicenceForSession(sessionId);
+  let record = dbGetLicenceBySession(sessionId);
   for (let attempt = 0; !record && attempt < 40; attempt += 1) {
     await pause(250);
-    record = storedLicenceForSession(sessionId);
+    record = dbGetLicenceBySession(sessionId);
   }
-  if (record) return licencePage(record, request);
+  if (record) {
+    if (record.status !== "active") {
+      return messagePage(403, "Licence revoked", "This licence is no longer active because the payment was refunded or the subscription ended.");
+    }
+    return licencePage(record, request);
+  }
 
   if (Bun.env.STUBHEAD_STRIPE_CLI_FALLBACK === "1") {
     try {
       const purchase = await verifiedPurchase(sessionId);
-      if (!purchase) return messagePage(402, "Payment not verified", "No completed purchase for a supported Stubhead plan was found. Finish checkout, then return to this page.");
+      if (!purchase) {
+        return messagePage(402, "Payment not verified", "No completed purchase for a supported Stubhead plan was found. Finish checkout, then return to this page.");
+      }
       record = await createLicence(sessionId, purchase.email, purchase.tier);
       return licencePage(record, request);
     } catch {
@@ -888,13 +2451,24 @@ async function thanks(request: Request, ip: string): Promise<Response> {
 }
 
 function resend(request: Request, ip: string): Response {
-  if (!rateAllowed(ip, "resend", 10)) return messagePage(429, "Please wait a moment", "Too many resend requests came from this connection. Try again in a minute.");
+  if (!rateAllowed(ip, "resend", 20)) {
+    return messagePage(429, "Please wait a moment", "Too many resend requests came from this connection. Try again in a minute.");
+  }
   const sessionId = new URL(request.url).searchParams.get("session_id") || "";
-  if (!/^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId)) return messagePage(400, "Checkout reference not recognised", "Open the resend link from your original Stubhead checkout.");
-  const record = storedLicenceForSession(sessionId);
-  if (!record) return messagePage(404, "No licence found for this checkout", "Complete the payment verification first. If you have paid, return to the original thanks link.");
+  if (!/^cs_(?:test|live)_[A-Za-z0-9]+$/.test(sessionId)) {
+    return messagePage(400, "Checkout reference not recognised", "Open the resend link from your original Stubhead checkout.");
+  }
+  const record = dbGetLicenceBySession(sessionId);
+  if (!record) {
+    return messagePage(404, "No licence found for this checkout", "Complete the payment verification first. If you have paid, return to the original thanks link.");
+  }
+  if (record.status !== "active") {
+    return messagePage(403, "Licence revoked", "This licence is no longer active because the payment was refunded or the subscription ended.");
+  }
   return licencePage(record, request, "Your licence is here again");
 }
+
+// ── Static Assets & Router ───────────────────────────────────────────────────
 
 const mimeTypes: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
@@ -928,31 +2502,93 @@ async function serveStatic(request: Request): Promise<Response> {
   });
 }
 
+function matchPathParam(pathname: string, prefix: string): string | null {
+  if (!pathname.startsWith(prefix)) return null;
+  const raw = pathname.slice(prefix.length);
+  if (!raw || raw.includes("/")) return null;
+  try {
+    const decoded = decodeURIComponent(raw);
+    return decoded && !decoded.includes("/") ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handle(request: Request, ip: string): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
-  if (url.pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
-  if (url.pathname === "/resend" && request.method === "GET") return resend(request, ip);
-  if (url.pathname === "/api/inspect" && request.method === "POST") {
-    if (!rateAllowed(ip, "inspect", 12)) return json({ error: "Too many file inspections. Try again in a minute." }, 429);
+  const { pathname } = url;
+
+  if (pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
+  if (pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
+  if (pathname === "/resend" && request.method === "GET") return resend(request, ip);
+
+  if (pathname === "/api/inspect" && request.method === "POST") {
+    if (!rateAllowed(ip, "inspect", 20)) return json({ error: "Too many file inspections. Try again in a minute." }, 429);
     return inspectUpload(request);
   }
-  if (url.pathname === "/api/run" && request.method === "POST") {
-    if (!rateAllowed(ip, "run", 30)) return json({ error: "Too many runs. Try again in a minute." }, 429);
+  if (pathname === "/api/run" && request.method === "POST") {
+    if (!rateAllowed(ip, "run", 60)) return json({ error: "Too many runs. Try again in a minute." }, 429);
     return runSyntax(request);
   }
-  if (url.pathname === "/api/demo" && request.method === "GET") {
-    if (!rateAllowed(ip, "demo", 20)) return json({ error: "Too many demo loads. Try again in a minute." }, 429);
+  if (pathname === "/api/export" && request.method === "POST") {
+    if (!rateAllowed(ip, "export", 30)) return json({ error: "Too many export requests. Try again in a minute." }, 429);
+    return exportRun(request);
+  }
+  if (pathname === "/api/demo" && request.method === "GET") {
+    if (!rateAllowed(ip, "demo", 30)) return json({ error: "Too many demo loads. Try again in a minute." }, 429);
     return loadDemo();
   }
-  if (url.pathname === "/api/stripe-webhook" && request.method === "POST") return stripeWebhook(request);
-  if (url.pathname.startsWith("/api/")) return json({ error: "API route not found." }, 404);
+  if (pathname === "/api/stripe-webhook" && request.method === "POST") return stripeWebhook(request);
+
+  // Account / licence auth
+  if (pathname === "/api/me" && request.method === "GET") return handleMe(request);
+  if (pathname === "/api/activate" && request.method === "POST") {
+    if (!rateAllowed(ip, "activate", 30)) return json({ error: "Too many activation attempts. Try again in a minute." }, 429);
+    return handleActivate(request);
+  }
+  if (pathname === "/api/logout" && request.method === "POST") return handleLogout(request);
+
+  // Team seats
+  if (pathname === "/api/team/seats" && request.method === "GET") return listTeamSeats(request);
+  if (pathname === "/api/team/seats" && request.method === "POST") {
+    if (!rateAllowed(ip, "team_seats", 60)) return json({ error: "Too many seat requests. Try again in a minute." }, 429);
+    return createTeamSeat(request);
+  }
+  const seatId = matchPathParam(pathname, "/api/team/seats/");
+  if (seatId && request.method === "DELETE") return deleteTeamSeat(request, seatId);
+
+  // Saved projects
+  if (pathname === "/api/projects" && request.method === "GET") return listProjects(request);
+  if (pathname === "/api/projects" && request.method === "POST") {
+    if (!rateAllowed(ip, "projects", 60)) return json({ error: "Too many project requests. Try again in a minute." }, 429);
+    return createProject(request);
+  }
+  const projectId = matchPathParam(pathname, "/api/projects/");
+  if (projectId) {
+    if (request.method === "GET") return getProject(request, projectId);
+    if (request.method === "PUT") return updateProject(request, projectId);
+    if (request.method === "DELETE") return deleteProject(request, projectId);
+  }
+
+  // Batch execution
+  if (pathname === "/api/batch" && request.method === "GET") return listBatchJobs(request);
+  if (pathname === "/api/batch" && request.method === "POST") {
+    if (!rateAllowed(ip, "batch", 30)) return json({ error: "Too many batch requests. Try again in a minute." }, 429);
+    return createBatchJob(request);
+  }
+  const batchId = matchPathParam(pathname, "/api/batch/");
+  if (batchId && request.method === "GET") return getBatchJob(request, batchId);
+
+  if (pathname.startsWith("/api/")) return json({ error: "API route not found." }, 404);
   if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
   return serveStatic(request);
 }
 
+// ── Startup ──────────────────────────────────────────────────────────────────
+
 validatePlanConfiguration();
-await loadLicences();
+await initDatabase();
+
 setInterval(() => {
   const now = Date.now();
   for (const [id, record] of datasets) {

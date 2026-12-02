@@ -24,6 +24,7 @@ mod logistic;
 mod means;
 mod mixed;
 mod oneway;
+mod partial_corr;
 mod regression;
 mod reliability;
 mod roc;
@@ -64,6 +65,10 @@ pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
         }
         "CORRELATIONS" => {
             correlations::run(session, command)?;
+            Ok(true)
+        }
+        "PARTIAL" | "PARTIAL CORR" => {
+            partial_corr::run(session, command)?;
             Ok(true)
         }
         "REGRESSION" => {

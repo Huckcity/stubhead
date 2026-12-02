@@ -24,6 +24,22 @@ struct Stats {
 }
 
 impl Stats {
+    fn none() -> Self {
+        Stats {
+            mean: false,
+            se_mean: false,
+            stddev: false,
+            variance: false,
+            kurtosis: false,
+            se_kurt: false,
+            skewness: false,
+            se_skew: false,
+            range: false,
+            min: false,
+            max: false,
+            sum: false,
+        }
+    }
     fn defaults() -> Self {
         Stats {
             mean: true,
@@ -124,10 +140,17 @@ fn build(
 
     let mut stats = Stats::defaults();
     if let Some(tokens) = subs.get("STATISTICS") {
-        for word in words(tokens) {
-            stats.set(&word);
+        let ws = words(tokens);
+        if !ws.is_empty() {
+            stats = Stats::none();
+            for word in ws {
+                stats.set(&word);
+            }
         }
     }
+    let listwise = subs
+        .get("MISSING")
+        .is_some_and(|tokens| data::has_word(tokens, "LISTWISE"));
 
     let mut columns = vec!["".to_string(), "N".to_string()];
     if stats.mean {
@@ -168,13 +191,35 @@ fn build(
     }
 
     let mut table = Table::new("Descriptive Statistics", columns);
+    let listwise_cases: Option<Vec<usize>> = if listwise {
+        Some(
+            (0..data.n_cases())
+                .filter(|&c| {
+                    vars.iter()
+                        .all(|&v| data::case_usable(data, v, c, include_missing))
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
     for &idx in &vars {
         let var = &data.dict.vars[idx];
         // PSPP derives DESCRIPTIVES precision from the variable's format:
         // mean/variance/sum carry format decimals + 2, S.E./Std Dev + 3,
         // minimum and maximum print exactly as the variable does.
         let d = var_decimals(data, idx);
-        let m = moments_for(data, idx, include_missing);
+        let m = if let Some(ref cases) = listwise_cases {
+            let mut m = data::WMoments::new();
+            if let Some(values) = data::num_column(data, idx) {
+                for &c in cases {
+                    m.add(values[c], data::case_weight(data, c));
+                }
+            }
+            m
+        } else {
+            moments_for(data, idx, include_missing)
+        };
         let mut row = vec![Cell::Text(var.name.clone()), count_cell(m.n())];
         if stats.mean {
             row.push(num_cell(m.mean(), 2 + d));
@@ -189,13 +234,13 @@ fn build(
             row.push(num_cell(m.variance(), 2 + d));
         }
         if stats.kurtosis {
-            row.push(num_cell(m.kurtosis(), 2 + d));
+            row.push(num_cell(m.kurtosis_unbiased(), 2 + d));
         }
         if stats.se_kurt {
             row.push(num_cell(m.se_kurtosis(), 2 + d));
         }
         if stats.skewness {
-            row.push(num_cell(m.skewness(), 2 + d));
+            row.push(num_cell(m.skewness_unbiased(), 2 + d));
         }
         if stats.se_skew {
             row.push(num_cell(m.se_skewness(), 2 + d));
@@ -206,13 +251,16 @@ fn build(
             row.push(Cell::Text(".".into()));
         }
         if stats.min {
-            row.push(num_cell(m.min, d));
+            row.push(num_cell(if m.n() > 0.0 { m.min } else { f64::NAN }, d));
         }
         if stats.max {
-            row.push(num_cell(m.max, d));
+            row.push(num_cell(if m.n() > 0.0 { m.max } else { f64::NAN }, d));
         }
         if stats.sum {
-            row.push(num_cell(m.sum(), 2 + d));
+            row.push(num_cell(
+                if m.n() > 0.0 { m.sum() } else { f64::NAN },
+                2 + d,
+            ));
         }
         table.push_row(row);
     }

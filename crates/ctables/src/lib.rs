@@ -708,4 +708,71 @@ mod tests {
         assert_eq!(comp.rows[1][2], Cell::Empty);
         assert_eq!(comp.rows[1][3], Cell::Text("A".into()));
     }
+
+    #[test]
+    fn stacked_banner_comparetest_apa_and_unweighted_weighted_bases() {
+        let mut ds = Dataset::default();
+        ds.dict.vars.push(make_num_var("q", Measure::Nominal));
+        ds.dict.vars.push(make_str_var("region", 8));
+        ds.dict.vars.push(make_str_var("gender", 8));
+        ds.dict.vars.push(make_num_var("w", Measure::Scale));
+        ds.dict.weight = Some(3);
+
+        let mut q = Vec::new();
+        let mut reg = Vec::new();
+        let mut genders = Vec::new();
+        let mut w = Vec::new();
+        // 40 North (32 q=1, 8 q=2, weight 2.0) + 40 South (10 q=1, 30 q=2, weight 1.0)
+        for i in 0..80 {
+            let is_north = i < 40;
+            let is_male = (i % 2) == 0;
+            let qv = if is_north {
+                if i < 32 { 1.0 } else { 2.0 }
+            } else if i < 50 {
+                1.0
+            } else {
+                2.0
+            };
+            q.push(qv);
+            reg.push(Some(if is_north { "North" } else { "South" }.to_string()));
+            genders.push(Some(if is_male { "Male" } else { "Female" }.to_string()));
+            w.push(if is_north { 2.0 } else { 1.0 });
+        }
+        ds.columns.push(Column {
+            values: ColumnValues::Num(q),
+        });
+        ds.columns.push(Column {
+            values: ColumnValues::Str(reg),
+        });
+        ds.columns.push(Column {
+            values: ColumnValues::Str(genders),
+        });
+        ds.columns.push(Column {
+            values: ColumnValues::Num(w),
+        });
+        ds.dict.n_cases = 80;
+
+        let tables = run_ctables(
+            ds,
+            "/TABLE q [UNWEIGHTED COUNT F8.0, WEIGHTED COUNT F8.0, COLPCT.COUNT PCT40.1] BY region + gender \
+             /CATEGORIES VARIABLES=q TOTAL=YES POSITION=BEFORE \
+             /COMPARETEST TYPE=PROP ALPHA=0.05 ADJUST=NONE APA=YES",
+        );
+        assert_eq!(tables.len(), 1);
+        let t = &tables[0];
+        // Stacked banner headers carry (A)/(B) per banner group (string categories sort alphabetically)
+        assert!(t.column_titles.iter().any(|h| h.contains("North (A)")));
+        assert!(t.column_titles.iter().any(|h| h.contains("South (B)")));
+        assert!(t.column_titles.iter().any(|h| h.contains("Female (A)")));
+        assert!(t.column_titles.iter().any(|h| h.contains("Male (B)")));
+        // Total row: North unweighted=40, weighted=80
+        assert_eq!(t.rows[0][1], Cell::Text("Total".into()));
+        assert_eq!(t.rows[0][2], Cell::Num(40.0, 0));
+        assert_eq!(t.rows[0][3], Cell::Num(80.0, 0));
+        // q=1.00 row: North beats South -> significance letter "B" on Column % (col 4), NOT on Unweighted Count (col 2)
+        assert_eq!(t.rows[1][2], Cell::Num(32.0, 0));
+        assert_eq!(t.rows[1][4], Cell::Text("80.0% B".into()));
+        // Footnotes include multi-banner Comparison groups legend
+        assert!(t.footnotes.iter().any(|f| f.contains("Comparison groups:")));
+    }
 }

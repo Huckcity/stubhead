@@ -466,6 +466,27 @@ fn parse_stat_list(tokens: &[Token]) -> Result<Vec<StatSpec>> {
 
         let kind = match word.as_str() {
             "COUNT" => StatKind::Count,
+            "UCOUNT" | "UNWEIGHTED.COUNT" | "UNWEIGHTED_COUNT" | "UNWEIGHTEDCOUNT" => {
+                StatKind::UnweightedCount
+            }
+            "UNWEIGHTED" => {
+                let _ = cur.eat_word("COUNT") || cur.eat_word("VALIDN") || cur.eat_word("N");
+                StatKind::UnweightedCount
+            }
+            "WCOUNT" | "WEIGHTED.COUNT" | "WEIGHTED_COUNT" | "WEIGHTEDCOUNT" => {
+                StatKind::WeightedCount
+            }
+            "WEIGHTED" => {
+                let _ = cur.eat_word("COUNT");
+                StatKind::WeightedCount
+            }
+            "EFFBASE" | "EFFECTIVE.BASE" | "EFFECTIVE_BASE" | "EFFECTIVEBASE" => {
+                StatKind::EffectiveBase
+            }
+            "EFFECTIVE" => {
+                let _ = cur.eat_word("BASE");
+                StatKind::EffectiveBase
+            }
             "RESPONSES" | "RESPONSE" => StatKind::Responses,
             "COLPCT.COUNT" | "COLPCT" | "LAYERCOLPCT.COUNT" | "LAYERCOLPCT" => StatKind::ColPct,
             "ROWPCT.COUNT" | "ROWPCT" | "LAYERROWPCT.COUNT" | "LAYERROWPCT" => StatKind::RowPct,
@@ -1065,6 +1086,15 @@ fn parse_pproperties(tokens: &[Token]) -> Result<PPropertiesSpec> {
 fn parse_simple_stat_keyword(upper: &str) -> Option<StatKind> {
     match upper {
         "COUNT" => Some(StatKind::Count),
+        "UCOUNT" | "UNWEIGHTED.COUNT" | "UNWEIGHTED_COUNT" | "UNWEIGHTEDCOUNT" => {
+            Some(StatKind::UnweightedCount)
+        }
+        "WCOUNT" | "WEIGHTED.COUNT" | "WEIGHTED_COUNT" | "WEIGHTEDCOUNT" => {
+            Some(StatKind::WeightedCount)
+        }
+        "EFFBASE" | "EFFECTIVE.BASE" | "EFFECTIVE_BASE" | "EFFECTIVEBASE" => {
+            Some(StatKind::EffectiveBase)
+        }
         "RESPONSES" | "RESPONSE" => Some(StatKind::Responses),
         "COLPCT" | "COLPCT.COUNT" => Some(StatKind::ColPct),
         "ROWPCT" | "ROWPCT.COUNT" => Some(StatKind::RowPct),
@@ -1343,6 +1373,24 @@ fn parse_compare_test(tokens: &[Token]) -> Result<CompareTestSpec> {
                 cur.eat_punct('=');
                 if let Some(w) = cur.next_word() {
                     spec.merge = w.eq_ignore_ascii_case("YES");
+                }
+            }
+            "APA" => {
+                cur.eat_punct('=');
+                if let Some(w) = cur.next_word() {
+                    let yes = w.eq_ignore_ascii_case("YES");
+                    spec.apa = yes;
+                    if yes {
+                        spec.merge = true;
+                    }
+                }
+            }
+            "MINBASE" => {
+                cur.eat_punct('=');
+                if let Some(mb) = cur.next_signed_number()
+                    && mb >= 0.0
+                {
+                    spec.min_base = mb;
                 }
             }
             _ => {

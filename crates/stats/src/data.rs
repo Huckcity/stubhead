@@ -329,6 +329,7 @@ impl WMoments {
     pub fn sum(&self) -> f64 {
         self.swx
     }
+    #[allow(dead_code)]
     pub fn skewness(&self) -> f64 {
         if self.sw < 3.0 || self.min == self.max {
             return f64::NAN;
@@ -341,6 +342,7 @@ impl WMoments {
         (s3 / self.sw) / m2.powf(1.5)
     }
     /// Excess kurtosis, as SPSS reports it.
+    #[allow(dead_code)]
     pub fn kurtosis(&self) -> f64 {
         if self.sw < 4.0 || self.min == self.max {
             return f64::NAN;

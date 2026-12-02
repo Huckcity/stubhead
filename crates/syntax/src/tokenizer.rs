@@ -55,6 +55,29 @@ fn lex_text(cleaned: &str) -> Result<Vec<Token>> {
         if c == '\n' {
             line += 1;
             i += 1;
+            if !at_command_start {
+                // In SPSS syntax, a blank line terminates the current command
+                // (except inside DEFINE ... !ENDDEFINE macro bodies).
+                let in_define = tokens[command_start..]
+                    .first()
+                    .is_some_and(|t| t.is_word("DEFINE"));
+                if !in_define {
+                    let mut j = i;
+                    while j < bytes.len()
+                        && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == '\n' {
+                        tokens.push(Token {
+                            kind: TokenKind::End,
+                            line: line - 1,
+                        });
+                        command_start = tokens.len();
+                        at_command_start = true;
+                    }
+                }
+            }
             continue;
         }
         if c.is_whitespace() {

@@ -11,6 +11,7 @@ pub mod charts;
 pub mod doc;
 pub mod html;
 pub mod light;
+pub mod pdf;
 pub mod spv;
 pub mod xlsx;
 pub mod xml;
@@ -21,6 +22,7 @@ pub use doc::{DocItem, Document, Heading};
 pub use html::{
     cell_text, chart_to_html, document_to_html, html_escape, items_to_html, table_to_html,
 };
+pub use pdf::{write_pdf, write_pdf_file};
 pub use spv::{read_spv, read_spv_file, write_spv, write_spv_file};
 pub use xlsx::{write_xlsx, write_xlsx_file};
 

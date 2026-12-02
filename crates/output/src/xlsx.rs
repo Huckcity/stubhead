@@ -10,7 +10,7 @@ use std::path::Path;
 
 use stubhead_core::{Cell, Chart, ChartKind, Error, Result, Table};
 
-use crate::charts::chart_kind_label;
+use crate::charts::{chart_kind_label, fmt_tick};
 use crate::doc::{DocItem, Document};
 use crate::xml::{escape_attr, escape_text};
 use crate::zip::ZipWriter;
@@ -256,7 +256,7 @@ fn chart_to_table(chart: &Chart) -> Table {
                 t
             }
         }
-        ChartKind::Scatter | ChartKind::Boxplot | ChartKind::QqPlot => {
+        ChartKind::Scatter => {
             if chart.series.len() <= 1 {
                 let mut t = Table::new(title, vec![x_hdr, y_hdr]);
                 if let Some(s) = chart.series.first() {
@@ -268,6 +268,93 @@ fn chart_to_table(chart: &Chart) -> Table {
                 t
             } else {
                 let mut t = Table::new(title, vec!["Series".to_string(), x_hdr, y_hdr]);
+                for (si, s) in chart.series.iter().enumerate() {
+                    let name = if s.name.is_empty() {
+                        format!("Series {}", si + 1)
+                    } else {
+                        s.name.clone()
+                    };
+                    let n = s.x.len().min(s.y.len());
+                    for r in 0..n {
+                        t.push_row(vec![
+                            Cell::Text(name.clone()),
+                            num_cell(s.x[r]),
+                            num_cell(s.y[r]),
+                        ]);
+                    }
+                }
+                t
+            }
+        }
+        ChartKind::Boxplot => {
+            let mut t = Table::new(
+                title,
+                vec![
+                    "Group".to_string(),
+                    "Min Whisker".to_string(),
+                    "Q1".to_string(),
+                    "Median".to_string(),
+                    "Q3".to_string(),
+                    "Max Whisker".to_string(),
+                    "Outliers".to_string(),
+                ],
+            );
+            for (si, s) in chart.series.iter().enumerate() {
+                let group = if !s.name.is_empty() {
+                    s.name.clone()
+                } else if let Some(cat) = s.categories.first().filter(|c| !c.is_empty()) {
+                    cat.clone()
+                } else {
+                    format!("Group {}", si + 1)
+                };
+                let outliers: Vec<String> =
+                    s.x.iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(fmt_tick)
+                        .collect();
+                let outlier_cell = if outliers.is_empty() {
+                    Cell::Empty
+                } else {
+                    Cell::Text(outliers.join(", "))
+                };
+                t.push_row(vec![
+                    Cell::Text(group),
+                    s.y.first().copied().map_or(Cell::Empty, num_cell),
+                    s.y.get(1).copied().map_or(Cell::Empty, num_cell),
+                    s.y.get(2).copied().map_or(Cell::Empty, num_cell),
+                    s.y.get(3).copied().map_or(Cell::Empty, num_cell),
+                    s.y.get(4).copied().map_or(Cell::Empty, num_cell),
+                    outlier_cell,
+                ]);
+            }
+            t
+        }
+        ChartKind::QqPlot => {
+            if chart.series.len() <= 1 {
+                let mut t = Table::new(
+                    title,
+                    vec![
+                        "Theoretical Quantile".to_string(),
+                        "Observed Value".to_string(),
+                    ],
+                );
+                if let Some(s) = chart.series.first() {
+                    let n = s.x.len().min(s.y.len());
+                    for r in 0..n {
+                        t.push_row(vec![num_cell(s.x[r]), num_cell(s.y[r])]);
+                    }
+                }
+                t
+            } else {
+                let mut t = Table::new(
+                    title,
+                    vec![
+                        "Series".to_string(),
+                        "Theoretical Quantile".to_string(),
+                        "Observed Value".to_string(),
+                    ],
+                );
                 for (si, s) in chart.series.iter().enumerate() {
                     let name = if s.name.is_empty() {
                         format!("Series {}", si + 1)
@@ -663,5 +750,49 @@ mod tests {
         assert!(sheet2.contains("<v>10.5</v>"));
         assert!(sheet2.contains("<v>14.25</v>"));
         assert!(sheet2.contains("Chart kind: Bar"));
+    }
+
+    #[test]
+    fn workbook_exports_boxplot_and_qq_sheets() {
+        use stubhead_core::ChartSeries;
+        let bp = Chart::new(ChartKind::Boxplot, "Score Spread", "Group", "Score").with_series(
+            ChartSeries {
+                name: "Cohort A".into(),
+                categories: vec![],
+                x: vec![-5.0, 48.5],
+                y: vec![2.0, 10.0, 16.0, 24.0, 35.0],
+            },
+        );
+        let qq = Chart::new(
+            ChartKind::QqPlot,
+            "Normal Q-Q",
+            "Theoretical Quantiles",
+            "Observed Values",
+        )
+        .with_series(ChartSeries {
+            name: "Residuals".into(),
+            categories: vec![],
+            x: vec![-1.28, 0.0, 1.28],
+            y: vec![-2.5, 0.1, 2.6],
+        });
+        let doc = Document::new()
+            .with(DocItem::Chart(bp))
+            .with(DocItem::Chart(qq));
+        let bytes = write_xlsx(&doc).unwrap();
+        let archive = ZipArchive::read(&bytes).unwrap();
+        let sheet1 = std::str::from_utf8(archive.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(sheet1.contains("Min Whisker"));
+        assert!(sheet1.contains("Max Whisker"));
+        assert!(sheet1.contains("Outliers"));
+        assert!(sheet1.contains("Cohort A"));
+        assert!(sheet1.contains("-5, 48.5"));
+        assert!(sheet1.contains("Chart kind: Boxplot"));
+
+        let sheet2 = std::str::from_utf8(archive.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
+        assert!(sheet2.contains("Theoretical Quantile"));
+        assert!(sheet2.contains("Observed Value"));
+        assert!(sheet2.contains("<v>-1.28</v>"));
+        assert!(sheet2.contains("<v>2.6</v>"));
+        assert!(sheet2.contains("Chart kind: Q-Q Plot"));
     }
 }

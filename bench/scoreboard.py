@@ -54,6 +54,7 @@ def main(argv):
         "judge_spv",
         "judge_charts",
         "judge_pdf",
+        "judge_desktop",
         "judge_web",
         "judge_e2e",
     ]:

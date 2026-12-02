@@ -10,6 +10,9 @@ members = [
     "crates/cli",
     "crates/licence",
 ]
+exclude = [
+    "desktop/src-tauri",
+]
 
 [workspace.package]
 version = "0.3.0"

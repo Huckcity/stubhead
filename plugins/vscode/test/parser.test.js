@@ -33,11 +33,11 @@ const plain = tablesFromCsv("a,b\n1,2\n");
 assert.deepStrictEqual(plain[0].headers, ["a", "b"]);
 assert.deepStrictEqual(plain[0].rows, [["1", "2"]]);
 
-// Validate package.json v0.2.0 and TextMate grammar coverage for M2+M3 procedures
+// Validate package.json v0.3.0 and TextMate grammar coverage for M2+M3 procedures
 const fs = require("node:fs");
 const path = require("node:path");
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
-assert.strictEqual(pkg.version, "0.2.0");
+assert.strictEqual(pkg.version, "0.3.0");
 
 const grammar = JSON.parse(
   fs.readFileSync(path.join(__dirname, "..", "syntaxes", "stubhead-sps.tmLanguage.json"), "utf8")

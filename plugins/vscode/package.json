@@ -1,15 +1,29 @@
 {
   "name": "stubhead-sps",
-  "displayName": "Stubhead — SPSS syntax",
-  "description": "Syntax highlighting and one-key runs for SPSS .sps files using the Stubhead engine.",
-  "version": "0.2.0",
-  "publisher": "huckcity",
+  "displayName": "Stubhead — SPSS Syntax (.sps)",
+  "description": "Syntax highlighting and one-key execution for SPSS .sps syntax files, CTABLES, and MRSETS using the Stubhead statistics engine.",
+  "version": "0.3.0",
+  "publisher": "stubhead",
   "license": "AGPL-3.0-or-later",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#F5F2E9",
+    "theme": "light"
+  },
+  "homepage": "https://stubhead.com/",
+  "bugs": {
+    "url": "https://github.com/Huckcity/stubhead/issues",
+    "email": "support@stubhead.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Huckcity/stubhead.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": ["Programming Languages", "Data Science"],
-  "keywords": ["spss", "sps", "sav", "statistics", "stubhead"],
+  "keywords": ["spss", "sps", "sav", "zsav", "spv", "ctables", "mrsets", "statistics", "pspp", "stubhead"],
   "main": "./src/extension.js",
   "activationEvents": ["onLanguage:stubhead-sps"],
   "contributes": {

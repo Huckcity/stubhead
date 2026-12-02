@@ -757,8 +757,170 @@ def run_suite(json_out: str | None) -> int:
                 and st_trav2 == 404,
                 f"index={st_idx} css={st_css} app={st_app} trav=({st_trav1},{st_trav2})",
             )
+
+            # 17. Navigation links on index page
+            idx_html = idx_raw.decode("utf-8", errors="replace")
+            judge.check(
+                "index_links_compare_migrate_and_legal",
+                all(
+                    href in idx_html
+                    for href in ('href="/compare"', 'href="/migrate"', 'href="/terms"', 'href="/privacy"', 'href="/refunds"')
+                ),
+                "index links /compare, /migrate, /terms, /privacy, /refunds",
+            )
+
+            # 18. /compare page (verified scoreboard numbers + honesty rules, no IBM head-to-head claim)
+            st_cmp, _, cmp_raw = http_req(port, "GET", "/compare")
+            cmp_html = cmp_raw.decode("utf-8", errors="replace")
+            cmp_lower = cmp_html.lower()
+            required_scoreboard_tokens = [
+                "186",
+                "188",
+                "373",
+                "50.4%",
+                "1,252",
+                "24",
+                "62",
+                "90",
+                "65,172",
+                "bench/scoreboard.py",
+                "github.com/Huckcity/stubhead",
+                "Where IBM SPSS still has more",
+                "Where Stubhead beats the incumbent",
+            ]
+            has_all_cmp_tokens = all(tok in cmp_html for tok in required_scoreboard_tokens)
+            forbids_ibm_h2h = (
+                "do not hold an ibm spss" in cmp_lower
+                and "head-to-head against ibm spss" not in cmp_lower
+                and "benchmarked against ibm spss" not in cmp_lower
+                and "verified against ibm spss" not in cmp_lower
+            )
+            judge.check(
+                "compare_page_verified_numbers_and_honesty",
+                st_cmp == 200 and has_all_cmp_tokens and forbids_ibm_h2h,
+                f"status={st_cmp} tokens={has_all_cmp_tokens} honest={forbids_ibm_h2h}",
+            )
+
+            # 19. /migrate page (HOST/INCLUDE guidance, CLI commands, /api/batch)
+            st_mig, _, mig_raw = http_req(port, "GET", "/migrate")
+            mig_html = mig_raw.decode("utf-8", errors="replace")
+            required_mig_tokens = [
+                "HOST",
+                "INCLUDE",
+                "INSERT",
+                "stubhead vars",
+                "stubhead savdump",
+                "stubhead run",
+                "stubhead spv",
+                "stubhead licence activate",
+                "CTABLES",
+                "MRSETS",
+                "/api/batch",
+                "Authorization: Bearer",
+            ]
+            mig_ok = all(tok in mig_html for tok in required_mig_tokens)
+            judge.check(
+                "migrate_page_guidance_and_commands",
+                st_mig == 200 and mig_ok,
+                f"status={st_mig} tokens={mig_ok}",
+            )
+
+            # 20. Legal pages (/terms, /privacy, /refunds): ALGD LTD, NI744090, support@stubhead.com, no VAT line
+            legal_results = []
+            for path in ("/terms", "/privacy", "/refunds"):
+                st_leg, _, leg_raw = http_req(port, "GET", path)
+                leg_html = leg_raw.decode("utf-8", errors="replace")
+                ok_leg = (
+                    st_leg == 200
+                    and "ALGD LTD" in leg_html
+                    and "NI744090" in leg_html
+                    and "support@stubhead.com" in leg_html
+                    and re.search(r"\bVAT\b", leg_html, flags=re.IGNORECASE) is None
+                )
+                legal_results.append((path, st_leg, ok_leg))
+            judge.check(
+                "legal_pages_terms_privacy_refunds",
+                all(ok for _, _, ok in legal_results),
+                ", ".join(f"{p}:{st}/{'ok' if ok else 'bad'}" for p, st, ok in legal_results),
+            )
+
+            # 21. Test-mode server rejects validly signed webhook with livemode=true -> 400
+            st_lm, lm_body = post_webhook(
+                {
+                    "id": f"evt_livemode_mismatch_{uuid.uuid4().hex[:8]}",
+                    "type": "checkout.session.completed",
+                    "livemode": True,
+                    "data": {"object": {}},
+                }
+            )
+            judge.check(
+                "webhook_rejects_livemode_mismatch",
+                st_lm == 400 and "livemode" in str(lm_body.get("error", "")).lower(),
+                f"status={st_lm} body={lm_body}",
+            )
         finally:
             srv.stop()
+
+    # 22. Live-mode guard: live buy.stripe.com URLs without ALLOW_LIVE=1 must refuse to start (exit non-zero)
+    with tempfile.TemporaryDirectory(prefix="stubhead-live-guard-") as live_dir:
+        live_env = dict(os.environ)
+        live_env.update(
+            {
+                "PORT": str(free_port()),
+                "STUBHEAD_BIN": stubhead_bin,
+                "STUBHEAD_DATA_DIR": live_dir,
+                "STUBHEAD_STRIPE_WEBHOOK_SECRET": webhook_secret,
+                "STUBHEAD_SIGNING_KEY_PATH": signing_key,
+                "STUBHEAD_PRICE_PRO": "price_liveGuardPro001",
+                "STUBHEAD_PAYMENT_LINK_ID_PRO": "plink_liveGuardPro001",
+                "STUBHEAD_PAYMENT_LINK_PRO": "https://buy.stripe.com/liveGuardPro001",
+                "STUBHEAD_PRICE_TEAM": "price_liveGuardTeam001",
+                "STUBHEAD_PAYMENT_LINK_ID_TEAM": "plink_liveGuardTeam001",
+                "STUBHEAD_PAYMENT_LINK_TEAM": "https://buy.stripe.com/liveGuardTeam001",
+                "STUBHEAD_PRICE_SITE": "price_liveGuardSite001",
+                "STUBHEAD_PAYMENT_LINK_ID_SITE": "plink_liveGuardSite001",
+                "STUBHEAD_PAYMENT_LINK_SITE": "https://buy.stripe.com/liveGuardSite001",
+            }
+        )
+        live_env.pop("ALLOW_LIVE", None)
+        live_env.pop("FLY_APP_NAME", None)
+        live_env.pop("NODE_ENV", None)
+        live_proc = subprocess.run(
+            [bun, str(SITE_DIR / "server.ts")],
+            cwd=str(SITE_DIR),
+            env=live_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        live_combined = (live_proc.stdout + "\n" + live_proc.stderr).strip()
+        judge.check(
+            "live_mode_refuses_without_allow_live",
+            live_proc.returncode != 0 and "ALLOW_LIVE" in live_combined,
+            f"rc={live_proc.returncode}",
+        )
+
+    # 23. Python SDK smoke check (plugins/python/tests)
+    py_env = dict(os.environ)
+    py_env["STUBHEAD_BIN"] = stubhead_bin
+    existing_pypath = py_env.get("PYTHONPATH", "")
+    py_pkg_dir = str(ROOT / "plugins" / "python")
+    py_env["PYTHONPATH"] = f"{py_pkg_dir}{os.pathsep}{existing_pypath}" if existing_pypath else py_pkg_dir
+    py_proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "plugins" / "python" / "tests"), "-v"],
+        cwd=str(ROOT),
+        env=py_env,
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+    )
+    py_combined = (py_proc.stdout + "\n" + py_proc.stderr).strip()
+    py_ran = re.search(r"Ran (\d+) tests?", py_combined)
+    judge.check(
+        "python_sdk_unittest_suite",
+        py_proc.returncode == 0 and py_ran is not None and int(py_ran.group(1)) >= 1,
+        f"rc={py_proc.returncode} {py_ran.group(0) if py_ran else 'no-summary'}",
+    )
 
     passed = sum(1 for c in judge.checks if c["passed"])
     total = len(judge.checks)

@@ -1435,8 +1435,8 @@ async function exportRun(request: Request): Promise<Response> {
     return json({ error: "A datasetId and syntax string are required." }, 400);
   }
   const format = payload.format;
-  if (format !== "xlsx" && format !== "spv" && format !== "html" && format !== "csv") {
-    return json({ error: "Format must be xlsx, spv, html, or csv." }, 400);
+  if (format !== "xlsx" && format !== "spv" && format !== "pdf" && format !== "html" && format !== "csv") {
+    return json({ error: "Format must be xlsx, spv, pdf, html, or csv." }, 400);
   }
   const userSyntax = payload.syntax;
   if (new TextEncoder().encode(userSyntax).byteLength > MAX_SYNTAX_BYTES) {
@@ -1476,14 +1476,16 @@ async function exportRun(request: Request): Promise<Response> {
         },
       });
     }
-    const flag = format === "xlsx" ? "--xlsx" : "--spv";
+    const flag = format === "xlsx" ? "--xlsx" : format === "spv" ? "--spv" : "--pdf";
     const res = await runStubhead(["run", scriptPath, "--data", datasetPath, flag, outPath], record.directory);
     if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
     const bytes = await Bun.file(outPath).arrayBuffer();
     const mime =
       format === "xlsx"
         ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        : "application/octet-stream";
+        : format === "pdf"
+          ? "application/pdf"
+          : "application/octet-stream";
     return new Response(bytes, {
       headers: {
         "Content-Type": mime,
@@ -2490,7 +2492,7 @@ function legalPage(title: string, eyebrow: string, paragraphs: string[]): Respon
   const body = paragraphs.map((p) => `<p class="licence-intro">${p}</p>`).join("\n");
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(title)} — Stubhead</title><link rel="stylesheet" href="/styles.css"></head>
-<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">${htmlEscape(eyebrow)}</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> LEGAL / ALGD LTD</p><h1>${htmlEscape(title)}.</h1>${body}<p class="licence-note"><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="${BILLING_PORTAL_URL}" rel="noopener">Billing portal</a></p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
+<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">${htmlEscape(eyebrow)}</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> LEGAL / ALGD LTD</p><h1>${htmlEscape(title)}.</h1>${body}<p class="licence-note"><a href="/compare">Compare</a> · <a href="/migrate">Migrate</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="${BILLING_PORTAL_URL}" rel="noopener">Billing portal</a></p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
@@ -2558,6 +2560,21 @@ async function serveStatic(request: Request): Promise<Response> {
   });
 }
 
+async function serveStaticHtml(filename: string): Promise<Response> {
+  const filePath = resolve(PUBLIC_DIR, filename);
+  if (!filePath.startsWith(`${PUBLIC_DIR}${sep}`)) return new Response("Not found", { status: 404 });
+  const file = Bun.file(filePath);
+  if (!(await file.exists())) return new Response("Not found", { status: 404 });
+  return new Response(file, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
 function matchPathParam(pathname: string, prefix: string): string | null {
   if (!pathname.startsWith(prefix)) return null;
   const raw = pathname.slice(prefix.length);
@@ -2577,6 +2594,12 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if (pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
   if (pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
   if (pathname === "/resend" && request.method === "GET") return resend(request, ip);
+  if ((pathname === "/compare" || pathname === "/compare/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("compare.html");
+  }
+  if ((pathname === "/migrate" || pathname === "/migrate/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("migrate.html");
+  }
   if ((pathname === "/terms" || pathname === "/terms/") && (request.method === "GET" || request.method === "HEAD")) return termsPage();
   if ((pathname === "/privacy" || pathname === "/privacy/") && (request.method === "GET" || request.method === "HEAD")) return privacyPage();
   if ((pathname === "/refunds" || pathname === "/refunds/") && (request.method === "GET" || request.method === "HEAD")) return refundsPage();

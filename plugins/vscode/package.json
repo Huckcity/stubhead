@@ -2,7 +2,7 @@
   "name": "stubhead-sps",
   "displayName": "Stubhead — SPSS syntax",
   "description": "Syntax highlighting and one-key runs for SPSS .sps files using the Stubhead engine.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "huckcity",
   "license": "AGPL-3.0-or-later",
   "engines": {

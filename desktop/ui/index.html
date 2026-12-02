@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Stubhead — Survey Syntax Workbench</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar" role="banner">
+        <div class="brand">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <div class="brand-copy">
+            <span class="brand-name">stubhead</span>
+            <span class="eyebrow">OFFLINE DESKTOP WORKBENCH</span>
+          </div>
+        </div>
+
+        <div class="topbar-summary">
+          <span class="eyebrow">ACTIVE WORKSPACE</span>
+          <p id="dataset-summary" class="summary-text">Open a survey file or load the 500-case demo.</p>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-open-file" class="button button-secondary" type="button">Open .sav / .spv…</button>
+          <button id="btn-load-demo" class="button button-primary" type="button">500-case Demo</button>
+          <span class="topbar-divider" aria-hidden="true"></span>
+          <button id="btn-licence" class="licence-pill" type="button" aria-haspopup="dialog">
+            <span id="licence-badge" class="pill-badge">DEMO</span>
+            <span id="licence-label" class="pill-text">Offline Licence</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workbench-grid">
+        <aside class="panel source-panel" aria-labelledby="source-heading">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">01 / SOURCE</p>
+              <h2 id="source-heading">Variable Dictionary</h2>
+            </div>
+            <span id="source-status" class="status-chip">NO FILE</span>
+          </div>
+
+          <div id="source-empty" class="empty-card">
+            <span class="empty-mark" aria-hidden="true">∅</span>
+            <p>Your dictionary appears here.</p>
+            <small>Open a local <code>.sav</code>, <code>.zsav</code>, <code>.por</code> or <code>.spv</code> file, or start with the embedded 500-case demo.</small>
+          </div>
+
+          <div id="dataset-detail" hidden>
+            <div class="dataset-meta-row">
+              <span id="dataset-file-name" class="mono-strong"></span>
+              <span id="dataset-case-count" class="fact-accent"></span>
+            </div>
+            <p id="dataset-file-label" class="dataset-file-label" hidden></p>
+
+            <div class="section-rule">
+              <span>DICTIONARY</span>
+              <span id="variable-count">0 VARIABLES</span>
+            </div>
+            <ul id="variable-list" class="variable-list" aria-label="Variable dictionary"></ul>
+
+            <details id="preview-section" class="preview-section">
+              <summary>
+                <span>DATA PREVIEW (FIRST 200 ROWS)</span>
+                <span id="preview-count">0 shown</span>
+              </summary>
+              <div id="preview-table-wrap" class="table-scroll preview-scroll"></div>
+            </details>
+          </div>
+
+          <div id="spv-detail" hidden>
+            <div class="dataset-meta-row">
+              <span id="spv-file-name" class="mono-strong"></span>
+              <span id="spv-item-count" class="fact-accent"></span>
+            </div>
+            <div class="section-rule">
+              <span>SPV ARCHIVE OUTLINE</span>
+              <span>READ-ONLY</span>
+            </div>
+            <ul id="spv-outline" class="variable-list" aria-label="SPV archive outline"></ul>
+          </div>
+
+          <p id="source-error" class="inline-error" role="alert" hidden></p>
+        </aside>
+
+        <section class="panel syntax-panel" aria-labelledby="syntax-heading">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">02 / INSTRUCTIONS</p>
+              <h2 id="syntax-heading">Syntax (.sps)</h2>
+            </div>
+            <span class="syntax-hint">Ctrl / ⌘ + Enter to run</span>
+          </div>
+
+          <label class="visually-hidden" for="syntax-editor">SPSS syntax editor</label>
+          <textarea
+            id="syntax-editor"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            placeholder="DESCRIPTIVES VARIABLES=age income satisfaction."
+          >DESCRIPTIVES VARIABLES=age income satisfaction.
+CTABLES /TABLE region [C] BY satisfaction [C][COUNT F40.0, ROWPCT.COUNT PCT40.1].</textarea>
+
+          <div class="editor-foot">
+            <div class="sample-strip" aria-label="SPSS syntax presets">
+              <span class="sample-label">PRESETS</span>
+              <button class="sample-button" type="button" data-sample="descriptives">DESCRIPTIVES</button>
+              <button class="sample-button" type="button" data-sample="frequencies">FREQUENCIES</button>
+              <button class="sample-button" type="button" data-sample="crosstabs">CROSSTABS</button>
+              <button class="sample-button" type="button" data-sample="ttest">T-TEST</button>
+              <button class="sample-button" type="button" data-sample="regression">REGRESSION</button>
+              <button class="sample-button" type="button" data-sample="ctables">CTABLES</button>
+              <button class="sample-button" type="button" data-sample="oneway">ONEWAY</button>
+              <button class="sample-button" type="button" data-sample="graph">GRAPH</button>
+            </div>
+            <button id="btn-run" class="button button-crimson run-button" type="button" disabled>
+              <span aria-hidden="true">▶</span> Run syntax
+            </button>
+          </div>
+          <p id="run-status" class="run-status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel output-panel" aria-labelledby="output-heading">
+          <div class="panel-heading output-heading-row">
+            <div>
+              <p class="eyebrow">03 / RESULTS</p>
+              <h2 id="output-heading">Output</h2>
+            </div>
+
+            <div class="output-toolbar">
+              <div class="view-tabs" role="tablist" aria-label="Output view mode">
+                <button id="tab-formatted" class="view-tab is-active" type="button" role="tab" aria-selected="true" disabled>Formatted</button>
+                <button id="tab-csv" class="view-tab" type="button" role="tab" aria-selected="false" disabled>Raw CSV</button>
+              </div>
+              <div class="export-group" aria-label="Export output">
+                <button class="button button-small button-quiet" type="button" data-export="csv" disabled>CSV</button>
+                <button class="button button-small button-quiet" type="button" data-export="html" disabled>HTML</button>
+                <button class="button button-small button-quiet" type="button" data-export="xlsx" disabled>XLSX</button>
+                <button class="button button-small button-quiet" type="button" data-export="spv" disabled>SPV</button>
+                <button class="button button-small button-quiet" type="button" data-export="pdf" disabled>PDF</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="output-empty" class="output-empty">
+            <div class="output-rule" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+            <p>Tables and vector charts land here.</p>
+            <small>Load the 500-case demo or open a dataset, then press Ctrl / ⌘ + Enter.</small>
+          </div>
+
+          <div id="output-error" class="output-error" role="alert" hidden>
+            <span class="error-mark" aria-hidden="true">!</span>
+            <div class="error-body">
+              <strong id="output-error-title">Run did not complete</strong>
+              <p id="output-error-message"></p>
+              <button id="btn-error-activate" class="button button-small button-crimson" type="button" hidden>
+                Activate offline licence…
+              </button>
+            </div>
+          </div>
+
+          <div id="output-results" hidden>
+            <p id="output-meta" class="output-meta" role="status" aria-live="polite"></p>
+            <ul id="diagnostics-list" class="diagnostics-list" hidden></ul>
+            <div id="output-formatted-view" class="output-canvas"></div>
+            <div id="output-csv-view" hidden>
+              <pre id="output-raw-csv" class="raw-csv-block"></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="statusbar">
+        <span><i aria-hidden="true"></i> 100% LOCAL EXECUTION · NO TELEMETRY</span>
+        <span id="statusbar-right">HOST / INCLUDE / INSERT BLOCKED · SBH1 OFFLINE VERIFICATION</span>
+      </footer>
+    </div>
+
+    <dialog id="licence-dialog" class="licence-dialog" aria-labelledby="licence-dialog-title">
+      <div class="dialog-sheet">
+        <button id="btn-close-licence" class="dialog-close" type="button" aria-label="Close">×</button>
+        <p class="eyebrow">OFFLINE LICENSING / SBH1</p>
+        <h2 id="licence-dialog-title">Stubhead Licence</h2>
+        <p class="dialog-deck">
+          Verification is completely offline using the compiled-in Ed25519 key. The 500-case demo works unlicensed; running syntax on your own <code>.sav</code> / <code>.zsav</code> / <code>.por</code> files requires a valid <code>SBH1</code> key.
+        </p>
+
+        <div id="licence-current-card" class="licence-card">
+          <div class="licence-row"><span>STATUS</span><strong id="lic-status-val">Checking…</strong></div>
+          <div class="licence-row"><span>TIER / SEATS</span><strong id="lic-tier-val">—</strong></div>
+          <div class="licence-row"><span>HOLDER</span><strong id="lic-email-val">—</strong></div>
+          <div class="licence-row"><span>EXPIRES</span><strong id="lic-expiry-val">—</strong></div>
+          <div class="licence-row"><span>KEY PATH</span><code id="lic-path-val">~/.config/stubhead/licence</code></div>
+        </div>
+
+        <label class="key-label" for="licence-key-input">PASTE SBH1 LICENCE KEY</label>
+        <textarea
+          id="licence-key-input"
+          class="key-textarea"
+          spellcheck="false"
+          placeholder="SBH1.eyJ2IjoxLCJwcm9kdWN0Ijoic3R1YmhlYWQi..."
+        ></textarea>
+
+        <p id="licence-feedback" class="licence-feedback" role="status" aria-live="polite"></p>
+
+        <div class="dialog-actions">
+          <button id="btn-activate-key" class="button button-crimson" type="button">Activate key</button>
+          <button id="btn-clear-key" class="button button-secondary" type="button">Clear saved key</button>
+          <span class="dialog-buy-note">Need a key? <code>stubhead.com/#pricing</code></span>
+        </div>
+      </div>
+    </dialog>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

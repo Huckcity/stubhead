@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Stubhead",
+  "version": "0.4.0",
+  "identifier": "com.stubhead.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Stubhead — Survey Syntax Workbench",
+        "width": 1340,
+        "height": 880,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "Offline SPSS-compatible survey syntax workbench",
+    "longDescription": "Inspect .sav, .zsav, .por and .spv files, execute SPSS syntax locally with offline licence verification, and export tables and vector charts to CSV, HTML, XLSX, SPV and PDF.",
+    "copyright": "Copyright (c) ALGD LTD",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.acs.microsoft.com"
+    }
+  }
+}

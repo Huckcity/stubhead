@@ -8,37 +8,145 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-cli:
+    name: CLI (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: windows-2025
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: musl tools (aarch64)
+
+      - name: Install musl cross-compilation tools (aarch64)
         if: matrix.cross
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-      - name: Build
+
+      - name: Build CLI binary
         run: cargo build --release --bin stubhead --target ${{ matrix.target }}
-      - name: Package
+
+      - name: Sign and notarise macOS CLI binary
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "${MAC_CSC_LINK}" ]; then
+            echo "::notice::MAC_CSC_LINK secret not set; skipping macOS code signing and notarisation (unsigned build)."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/stubhead-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+
+          echo "${MAC_CSC_LINK}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${MAC_CSC_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY}"
+          if [ -z "${IDENTITY}" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          fi
+          if [ -z "${IDENTITY}" ]; then
+            echo "::error::No Developer ID Application signing identity found in imported certificate."
+            exit 1
+          fi
+
+          BIN="target/${{ matrix.target }}/release/stubhead"
+          codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${BIN}"
+          codesign --verify --strict --verbose=2 "${BIN}"
+
+          if [ -n "${APPLE_ID}" ] && [ -n "${APPLE_APP_PASSWORD}" ] && [ -n "${APPLE_TEAM_ID}" ]; then
+            NOTARY_ZIP="${RUNNER_TEMP}/stubhead-notary.zip"
+            ditto -c -k --keepParent "${BIN}" "${NOTARY_ZIP}"
+            xcrun notarytool submit "${NOTARY_ZIP}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_APP_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait
+            rm -f "${NOTARY_ZIP}"
+          else
+            echo "::notice::Apple notarisation credentials not fully set; binary is Developer ID signed but not notarised."
+          fi
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/stubhead-signing.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/developer_id.p12"
+
+      - name: Check Windows Azure Trusted Signing configuration
+        id: win-sign-check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_PROFILE: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+        run: |
+          if ($env:AZURE_CLIENT_SECRET -and $env:TRUSTED_SIGNING_ACCOUNT -and $env:TRUSTED_SIGNING_ENDPOINT -and $env:TRUSTED_SIGNING_PROFILE) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "::notice::AZURE_CLIENT_SECRET / TRUSTED_SIGNING_* not set; skipping Windows Azure Trusted Signing (unsigned build)."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Sign Windows CLI binary (Azure Trusted Signing)
+        if: runner.os == 'Windows' && steps.win-sign-check.outputs.enabled == 'true'
+        uses: azure/trusted-signing-action@v0.5.8
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+          files-folder: target/${{ matrix.target }}/release
+          files-folder-filter: stubhead.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Windows Authenticode signature
+        if: runner.os == 'Windows' && steps.win-sign-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature "target/${{ matrix.target }}/release/stubhead.exe"
+          $sig | Format-List
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed: $($sig.Status) ($($sig.StatusMessage))"
+          }
+
+      - name: Package CLI archive
         shell: bash
         run: |
           name="stubhead-${{ github.ref_name }}-${{ matrix.target }}"
@@ -46,6 +154,174 @@ jobs:
           cp target/${{ matrix.target }}/release/stubhead* "dist/$name/"
           cp README.md LICENSE "dist/$name/" 2>/dev/null || true
           cd dist && tar czf "$name.tar.gz" "$name"
-      - uses: softprops/action-gh-release@v2
+
+      - name: Upload CLI release asset
+        uses: softprops/action-gh-release@v2
         with:
           files: dist/*.tar.gz
+
+  build-desktop:
+    name: Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: macos-15
+            platform: macos
+          - os: windows-2025
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux WebKit2GTK and Tauri system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Tauri Desktop bundles
+        working-directory: desktop
+        run: cargo tauri build
+
+      - name: Sign and notarise macOS Desktop bundles (.app and .dmg)
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_PASSWORD: ${{ secrets.MAC_CSC_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "${MAC_CSC_LINK}" ]; then
+            echo "::notice::MAC_CSC_LINK secret not set; skipping macOS desktop signing, notarisation, and stapling (unsigned build)."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/stubhead-desktop.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+
+          echo "${MAC_CSC_LINK}" | base64 --decode > "${CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${MAC_CSC_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY}"
+          if [ -z "${IDENTITY}" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          fi
+          if [ -z "${IDENTITY}" ]; then
+            echo "::error::No Developer ID Application signing identity found."
+            exit 1
+          fi
+
+          for app in desktop/src-tauri/target/release/bundle/macos/*.app; do
+            [ -d "${app}" ] || continue
+            codesign --deep --force --options runtime --timestamp --sign "${IDENTITY}" "${app}"
+            codesign --verify --deep --strict --verbose=2 "${app}"
+          done
+
+          for dmg in desktop/src-tauri/target/release/bundle/dmg/*.dmg; do
+            [ -f "${dmg}" ] || continue
+            codesign --force --timestamp --sign "${IDENTITY}" "${dmg}"
+            if [ -n "${APPLE_ID}" ] && [ -n "${APPLE_APP_PASSWORD}" ] && [ -n "${APPLE_TEAM_ID}" ]; then
+              xcrun notarytool submit "${dmg}" \
+                --apple-id "${APPLE_ID}" \
+                --password "${APPLE_APP_PASSWORD}" \
+                --team-id "${APPLE_TEAM_ID}" \
+                --wait
+              xcrun stapler staple "${dmg}"
+              xcrun stapler validate "${dmg}"
+            else
+              echo "::notice::Apple notarisation credentials not fully set; DMG is signed but not notarised."
+            fi
+          done
+
+      - name: Clean up temporary macOS desktop signing keychain
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/stubhead-desktop.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/developer_id.p12"
+
+      - name: Check Windows Azure Trusted Signing configuration (Desktop)
+        id: win-desktop-sign-check
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_PROFILE: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+        run: |
+          if ($env:AZURE_CLIENT_SECRET -and $env:TRUSTED_SIGNING_ACCOUNT -and $env:TRUSTED_SIGNING_ENDPOINT -and $env:TRUSTED_SIGNING_PROFILE) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "::notice::AZURE_CLIENT_SECRET / TRUSTED_SIGNING_* not set; skipping Windows Desktop Azure Trusted Signing (unsigned build)."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Sign Windows Desktop installers (Azure Trusted Signing)
+        if: matrix.platform == 'windows' && steps.win-desktop-sign-check.outputs.enabled == 'true'
+        uses: azure/trusted-signing-action@v0.5.8
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+          files-folder: desktop/src-tauri/target/release/bundle
+          files-folder-filter: msi,exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Windows Desktop installer signatures
+        if: matrix.platform == 'windows' && steps.win-desktop-sign-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem -Path "desktop/src-tauri/target/release/bundle" -Recurse -Include *.msi,*.exe
+          if (-not $installers) {
+            throw "No Windows desktop installers found to verify."
+          }
+          foreach ($file in $installers) {
+            $sig = Get-AuthenticodeSignature $file.FullName
+            Write-Host "$($file.Name): $($sig.Status)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature verification failed for $($file.FullName): $($sig.Status)"
+            }
+          }
+
+      - name: Stage Desktop installers
+        shell: bash
+        run: |
+          mkdir -p dist-desktop
+          find desktop/src-tauri/target/release/bundle -maxdepth 3 -type f \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \) \
+            -exec cp {} dist-desktop/ \;
+          ls -la dist-desktop/
+
+      - name: Upload Desktop release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-desktop/*

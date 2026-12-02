@@ -1,0 +1,41 @@
+[package]
+name = "stubhead-desktop"
+version = "0.4.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Stubhead offline desktop workbench for SPSS syntax and survey files"
+
+[lib]
+name = "stubhead_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "stubhead-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+stubhead-core = { path = "../../crates/core" }
+stubhead-sav = { path = "../../crates/sav" }
+stubhead-syntax = { path = "../../crates/syntax" }
+stubhead-stats = { path = "../../crates/stats" }
+stubhead-ctables = { path = "../../crates/ctables" }
+stubhead-output = { path = "../../crates/output" }
+stubhead-licence = { path = "../../crates/licence" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["std"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

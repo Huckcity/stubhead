@@ -178,7 +178,8 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
 
     let has_stats_sub = subs.has("STATISTICS");
     let has_pct_sub = subs.has("PERCENTILES");
-    let mut want_desc = !has_stats_sub && !has_pct_sub;
+    let _ = (has_stats_sub, has_pct_sub);
+    let mut want_desc = false;
     let mut want_extreme = false;
     let mut extreme_n = 5usize;
     if let Some(toks) = subs.get("STATISTICS") {
@@ -295,6 +296,16 @@ fn key_label(ds: &Dataset, var: usize, key: &CatKey) -> String {
     }
 }
 
+fn exam_count_cell(ds: &Dataset, value: f64) -> Cell {
+    if let Some(w_idx) = ds.dict.weight {
+        let dec = ds.dict.vars[w_idx].print_format.decimals;
+        if dec > 0 {
+            return num_cell(value, dec);
+        }
+    }
+    count_cell(value)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_ungrouped(
     out: &mut Vec<Table>,
@@ -362,24 +373,49 @@ fn emit_ungrouped(
         let mw = (total_w - vw).max(0.0);
         cps.push_row(vec![
             Cell::Text(var_display(ds, dep)),
-            count_cell(vw),
+            exam_count_cell(ds, vw),
             spss_pct_cell(if total_w > 0.0 {
                 100.0 * vw / total_w
             } else {
                 0.0
             }),
-            count_cell(mw),
+            exam_count_cell(ds, mw),
             spss_pct_cell(if total_w > 0.0 {
                 100.0 * mw / total_w
             } else {
                 0.0
             }),
-            count_cell(total_w),
+            exam_count_cell(ds, total_w),
             spss_pct_cell(if total_w > 0.0 { 100.0 } else { 0.0 }),
         ]);
         per_dep_cases.push(valid);
     }
     out.push(cps);
+
+    if want_extreme {
+        let mut t = Table::new(
+            "Extreme Values",
+            vec![
+                "".into(),
+                "".into(),
+                "".into(),
+                "Case Number".into(),
+                "Value".into(),
+            ],
+        );
+        for (i, &dep) in deps.iter().enumerate() {
+            push_extreme_rows(
+                &mut t,
+                ds,
+                dep,
+                var_display(ds, dep),
+                None,
+                &per_dep_cases[i],
+                extreme_n,
+            );
+        }
+        out.push(t);
+    }
 
     if want_desc {
         let mut t = Table::new(
@@ -393,6 +429,7 @@ fn emit_ungrouped(
             ],
         );
         for (i, &dep) in deps.iter().enumerate() {
+            let dec = ds.dict.vars[dep].print_format.decimals;
             let (m, sorted) = collect_moments_and_sorted(ds, dep, &per_dep_cases[i]);
             push_desc_rows(
                 &mut t,
@@ -402,6 +439,7 @@ fn emit_ungrouped(
                 &sorted,
                 ci_pct,
                 alpha,
+                dec,
             );
         }
         out.push(t);
@@ -431,31 +469,6 @@ fn emit_ungrouped(
                 &sorted,
                 pct_list,
                 pct_method,
-            );
-        }
-        out.push(t);
-    }
-
-    if want_extreme {
-        let mut t = Table::new(
-            "Extreme Values",
-            vec![
-                "".into(),
-                "".into(),
-                "".into(),
-                "Case Number".into(),
-                "Value".into(),
-            ],
-        );
-        for (i, &dep) in deps.iter().enumerate() {
-            push_extreme_rows(
-                &mut t,
-                ds,
-                dep,
-                var_display(ds, dep),
-                None,
-                &per_dep_cases[i],
-                extreme_n,
             );
         }
         out.push(t);
@@ -599,6 +612,7 @@ fn emit_grouped(
                 prev_dep = Some(*dep);
                 var_display(ds, *dep)
             };
+            let dec = ds.dict.vars[*dep].print_format.decimals;
             let (m, sorted) = collect_moments_and_sorted(ds, *dep, cases);
             push_desc_rows(
                 &mut t,
@@ -608,6 +622,7 @@ fn emit_grouped(
                 &sorted,
                 ci_pct,
                 alpha,
+                dec,
             );
         }
         out.push(t);
@@ -719,6 +734,7 @@ fn collect_moments_and_sorted(
     (m, distinct)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_desc_rows(
     table: &mut Table,
     dep_lbl: String,
@@ -727,6 +743,7 @@ fn push_desc_rows(
     sorted: &[(f64, f64)],
     ci_pct: f64,
     alpha: f64,
+    dec: u8,
 ) {
     let df = m.n() - 1.0;
     let crit = if df > 0.0 {
@@ -781,92 +798,92 @@ fn push_desc_rows(
         true,
         "Mean",
         "",
-        num_cell(m.mean(), 4),
-        num_cell(m.se_mean(), 4),
+        num_cell(m.mean(), dec),
+        num_cell(m.se_mean(), dec),
     ));
     table.push_row(make_row(
         false,
         &ci_label,
         "Lower Bound",
-        num_cell(ci_lo, 4),
+        num_cell(ci_lo, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "",
         "Upper Bound",
-        num_cell(ci_hi, 4),
+        num_cell(ci_hi, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "5% Trimmed Mean",
         "",
-        num_cell(trimmed, 4),
+        num_cell(trimmed, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Median",
         "",
-        num_cell(median, 4),
+        num_cell(median, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Variance",
         "",
-        num_cell(m.variance(), 4),
+        num_cell(m.variance(), dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Std. Deviation",
         "",
-        num_cell(m.stddev(), 4),
+        num_cell(m.stddev(), dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Minimum",
         "",
-        num_cell(if m.n() > 0.0 { m.min } else { f64::NAN }, 4),
+        num_cell(if m.n() > 0.0 { m.min } else { f64::NAN }, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Maximum",
         "",
-        num_cell(if m.n() > 0.0 { m.max } else { f64::NAN }, 4),
+        num_cell(if m.n() > 0.0 { m.max } else { f64::NAN }, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Range",
         "",
-        num_cell(if m.n() > 0.0 { m.range() } else { f64::NAN }, 4),
+        num_cell(if m.n() > 0.0 { m.range() } else { f64::NAN }, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Interquartile Range",
         "",
-        num_cell(iqr, 4),
+        num_cell(iqr, dec),
         Cell::Empty,
     ));
     table.push_row(make_row(
         false,
         "Skewness",
         "",
-        num_cell(m.skewness_unbiased(), 3),
-        num_cell(m.se_skewness(), 3),
+        num_cell(m.skewness_unbiased(), dec),
+        num_cell(m.se_skewness(), dec),
     ));
     table.push_row(make_row(
         false,
         "Kurtosis",
         "",
-        num_cell(m.kurtosis_unbiased(), 3),
-        num_cell(m.se_kurtosis(), 3),
+        num_cell(m.kurtosis_unbiased(), dec),
+        num_cell(m.se_kurtosis(), dec),
     ));
 }
 
@@ -945,6 +962,7 @@ fn push_extreme_rows(
     items.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     items.truncate(extreme_n);
 
+    let dec = ds.dict.vars[dep].print_format.decimals;
     let has_group = group_lbl.is_some();
     for (idx, &(case_no, val)) in hi.iter().enumerate() {
         let mut r = Vec::new();
@@ -967,7 +985,7 @@ fn push_extreme_rows(
         });
         r.push(count_cell((idx + 1) as f64));
         r.push(count_cell(case_no as f64));
-        r.push(num_cell(val, 2));
+        r.push(num_cell(val, dec));
         table.push_row(r);
     }
     for (idx, &(case_no, val)) in items.iter().enumerate() {
@@ -983,7 +1001,7 @@ fn push_extreme_rows(
         });
         r.push(count_cell((idx + 1) as f64));
         r.push(count_cell(case_no as f64));
-        r.push(num_cell(val, 2));
+        r.push(num_cell(val, dec));
         table.push_row(r);
     }
 }

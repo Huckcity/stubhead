@@ -5,7 +5,8 @@ use stubhead_core::{Cell, ColumnValues, Command, Error, OutputItem, Result, Sess
 
 use crate::data::{
     self, case_usable, case_weight, count_cell, include_user_missing, is_sysmiss, num_cell,
-    numeric_label, parse_subcommands, pct_cell, string_label, words, words_as_vars,
+    numeric_label, parse_subcommands, spss_pct_cell as pct_cell, string_label, words,
+    words_as_vars,
 };
 use crate::dist;
 

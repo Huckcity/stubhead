@@ -1653,7 +1653,7 @@ def oneway_cases():
     k = 4
     n_pairs = k * (k - 1) / 2.0
     mc_title = "Multiple Comparisons (y)"
-    for m_idx, method in enumerate(["LSD", "Bonferroni", "Sidak", "Scheffe", "Tukey HSD", "Games-Howell"]):
+    for m_idx, method in enumerate(["LSD", "Bonferroni", "Šidák", "Scheffé", "Tukey HSD", "Games-Howell"]):
         base = 1 + m_idx * 12
         for pair_offset, (i, j) in [(2, (0, 3)), (4, (1, 2))]:
             row = base + pair_offset
@@ -1675,12 +1675,12 @@ def oneway_cases():
                 elif method == "Bonferroni":
                     sig = min(1.0, n_pairs * float(st.t.sf(t_ij, df_w) * 2.0))
                     hw = float(st.t.ppf(1.0 - 0.05 / (2.0 * n_pairs), df_w)) * se
-                elif method == "Sidak":
+                elif method == "Šidák":
                     raw = float(st.t.sf(t_ij, df_w) * 2.0)
                     sig = 1.0 - (1.0 - raw) ** n_pairs
                     a_s = 1.0 - (1.0 - 0.05) ** (1.0 / n_pairs)
                     hw = float(st.t.ppf(1.0 - a_s / 2.0, df_w)) * se
-                elif method == "Scheffe":
+                elif method == "Scheffé":
                     f_ij = (diff**2) / ((k - 1) * se**2)
                     sig = float(st.f.sf(f_ij, k - 1, df_w))
                     hw = math.sqrt((k - 1) * float(st.f.ppf(0.95, k - 1, df_w))) * se
@@ -1897,7 +1897,7 @@ def glm_cases():
         ("Intercept", "Intercept"),
         ("a", "C(a, Sum)"),
         ("b", "C(b, Sum)"),
-        ("a * b", "C(a, Sum):C(b, Sum)"),
+        ("a × b", "C(a, Sum):C(b, Sum)"),
     ]:
         ss = float(a3.loc[sm_key, "sum_sq"])
         df_e = int(a3.loc[sm_key, "df"])
@@ -1925,7 +1925,7 @@ def glm_cases():
         "GLM dv BY a b /METHOD=SSTYPE(1).",
         meta=dict(variable_format={"dv": "F8.2", "a": "F8.0", "b": "F8.0"}),
     )
-    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a * b", "C(a, Sum):C(b, Sum)")]:
+    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a × b", "C(a, Sum):C(b, Sum)")]:
         case1.check(tbl, [spss_row], 1, float(a1.loc[sm_key, "sum_sq"]))
         case1.check(tbl, [spss_row], 2, int(a1.loc[sm_key, "df"]), kind="count")
         case1.check(tbl, [spss_row], 4, float(a1.loc[sm_key, "F"]))
@@ -1940,7 +1940,7 @@ def glm_cases():
         "GLM dv BY a b /METHOD=SSTYPE(2).",
         meta=dict(variable_format={"dv": "F8.2", "a": "F8.0", "b": "F8.0"}),
     )
-    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a * b", "C(a, Sum):C(b, Sum)")]:
+    for spss_row, sm_key in [("a", "C(a, Sum)"), ("b", "C(b, Sum)"), ("a × b", "C(a, Sum):C(b, Sum)")]:
         case2.check(tbl, [spss_row], 1, float(a2.loc[sm_key, "sum_sq"]))
         case2.check(tbl, [spss_row], 2, int(a2.loc[sm_key, "df"]), kind="count")
         case2.check(tbl, [spss_row], 4, float(a2.loc[sm_key, "F"]))

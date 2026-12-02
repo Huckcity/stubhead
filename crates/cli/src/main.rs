@@ -193,8 +193,11 @@ fn forbidden_verb(source: &str) -> Option<&'static str> {
             "FILE" => return Some("FILE"),
             "HANDLE" => return Some("FILE HANDLE"),
             "GET" => return Some("GET"),
+            "IMPORT" => return Some("IMPORT"),
             "SAVE" => return Some("SAVE"),
             "XSAVE" => return Some("XSAVE"),
+            "EXPORT" => return Some("EXPORT"),
+            "XEXPORT" => return Some("XEXPORT"),
             _ => {}
         }
     }

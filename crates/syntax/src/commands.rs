@@ -1019,13 +1019,17 @@ impl<'a> Runtime<'a> {
                 | "REGRESSION"
                 | "NPAR"
                 | "GLM"
+                | "UNIANOVA"
                 | "LOGISTIC"
                 | "RANK"
                 | "QUICK"
                 | "CTABLES"
+                | "GRAPH"
                 | "RELIABILITY"
                 | "SAVE"
                 | "XSAVE"
+                | "EXPORT"
+                | "XEXPORT"
         );
         let result = self.dispatch_inner(cmd);
         if result.is_ok() && is_proc {
@@ -1037,8 +1041,9 @@ impl<'a> Runtime<'a> {
     fn dispatch_inner(&mut self, cmd: &Command) -> Result<()> {
         match cmd.name.as_str() {
             "DATA" => self.data_list(cmd),
-            "GET" => self.get(cmd),
+            "GET" | "IMPORT" => self.get(cmd),
             "SAVE" | "XSAVE" => self.save(cmd),
+            "EXPORT" | "XEXPORT" => self.export_por(cmd),
             "FILE" => self.file_handle(cmd),
             "CLOSE" => Ok(()),
             "LIST" => self.list(cmd),
@@ -1117,7 +1122,7 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(())
             }
-            "TITLE" | "SUBTITLE" | "COMMENT" | "LEAVE" | "CACHE" | "CD" | "OUTPUT" | "GRAPH"
+            "TITLE" | "SUBTITLE" | "COMMENT" | "LEAVE" | "CACHE" | "CD" | "OUTPUT"
             | "PERMISSIONS" => Ok(()),
             "LABELS" => Ok(()),
             "DEBUG" => {

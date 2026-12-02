@@ -706,6 +706,30 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    pub fn export_por(&mut self, cmd: &Command) -> Result<()> {
+        self.flush()?;
+        let mut cur = Cur::new(&cmd.tokens);
+        let mut path: Option<String> = None;
+        while !cur.at_end() {
+            cur.match_punct('/');
+            if cur.match_id("OUTFILE") || cur.match_id("FILE") {
+                cur.match_assign();
+                if let Some(s) = cur.string() {
+                    path = Some(s.to_string());
+                }
+            } else {
+                cur.next();
+            }
+        }
+        if let Some(p) = path {
+            let ds = self.data().clone();
+            stubhead_sav::write_por_path(&p, &ds)?;
+            self.saved.insert(p.clone(), ds.clone());
+            self.saved.insert(norm_path(&p), ds);
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
@@ -2133,13 +2157,40 @@ impl<'a> Runtime<'a> {
 
     pub fn variable_labels(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        if let Some(w) = cur.peek_word()
-            && matches!(
-                w.to_ascii_uppercase().as_str(),
-                "LAB" | "LABE" | "LABEL" | "LABELS"
-            )
-        {
-            cur.next();
+        if let Some(w) = cur.peek_word() {
+            let upper = w.to_ascii_uppercase();
+            if matches!(upper.as_str(), "LEV" | "LEVE" | "LEVEL" | "LEVELS") {
+                cur.next();
+                while !cur.at_end() {
+                    cur.match_punct('/');
+                    let vars = parse_var_list(self.data(), &mut cur, false)?;
+                    if vars.is_empty() {
+                        cur.next();
+                        continue;
+                    }
+                    if !cur.match_punct('(') {
+                        continue;
+                    }
+                    let measure = cur.word().map(|m| match m.to_ascii_uppercase().as_str() {
+                        "SCALE" | "SCA" | "SCAL" => Measure::Scale,
+                        "ORDINAL" | "ORD" | "ORDI" | "ORDIN" | "ORDINA" => Measure::Ordinal,
+                        "NOMINAL" | "NOM" | "NOMI" | "NOMIN" | "NOMINA" => Measure::Nominal,
+                        _ => Measure::Unknown,
+                    });
+                    while !cur.at_end() && !cur.match_punct(')') {
+                        cur.next();
+                    }
+                    if let Some(measure) = measure {
+                        for idx in vars {
+                            self.data_mut().dict.vars[idx].measure = measure;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if matches!(upper.as_str(), "LAB" | "LABE" | "LABEL" | "LABELS") {
+                cur.next();
+            }
         }
         loop {
             if cur.at_end() {

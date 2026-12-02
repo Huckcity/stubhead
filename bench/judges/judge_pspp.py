@@ -40,6 +40,85 @@ def expand(text, macros):
     return text
 
 
+def parse_m4_args(text, start):
+    """Parse m4 macro call arguments starting after '(' with balanced [...] quoting."""
+    args = []
+    n = len(text)
+    i = start
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n or text[i] == ")":
+            return args, min(i + 1, n)
+        if text[i] == "[":
+            depth = 0
+            buf = []
+            while i < n:
+                ch = text[i]
+                if ch == "[":
+                    if depth > 0:
+                        buf.append(ch)
+                    depth += 1
+                    i += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth > 0:
+                        buf.append(ch)
+                    i += 1
+                    if depth == 0:
+                        break
+                else:
+                    buf.append(ch)
+                    i += 1
+            val = "".join(buf)
+            # Unwrap one additional m4 double-quote layer [[...]] when balanced.
+            if val.startswith("[") and val.endswith("]"):
+                inner = val[1:-1]
+                d = 0
+                ok = True
+                for ch in inner:
+                    if ch == "[":
+                        d += 1
+                    elif ch == "]":
+                        d -= 1
+                        if d < 0:
+                            ok = False
+                            break
+                if ok and d == 0:
+                    val = inner
+            args.append(val)
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i < n and text[i] == ",":
+                i += 1
+            elif i < n and text[i] == ")":
+                return args, i + 1
+        else:
+            j = i
+            while j < n and text[j] not in ",)":
+                j += 1
+            args.append(text[i:j].strip())
+            i = j
+            if i < n and text[i] == ",":
+                i += 1
+            elif i < n and text[i] == ")":
+                return args, i + 1
+    return args, i
+
+
+def iter_m4_calls(text, name):
+    """Yield argument lists for every `name(...)` call in `text`."""
+    pattern = re.compile(r"\b" + re.escape(name) + r"\(")
+    pos = 0
+    while True:
+        m = pattern.search(text, pos)
+        if not m:
+            break
+        args, end = parse_m4_args(text, m.end())
+        yield args
+        pos = max(end, m.end())
+
+
 def at_blocks(path):
     text = strip_m4(path.read_text(errors="replace"))
     macros = parse_macros(text)
@@ -48,20 +127,22 @@ def at_blocks(path):
         title = title_match.group(1) if title_match else "?"
         body = block.split("AT_CLEANUP")[0]
         files = {}
-        for m in re.finditer(r"AT_DATA\(\[([^\]]+)\],\s*\[(.*?)\]\)", body, re.S):
-            content = strip_m4(expand(m.group(2), macros))
-            files[m.group(1)] = content
+        for args in iter_m4_calls(body, "AT_DATA"):
+            if len(args) >= 2:
+                content = strip_m4(expand(args[1], macros))
+                files[args[0].strip()] = content
         checks = []
-        for m in re.finditer(
-            r"AT_CHECK\(\[([^\]]*)\],\s*\[([0-9]+)\](?:,\s*\[(.*?)\])?\)", body, re.S
-        ):
-            command, status, expected = m.group(1), int(m.group(2)), m.group(3) or ""
-            expected = expand(expected, macros).replace("@&t@", "")
-            # PSPP wraps literals with a leading `dnl` line to protect quoting.
-            expected = "\n".join(
-                line for line in expected.splitlines() if line.strip().lower() != "dnl"
-            )
-            checks.append((command.strip(), status, expected))
+        for args in iter_m4_calls(body, "AT_CHECK"):
+            if len(args) >= 2 and args[1].strip().isdigit():
+                command = args[0].strip()
+                status = int(args[1].strip())
+                expected = args[2] if len(args) >= 3 else ""
+                expected = expand(expected, macros).replace("@&t@", "")
+                # PSPP wraps literals with a leading `dnl` line to protect quoting.
+                expected = "\n".join(
+                    line for line in expected.splitlines() if line.strip().lower() != "dnl"
+                )
+                checks.append((command, status, expected))
         yield {"title": title, "files": files, "checks": checks}
 
 

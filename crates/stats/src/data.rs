@@ -463,15 +463,6 @@ pub fn num_cell(value: f64, decimals: u8) -> stubhead_core::Cell {
     }
 }
 
-/// Percentages print with one decimal and a `%` sign, as in PSPP/SPSS tables.
-pub fn pct_cell(value: f64) -> stubhead_core::Cell {
-    if value.is_finite() {
-        stubhead_core::Cell::Text(format!("{:.1}%", spss_round(value, 1)))
-    } else {
-        stubhead_core::Cell::Text(".".into())
-    }
-}
-
 /// SPSS/PSPP percentage cell without leading zero on `(-1, 1)` (e.g. `.0%`).
 pub fn spss_pct_cell(value: f64) -> stubhead_core::Cell {
     if !value.is_finite() {

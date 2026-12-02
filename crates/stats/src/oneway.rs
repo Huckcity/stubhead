@@ -46,8 +46,8 @@ impl PostHocMethod {
         match self {
             PostHocMethod::Lsd => "LSD",
             PostHocMethod::Bonferroni => "Bonferroni",
-            PostHocMethod::Sidak => "Sidak",
-            PostHocMethod::Scheffe => "Scheffe",
+            PostHocMethod::Sidak => "Šidák",
+            PostHocMethod::Scheffe => "Scheffé",
             PostHocMethod::Tukey => "Tukey HSD",
             PostHocMethod::GamesHowell => "Games-Howell",
         }
@@ -249,6 +249,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
         ]);
         for res in &results {
             let dep_lbl = var_display(ds, res.dep);
+            let dec = ds.dict.vars[res.dep].print_format.decimals;
             for (i, g) in res.groups.iter().enumerate() {
                 let (lo, hi) = mean_ci(&g.moments, alpha);
                 t.push_row(vec![
@@ -259,13 +260,13 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
                     },
                     Cell::Text(g.label.clone()),
                     count_cell(g.moments.n()),
-                    num_cell(g.moments.mean(), 3),
-                    num_cell(g.moments.stddev(), 3),
-                    num_cell(g.moments.se_mean(), 3),
-                    num_cell(lo, 3),
-                    num_cell(hi, 3),
-                    num_cell(g.moments.min, 3),
-                    num_cell(g.moments.max, 3),
+                    num_cell(g.moments.mean(), dec),
+                    num_cell(g.moments.stddev(), dec),
+                    num_cell(g.moments.se_mean(), dec),
+                    num_cell(lo, dec),
+                    num_cell(hi, dec),
+                    num_cell(g.moments.min, dec),
+                    num_cell(g.moments.max, dec),
                 ]);
             }
             let (lo, hi) = mean_ci(&res.total, alpha);
@@ -277,13 +278,13 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
                 },
                 Cell::Text("Total".into()),
                 count_cell(res.total.n()),
-                num_cell(res.total.mean(), 3),
-                num_cell(res.total.stddev(), 3),
-                num_cell(res.total.se_mean(), 3),
-                num_cell(lo, 3),
-                num_cell(hi, 3),
-                num_cell(res.total.min, 3),
-                num_cell(res.total.max, 3),
+                num_cell(res.total.mean(), dec),
+                num_cell(res.total.stddev(), dec),
+                num_cell(res.total.se_mean(), dec),
+                num_cell(lo, dec),
+                num_cell(hi, dec),
+                num_cell(res.total.min, dec),
+                num_cell(res.total.max, dec),
             ]);
         }
         out.push(t);
@@ -302,10 +303,11 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
             ],
         );
         for res in &results {
+            let dec = ds.dict.vars[res.dep].print_format.decimals;
             let (stat, df1, df2, sig) = levene_test(&res.groups);
             t.push_row(vec![
                 Cell::Text(var_display(ds, res.dep)),
-                num_cell(stat, 3),
+                num_cell(stat, dec),
                 count_cell(df1),
                 count_cell(df2),
                 num_cell(sig, 3),
@@ -329,28 +331,29 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
             ],
         );
         for res in &results {
+            let dec = ds.dict.vars[res.dep].print_format.decimals;
             t.push_row(vec![
                 Cell::Text(var_display(ds, res.dep)),
                 Cell::Text("Between Groups".into()),
-                num_cell(res.ss_between, 3),
+                num_cell(res.ss_between, dec),
                 count_cell(res.df_between),
-                num_cell(res.ms_between, 3),
-                num_cell(res.f, 3),
+                num_cell(res.ms_between, dec),
+                num_cell(res.f, dec),
                 num_cell(res.sig, 3),
             ]);
             t.push_row(vec![
                 Cell::Empty,
                 Cell::Text("Within Groups".into()),
-                num_cell(res.ss_within, 3),
+                num_cell(res.ss_within, dec),
                 count_cell(res.df_within),
-                num_cell(res.ms_within, 3),
+                num_cell(res.ms_within, dec),
                 Cell::Empty,
                 Cell::Empty,
             ]);
             t.push_row(vec![
                 Cell::Empty,
                 Cell::Text("Total".into()),
-                num_cell(res.ss_total, 3),
+                num_cell(res.ss_total, dec),
                 count_cell(res.df_total),
                 Cell::Empty,
                 Cell::Empty,
@@ -473,7 +476,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
                     num_cell(val, 3),
                     num_cell(se_eq, 3),
                     num_cell(t_eq, 3),
-                    num_cell(res.df_within, 2),
+                    num_cell(res.df_within, ds.dict.vars[res.dep].print_format.decimals),
                     num_cell(p_eq, 3),
                 ]);
             }
@@ -518,7 +521,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
                     num_cell(val, 3),
                     num_cell(se_uneq, 3),
                     num_cell(t_uneq, 3),
-                    num_cell(df_uneq, 2),
+                    num_cell(df_uneq, ds.dict.vars[res.dep].print_format.decimals),
                     num_cell(p_uneq, 3),
                 ]);
             }
@@ -558,6 +561,7 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
             ]);
 
             let k = res.groups.len();
+            let dec = ds.dict.vars[res.dep].print_format.decimals;
             let n_pairs = (k * (k - 1) / 2) as f64;
             for &method in &posthoc_methods {
                 let mut first_in_method = true;
@@ -594,11 +598,11 @@ fn build(ds: &Dataset, command: &Command, include_missing: bool) -> Result<Vec<T
                                 Cell::Empty
                             },
                             Cell::Text(gj.label.clone()),
-                            num_cell(diff, 3),
-                            num_cell(se, 3),
+                            num_cell(diff, dec),
+                            num_cell(se, dec),
                             num_cell(sig, 3),
-                            num_cell(diff - half_w, 3),
-                            num_cell(diff + half_w, 3),
+                            num_cell(diff - half_w, dec),
+                            num_cell(diff + half_w, dec),
                         ]);
                     }
                 }

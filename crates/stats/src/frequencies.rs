@@ -6,8 +6,8 @@ use stubhead_core::{
 
 use crate::data::{
     self, case_usable, case_weight, count_cell, include_user_missing, is_sysmiss, moments_for,
-    num_cell, numeric_label, parse_subcommands, pct_cell, string_label, var_display, words,
-    words_as_vars,
+    num_cell, numeric_label, parse_subcommands, spss_pct_cell as pct_cell, string_label,
+    var_display, words, words_as_vars,
 };
 use crate::graph;
 
@@ -145,6 +145,91 @@ pub fn run(session: &mut Session, command: &Command) -> Result<()> {
     Ok(())
 }
 
+fn weighted_percentile(pairs: &[(f64, f64)], p: f64, compatible: bool) -> f64 {
+    let mut vals: Vec<(f64, f64)> = pairs
+        .iter()
+        .copied()
+        .filter(|(v, w)| *w > 0.0 && !is_sysmiss(*v))
+        .collect();
+    if vals.is_empty() {
+        return f64::NAN;
+    }
+    vals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Collapse identical values.
+    let mut agg: Vec<(f64, f64)> = Vec::new();
+    for (v, w) in vals {
+        if let Some(last) = agg.last_mut()
+            && last.0 == v
+        {
+            last.1 += w;
+        } else {
+            agg.push((v, w));
+        }
+    }
+    let total: f64 = agg.iter().map(|(_, w)| *w).sum();
+    if total <= 0.0 {
+        return f64::NAN;
+    }
+    if p <= 0.0 {
+        return agg[0].0;
+    }
+    if p >= 100.0 {
+        return agg[agg.len() - 1].0;
+    }
+    let q = p / 100.0;
+    let tp = if compatible {
+        (total + 1.0) * q
+    } else {
+        (total - 1.0) * q + 1.0
+    };
+    if tp <= 1.0 {
+        return agg[0].0;
+    }
+    if tp >= total {
+        return agg[agg.len() - 1].0;
+    }
+    let mut cum = 0.0;
+    for i in 0..agg.len() {
+        let prev_cum = cum;
+        cum += agg[i].1;
+        if tp <= cum {
+            if i > 0 && tp < prev_cum + 1.0 {
+                let frac = tp - prev_cum;
+                return agg[i - 1].0 + frac * (agg[i].0 - agg[i - 1].0);
+            }
+            return agg[i].0;
+        }
+    }
+    agg[agg.len() - 1].0
+}
+
+fn parse_limit(tokens: &[stubhead_core::Token]) -> Option<usize> {
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.is_word("LIMIT") {
+            for t in &tokens[i + 1..] {
+                match t.kind {
+                    stubhead_core::TokenKind::Number(n) if n >= 0.0 => return Some(n as usize),
+                    stubhead_core::TokenKind::Punct('(') | stubhead_core::TokenKind::Punct('=') => {
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    None
+}
+
+fn freq_count_cell(data: &stubhead_core::Dataset, value: f64) -> Cell {
+    if let Some(w_idx) = data.dict.weight {
+        let dec = data.dict.vars[w_idx].print_format.decimals;
+        if dec > 0 {
+            return num_cell(value, dec);
+        }
+    }
+    count_cell(value)
+}
+
 fn build(
     data: &stubhead_core::Dataset,
     command: &Command,
@@ -169,14 +254,71 @@ fn build(
     }
 
     let mut stats = StatSel::default();
+    let has_stats_sub = subs.has("STATISTICS");
+    let mut stats_none = false;
     if let Some(tokens) = subs.get("STATISTICS") {
-        for word in words(tokens) {
-            stats.set(&word);
+        let ws = words(tokens);
+        if ws.is_empty() {
+            stats.mean = true;
+            stats.stddev = true;
+            stats.min = true;
+            stats.max = true;
+        }
+        for word in ws {
+            if word == "NONE" {
+                stats_none = true;
+                stats = StatSel::default();
+            } else if word == "DEFAULT" {
+                stats.mean = true;
+                stats.stddev = true;
+                stats.min = true;
+                stats.max = true;
+            } else {
+                stats.set(&word);
+            }
         }
     }
+
+    let mut percentiles: Vec<f64> = Vec::new();
+    for tokens in subs.get_all("PERCENTILES") {
+        for tok in tokens {
+            if let stubhead_core::TokenKind::Number(p) = tok.kind
+                && (0.0..=100.0).contains(&p)
+            {
+                percentiles.push(p);
+            }
+        }
+    }
+    for tokens in subs.get_all("NTILES") {
+        for tok in tokens {
+            if let stubhead_core::TokenKind::Number(n) = tok.kind {
+                let k = n.round() as usize;
+                if k >= 2 {
+                    for i in 0..=k {
+                        percentiles.push(100.0 * (i as f64) / (k as f64));
+                    }
+                }
+            }
+        }
+    }
+    percentiles.sort_by(|a, b| a.total_cmp(b));
+    percentiles.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+
+    if !percentiles.is_empty() && !has_stats_sub && !stats_none {
+        stats.mean = true;
+        stats.stddev = true;
+        stats.min = true;
+        stats.max = true;
+    }
+
+    let compatible_pct = subs
+        .get("ALGORITHM")
+        .is_some_and(|t| t.iter().any(|x| x.is_word("COMPATIBLE")));
+
     let notable = subs
         .get("FORMAT")
         .is_some_and(|t| t.iter().any(|x| x.is_word("NOTABLE")));
+    let limit = subs.get("FORMAT").and_then(parse_limit);
     let want_barchart = subs.has("BARCHART");
     let bar_pct = subs
         .get("BARCHART")
@@ -184,6 +326,109 @@ fn build(
     let want_histogram = subs.has("HISTOGRAM");
 
     let mut out: Vec<OutputItem> = Vec::new();
+
+    if stats.any() || !percentiles.is_empty() {
+        let mut header = vec!["".into(), "".into()];
+        for &idx in &vars {
+            header.push(data.dict.vars[idx].name.clone());
+        }
+        let mut table = Table::new("Statistics", header);
+        let total: f64 = (0..data.n_cases()).map(|c| case_weight(data, c)).sum();
+        let all_moments: Vec<_> = vars
+            .iter()
+            .map(|&idx| moments_for(data, idx, include_missing))
+            .collect();
+        let all_pairs: Vec<Vec<(f64, f64)>> = vars
+            .iter()
+            .map(|&idx| {
+                let mut pairs = Vec::new();
+                if let Some(values) = data::num_column(data, idx) {
+                    for (case, &value) in values.iter().enumerate() {
+                        if case_usable(data, idx, case, include_missing) {
+                            pairs.push((value, case_weight(data, case)));
+                        }
+                    }
+                }
+                pairs
+            })
+            .collect();
+
+        let mut valid_row = vec![Cell::Text("N".into()), Cell::Text("Valid".into())];
+        let mut miss_row = vec![Cell::Empty, Cell::Text("Missing".into())];
+        for m in &all_moments {
+            valid_row.push(freq_count_cell(data, m.n()));
+            miss_row.push(freq_count_cell(data, (total - m.n()).max(0.0)));
+        }
+        table.push_row(valid_row);
+        table.push_row(miss_row);
+
+        let mut push_stat = |label: &str, f: &dyn Fn(usize) -> f64| {
+            let mut row = vec![Cell::Text(label.into()), Cell::Empty];
+            for vi in 0..vars.len() {
+                row.push(num_cell(f(vi), 2));
+            }
+            table.push_row(row);
+        };
+
+        if stats.mean {
+            push_stat("Mean", &|i| all_moments[i].mean());
+        }
+        if stats.se_mean {
+            push_stat("S.E. Mean", &|i| all_moments[i].se_mean());
+        }
+        if stats.median {
+            push_stat("Median", &|i| weighted_median(all_pairs[i].clone()));
+        }
+        if stats.mode {
+            push_stat("Mode", &|i| weighted_mode(&all_pairs[i]));
+        }
+        if stats.stddev {
+            push_stat("Std Dev", &|i| all_moments[i].stddev());
+        }
+        if stats.variance {
+            push_stat("Variance", &|i| all_moments[i].variance());
+        }
+        if stats.kurtosis {
+            push_stat("Kurtosis", &|i| all_moments[i].kurtosis());
+        }
+        if stats.se_kurt {
+            push_stat("S.E. Kurt", &|i| all_moments[i].se_kurtosis());
+        }
+        if stats.skewness {
+            push_stat("Skewness", &|i| all_moments[i].skewness());
+        }
+        if stats.se_skew {
+            push_stat("S.E. Skew", &|i| all_moments[i].se_skewness());
+        }
+        if stats.range {
+            push_stat("Range", &|i| all_moments[i].range());
+        }
+        if stats.min {
+            push_stat("Minimum", &|i| all_moments[i].min);
+        }
+        if stats.max {
+            push_stat("Maximum", &|i| all_moments[i].max);
+        }
+        if stats.sum {
+            push_stat("Sum", &|i| all_moments[i].sum());
+        }
+        for (pi, &p) in percentiles.iter().enumerate() {
+            let mut row = vec![
+                if pi == 0 {
+                    Cell::Text("Percentiles".into())
+                } else {
+                    Cell::Empty
+                },
+                count_cell(p.round()),
+            ];
+            for pairs in &all_pairs {
+                row.push(num_cell(weighted_percentile(pairs, p, compatible_pct), 2));
+            }
+            table.push_row(row);
+        }
+        out.push(OutputItem::Table(table));
+    }
+
     for &idx in &vars {
         let var = &data.dict.vars[idx];
         let total: f64 = (0..data.n_cases()).map(|c| case_weight(data, c)).sum();
@@ -258,7 +503,8 @@ fn build(
             .map(|(_, label, count)| (label, count))
             .collect();
 
-        if !notable {
+        let within_limit = limit.is_none_or(|max_n| counts.len() <= max_n);
+        if !notable && within_limit {
             let mut table = Table::new(
                 var.name.clone(),
                 vec![
@@ -280,7 +526,7 @@ fn build(
                         String::new()
                     }),
                     Cell::Text(label.clone()),
-                    count_cell(*count),
+                    freq_count_cell(data, *count),
                     pct_cell(100.0 * count / total.max(1e-300)),
                     pct_cell(100.0 * count / valid_total.max(1e-300)),
                     pct_cell(100.0 * cumulative / valid_total.max(1e-300)),
@@ -295,7 +541,7 @@ fn build(
                         String::new()
                     }),
                     Cell::Text("System".into()),
-                    count_cell(system_missing),
+                    freq_count_cell(data, system_missing),
                     pct_cell(100.0 * system_missing / total.max(1e-300)),
                     Cell::Empty,
                     Cell::Empty,
@@ -310,7 +556,7 @@ fn build(
                         String::new()
                     }),
                     Cell::Text(label.clone()),
-                    count_cell(*count),
+                    freq_count_cell(data, *count),
                     pct_cell(100.0 * count / total.max(1e-300)),
                     Cell::Empty,
                     Cell::Empty,
@@ -320,93 +566,12 @@ fn build(
             table.push_row(vec![
                 Cell::Text("Total".into()),
                 Cell::Empty,
-                count_cell(total),
+                freq_count_cell(data, total),
                 pct_cell(100.0),
                 Cell::Empty,
                 Cell::Empty,
             ]);
             out.push(OutputItem::Table(table));
-        }
-
-        if stats.any() {
-            let mut table = Table::new("Statistics", vec!["".into(), "".into(), var.name.clone()]);
-            let m = moments_for(data, idx, include_missing);
-            table.push_row(vec![
-                Cell::Text("N".into()),
-                Cell::Text("Valid".into()),
-                count_cell(m.n()),
-            ]);
-            table.push_row(vec![
-                Cell::Empty,
-                Cell::Text("Missing".into()),
-                count_cell(total - m.n()),
-            ]);
-            let mut add = |label: &str, value: f64| {
-                table.push_row(vec![
-                    Cell::Text(label.into()),
-                    Cell::Empty,
-                    num_cell(value, 2),
-                ]);
-            };
-            if stats.mean {
-                add("Mean", m.mean());
-            }
-            if stats.se_mean {
-                add("S.E. Mean", m.se_mean());
-            }
-            if stats.median || stats.mode {
-                let mut pairs: Vec<(f64, f64)> = Vec::new();
-                if let Some(values) = data::num_column(data, idx) {
-                    for (case, &value) in values.iter().enumerate() {
-                        if case_usable(data, idx, case, include_missing) {
-                            pairs.push((value, case_weight(data, case)));
-                        }
-                    }
-                }
-                if stats.median {
-                    add("Median", weighted_median(pairs.clone()));
-                }
-                if stats.mode {
-                    add("Mode", weighted_mode(&pairs));
-                }
-            }
-            if stats.stddev {
-                add("Std Dev", m.stddev());
-            }
-            if stats.variance {
-                add("Variance", m.variance());
-            }
-            if stats.skewness {
-                add("Skewness", m.skewness());
-            }
-            if stats.se_skew {
-                add("S.E. Skew", m.se_skewness());
-            }
-            if stats.kurtosis {
-                add("Kurtosis", m.kurtosis());
-            }
-            if stats.se_kurt {
-                add("S.E. Kurt", m.se_kurtosis());
-            }
-            if stats.range {
-                add("Range", m.range());
-            }
-            if stats.min {
-                add("Minimum", m.min);
-            }
-            if stats.max {
-                add("Maximum", m.max);
-            }
-            if stats.sum {
-                add("Sum", m.sum());
-            }
-            out.push(OutputItem::Table(table));
-        }
-
-        // PSPP prints the Statistics table before the frequency table.
-        if !notable && stats.any() {
-            let n = out.len();
-            out.swap(n - 1, n - 2);
         }
 
         if want_barchart && !counts.is_empty() {

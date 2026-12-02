@@ -42,9 +42,9 @@ enum SsType {
 impl SsType {
     fn col_title(self) -> &'static str {
         match self {
-            SsType::Type1 => "Type I Sum of Squares",
-            SsType::Type2 => "Type II Sum of Squares",
-            SsType::Type3 => "Type III Sum of Squares",
+            SsType::Type1 => "Type I Sum Of Squares",
+            SsType::Type2 => "Type II Sum Of Squares",
+            SsType::Type3 => "Type III Sum Of Squares",
         }
     }
 }
@@ -75,7 +75,7 @@ impl DesignTerm {
             .iter()
             .map(|&v| var_display(ds, v))
             .collect::<Vec<_>>()
-            .join(" * ")
+            .join(" × ")
     }
 }
 
@@ -394,8 +394,8 @@ fn run_univariate_glm(
         factor_infos.push(FactorInfo { var: fvar, levels });
     }
 
-    // 1. Between-Subjects Factors table
-    if !factor_infos.is_empty() {
+    // 1. Between-Subjects Factors table (only when /PRINT=DESCRIPTIVES)
+    if want_desc && !factor_infos.is_empty() {
         let mut bsf = Table::new(
             "Between-Subjects Factors",
             vec!["".into(), "Value Label".into(), "N".into()],
@@ -625,7 +625,7 @@ fn run_univariate_glm(
 
     // 2. Tests of Between-Subjects Effects table
     let mut headers = vec![
-        "Source".into(),
+        "".into(),
         ss_type.col_title().into(),
         "df".into(),
         "Mean Square".into(),

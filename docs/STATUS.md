@@ -1,7 +1,9 @@
 # Status
 
-**Milestone:** M2 shipped (2 Dec 2026, `v0.2.0`). Live at https://stubhead.fly.dev
-on a single Fly machine with a mounted persistent SQLite volume (`/data/stubhead.db`).
+**Milestone:** M2 shipped (2 Dec 2026, `v0.2.0`). Live at **https://stubhead.com**
+(with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
+live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal pages at `/terms`,
+`/privacy`, `/refunds`, and a mounted persistent SQLite volume `/data/stubhead.db`).
 
 ## Scoreboard (last full run: 2026-12-02 01:03 UTC)
 

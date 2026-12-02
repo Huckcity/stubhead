@@ -738,10 +738,15 @@ function tierForPaymentLink(paymentLinkId: string): Tier | null {
   return null;
 }
 
+const BILLING_PORTAL_URL = "https://billing.stripe.com/p/login/3cI3cwcS0c3Lbc5ceh9fW00";
+const SUPPORT_EMAIL = "support@stubhead.com";
+let stripeLiveMode = false;
+
 function validatePlanConfiguration(): void {
   const deployed = Boolean(Bun.env.FLY_APP_NAME) || Bun.env.NODE_ENV === "production";
   const priceIds = new Set<string>();
   const paymentLinkIds = new Set<string>();
+  const linkModes = new Set<boolean>();
   for (const tier of ["pro", "team", "site"] as const) {
     const suffix = tier.toUpperCase();
     const envValues = [
@@ -760,6 +765,7 @@ function validatePlanConfiguration(): void {
     if (link.protocol !== "https:" || link.hostname !== "buy.stripe.com") {
       throw new Error(`Stripe ${tier} plan must use a fixed buy.stripe.com link.`);
     }
+    linkModes.add(!link.pathname.startsWith("/test_"));
     if (priceIds.has(plan.priceId) || paymentLinkIds.has(plan.paymentLinkId)) {
       throw new Error("Stripe plan ids must map to exactly one tier.");
     }
@@ -768,6 +774,13 @@ function validatePlanConfiguration(): void {
     if (checkoutTierForPrice(plan.priceId) !== tier || tierForPaymentLink(plan.paymentLinkId) !== tier) {
       throw new Error(`Stripe ${tier} plan has no unique price-to-link mapping.`);
     }
+  }
+  if (linkModes.size !== 1) {
+    throw new Error("Stripe payment links cannot mix test and live modes.");
+  }
+  stripeLiveMode = linkModes.has(true);
+  if (stripeLiveMode && Bun.env.ALLOW_LIVE !== "1") {
+    throw new Error("Live Stripe payment links configured but ALLOW_LIVE is not 1 — refusing to start.");
   }
   if (
     deployed &&
@@ -2348,6 +2361,9 @@ async function stripeWebhook(request: Request): Promise<Response> {
   if (!isObject(event) || typeof event.id !== "string" || typeof event.type !== "string" || !isObject(event.data) || !("object" in event.data)) {
     return json({ error: "Signed webhook event is incomplete." }, 400);
   }
+  if (typeof event.livemode === "boolean" && event.livemode !== stripeLiveMode) {
+    return json({ error: "Webhook livemode does not match server mode." }, 400);
+  }
   const eventId = event.id;
   if (dbHasProcessedStripeEvent(eventId)) return json({ received: true, duplicate: true });
 
@@ -2389,7 +2405,7 @@ function licencePage(record: StoredLicence, request: Request, heading = "Payment
   const expiry = new Date(record.expiresAt * 1000).toISOString().slice(0, 10);
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(heading)} — Stubhead</title><link rel="stylesheet" href="/styles.css"><script type="module" src="/thanks.ts"></script></head>
-<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">ORDER / VERIFIED</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> ${htmlEscape(tier.name.toUpperCase())} · ${htmlEscape(tier.price.toUpperCase())}</p><h1>${htmlEscape(heading)}.<br><em>Your key is ready.</em></h1><p class="licence-intro">A signed ${htmlEscape(tier.name)} licence has been issued for <strong>${htmlEscape(record.email)}</strong>. Keep this key somewhere safe; it also unlocks syntax runs on uploaded files.</p><div class="licence-sheet"><div class="licence-meta"><span>LICENCE KEY / SBH1</span><span>EXPIRES ${htmlEscape(expiry)}</span></div><label class="visually-hidden" for="licence-key">Your Stubhead licence key</label><textarea id="licence-key" readonly spellcheck="false">${htmlEscape(record.key)}</textarea><div class="licence-actions"><button id="copy-licence" class="button button-primary" type="button">Copy key</button><button id="download-licence" class="button button-secondary" type="button">Download .licence</button><span id="licence-feedback" role="status" aria-live="polite"></span></div></div><p class="licence-note">The same key is available again at <a href="/resend?session_id=${encodeURIComponent(record.sessionId)}">your resend page</a>. Keep your original checkout email for support.</p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
+<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">ORDER / VERIFIED</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> ${htmlEscape(tier.name.toUpperCase())} · ${htmlEscape(tier.price.toUpperCase())}</p><h1>${htmlEscape(heading)}.<br><em>Your key is ready.</em></h1><p class="licence-intro">A signed ${htmlEscape(tier.name)} licence has been issued for <strong>${htmlEscape(record.email)}</strong>. Keep this key somewhere safe; it also unlocks syntax runs on uploaded files.</p><div class="licence-sheet"><div class="licence-meta"><span>LICENCE KEY / SBH1</span><span>EXPIRES ${htmlEscape(expiry)}</span></div><label class="visually-hidden" for="licence-key">Your Stubhead licence key</label><textarea id="licence-key" readonly spellcheck="false">${htmlEscape(record.key)}</textarea><div class="licence-actions"><button id="copy-licence" class="button button-primary" type="button">Copy key</button><button id="download-licence" class="button button-secondary" type="button">Download .licence</button><span id="licence-feedback" role="status" aria-live="polite"></span></div></div><p class="licence-note">The same key is available again at <a href="/resend?session_id=${encodeURIComponent(record.sessionId)}">your resend page</a>. Manage billing or cancel any time in the <a href="${BILLING_PORTAL_URL}" rel="noopener">Stripe billing portal</a>, or write to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
@@ -2468,6 +2484,46 @@ function resend(request: Request, ip: string): Response {
   return licencePage(record, request, "Your licence is here again");
 }
 
+// ── Legal Pages (ALGD LTD) ───────────────────────────────────────────────────
+
+function legalPage(title: string, eyebrow: string, paragraphs: string[]): Response {
+  const body = paragraphs.map((p) => `<p class="licence-intro">${p}</p>`).join("\n");
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f2e9"><title>${htmlEscape(title)} — Stubhead</title><link rel="stylesheet" href="/styles.css"></head>
+<body class="licence-page"><div class="page-shell"><header class="masthead thanks-masthead"><a class="brand" href="/" aria-label="Stubhead home"><span class="brand-stamp" aria-hidden="true">S<span>/</span></span><span class="brand-name">stubhead</span></a><p class="eyebrow">${htmlEscape(eyebrow)}</p></header><main class="licence-main"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> LEGAL / ALGD LTD</p><h1>${htmlEscape(title)}.</h1>${body}<p class="licence-note"><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="${BILLING_PORTAL_URL}" rel="noopener">Billing portal</a></p><a class="back-link" href="/">← Return to the workbench</a></main></div></body></html>`;
+  return new Response(html, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+function termsPage(): Response {
+  return legalPage("Terms of Service", "LEGAL / TERMS", [
+    `Stubhead is provided by ALGD LTD, 121 Glencam Road, Omagh, Tyrone, BT79 7HB, United Kingdom (company number NI744090), contact <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>. Stubhead costs £390 per seat per year (Pro), £1,500 per year for 5 seats (Team), or £4,900 per year (Site), flat, billed annually in advance through Stripe.`,
+    "You own the records you create and may export them at any time; we process them to run the service. The service is provided on a best-efforts basis and is not a substitute for the customer's own professional judgement or regulatory obligations. To the extent the law allows, our total liability is limited to the fees paid in the 12 months before the claim, and we exclude liability for consequential loss.",
+    `You may cancel at any time; access continues to the end of the paid period and export stays available for 30 days after that. Governed by the laws of Northern Ireland. Last updated 2026-09-28.`,
+  ]);
+}
+
+function privacyPage(): Response {
+  return legalPage("Privacy Policy", "LEGAL / PRIVACY", [
+    `Controller: ALGD LTD, 121 Glencam Road, Omagh, Tyrone, BT79 7HB, United Kingdom (company number NI744090). Data-protection contact: <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.`,
+    "We hold account details, the operational records the customer's team enters (including uploaded survey files, saved syntax projects, and batch outputs while active), and billing identifiers from Stripe — never card data. The customer is the controller of the records it enters; we are the processor.",
+    `Data lives on servers provided by Fly.io (UK London) with the database and uploaded files on an encrypted-at-rest volume; payments are handled by Stripe, Inc. One session cookie; no analytics, no advertising trackers, no third-party embeds. Records are kept while the account is open and deleted within 30 days of cancellation on request; backups age out within 7 days. Export, correction and deletion requests go to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>. Last updated 2026-09-28.`,
+  ]);
+}
+
+function refundsPage(): Response {
+  return legalPage("Refund Policy", "LEGAL / REFUNDS", [
+    `Stubhead is provided by ALGD LTD, 121 Glencam Road, Omagh, Tyrone, BT79 7HB, United Kingdom (company number NI744090). Cancel any time from the <a href="${BILLING_PORTAL_URL}" rel="noopener">billing portal</a> or by writing to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.`,
+    "We refund the current billing period in full if you cancel within 14 days of a charge, and pro-rata for any month where the service was unavailable for more than 48 hours due to our fault. Failed payments are retried for 7 days with notice; after that the account becomes read-only until payment succeeds. Last updated 2026-09-28.",
+  ]);
+}
+
 // ── Static Assets & Router ───────────────────────────────────────────────────
 
 const mimeTypes: Record<string, string> = {
@@ -2521,6 +2577,9 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if (pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
   if (pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
   if (pathname === "/resend" && request.method === "GET") return resend(request, ip);
+  if ((pathname === "/terms" || pathname === "/terms/") && (request.method === "GET" || request.method === "HEAD")) return termsPage();
+  if ((pathname === "/privacy" || pathname === "/privacy/") && (request.method === "GET" || request.method === "HEAD")) return privacyPage();
+  if ((pathname === "/refunds" || pathname === "/refunds/") && (request.method === "GET" || request.method === "HEAD")) return refundsPage();
 
   if (pathname === "/api/inspect" && request.method === "POST") {
     if (!rateAllowed(ip, "inspect", 20)) return json({ error: "Too many file inspections. Try again in a minute." }, 429);
@@ -2604,11 +2663,18 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT m
 const server = Bun.serve({
   hostname: "0.0.0.0",
   port,
-  fetch(request, instance) {
+  async fetch(request, instance) {
     const flyClientIp = request.headers.get("fly-client-ip")?.trim();
     const forwardedIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
     const ip = flyClientIp || forwardedIp || instance.requestIP(request)?.address || "unknown";
-    return handle(request, ip);
+    const response = await handle(request, ip);
+    const proto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+    if (proto === "https" || new URL(request.url).protocol === "https:") {
+      const headers = new Headers(response.headers);
+      headers.set("Strict-Transport-Security", "max-age=31536000");
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
+    return response;
   },
 });
-console.log(`Stubhead workbench listening on http://0.0.0.0:${server.port}`);
+console.log(`Stubhead workbench listening on http://0.0.0.0:${server.port} (Stripe mode: ${stripeLiveMode ? "live" : "test"})`);

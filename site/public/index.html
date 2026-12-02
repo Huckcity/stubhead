@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#f5f2e9">
     <meta name="description" content="Inspect survey files, run SPSS syntax and read your results in one careful workbench.">
     <title>Stubhead — the survey syntax workbench</title>
+    <link rel="canonical" href="https://stubhead.com/">
     <link rel="stylesheet" href="/styles.css">
     <script type="module" src="/app.ts"></script>
   </head>
@@ -216,7 +217,6 @@
             <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> PRICING / ANNUAL LICENCES</p>
             <h2 id="pricing-heading">Buy the room your work needs.</h2>
             <p>Start with the free viewer. Add a licence when your team needs full syntax, exports or batch work.</p>
-            <span class="sandbox-note">SANDBOX CHECKOUT · TEST PAYMENTS ONLY</span>
           </div>
           <div class="pricing-grid">
             <article class="price-card price-card-featured">
@@ -245,7 +245,17 @@
 
         <footer class="page-footer">
           <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
-          <div class="footer-plan"><span>Free · £0</span><span class="footer-separator" aria-hidden="true">/</span><span>Pro · £390 per seat / year</span><a id="upgrade-footer" class="text-link" href="#pricing">See all plans</a></div>
+          <div class="footer-plan">
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="https://billing.stripe.com/p/login/3cI3cwcS0c3Lbc5ceh9fW00" rel="noopener">Billing portal</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a id="upgrade-footer" class="text-link" href="#pricing">Plans</a>
+          </div>
         </footer>
 
         <dialog id="upgrade-dialog" class="upgrade-dialog" aria-labelledby="upgrade-title">
@@ -253,7 +263,7 @@
             <button id="close-upgrade" class="dialog-close" type="button" aria-label="Close upgrade information">×</button>
             <p class="eyebrow">LICENCE / PRO</p>
             <h2 id="upgrade-title">Keep your own file in the workflow.</h2>
-            <p>Syntax runs on uploaded datasets need a valid licence. Pro is £390 per seat per year; the checkout buttons use the Stripe sandbox.</p>
+            <p>Syntax runs on uploaded datasets need a valid licence. Pro is £390 per seat per year, billed annually through Stripe.</p>
             <div class="dialog-actions">
               <a class="button button-primary" href="/checkout?tier=pro">Choose Pro · £390 / year</a>
               <button id="upgrade-sign-in" class="button button-secondary" type="button">Sign in with key</button>

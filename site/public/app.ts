@@ -1,4 +1,5 @@
 const byId = (id) => document.getElementById(id);
+
 const chooseFileButton = byId("choose-file");
 const fileInput = byId("file-input");
 const dropzone = byId("dropzone");
@@ -14,14 +15,98 @@ const outputEmpty = byId("output-empty");
 const outputError = byId("output-error");
 const outputResults = byId("output-results");
 const outputTableWrap = byId("output-table-wrap");
+const outputFormattedView = byId("output-formatted-view");
+const outputCsvView = byId("output-csv-view");
+const outputRawCsv = byId("output-raw-csv");
 const outputStatus = byId("output-status");
 const runStatus = byId("run-status");
+const tabFormatted = byId("tab-formatted");
+const tabCsv = byId("tab-csv");
 const downloadCsvButton = byId("download-csv");
 const downloadHtmlButton = byId("download-html");
+const downloadXlsxButton = byId("download-xlsx");
+const downloadSpvButton = byId("download-spv");
+
+const accountSignedOut = byId("account-signed-out");
+const accountSignedIn = byId("account-signed-in");
+const accountTierBadge = byId("account-tier-badge");
+const accountEmail = byId("account-email");
+const openActivateButton = byId("open-activate");
+const signOutButton = byId("sign-out");
+const activateDialog = byId("activate-dialog");
+const activateForm = byId("activate-form");
+const activateKeyInput = byId("activate-key-input");
+const activateSubmitButton = byId("activate-submit");
+const activateError = byId("activate-error");
+const upgradeDialog = byId("upgrade-dialog");
+
+const accountPanels = byId("account-panels");
+const projectsCount = byId("projects-count");
+const projectForm = byId("project-form");
+const projectNameInput = byId("project-name");
+const saveProjectButton = byId("save-project");
+const resetProjectButton = byId("reset-project");
+const projectsStatus = byId("projects-status");
+const projectsList = byId("projects-list");
+
+const teamSeatsPanel = byId("team-seats-panel");
+const seatsQuota = byId("seats-quota");
+const seatForm = byId("seat-form");
+const seatEmailInput = byId("seat-email-input");
+const addSeatButton = byId("add-seat");
+const newSeatBanner = byId("new-seat-banner");
+const newSeatKeyEl = byId("new-seat-key");
+const copyNewSeatButton = byId("copy-new-seat");
+const seatsStatus = byId("seats-status");
+const seatsList = byId("seats-list");
 
 let activeDataset = null;
 let outputCsv = "";
+let outputHtml = "";
+let activeView = "formatted";
 let isRunning = false;
+let currentAccount = null;
+let editingProjectId = null;
+
+const SAMPLES = {
+  descriptives: "DESCRIPTIVES VARIABLES=age income satisfaction.",
+  frequencies: "FREQUENCIES VARIABLES=region satisfaction.",
+  crosstabs: "CROSSTABS /TABLES=region BY satisfaction /STATISTICS=CHISQ.",
+  ttest: "T-TEST VARIABLES=income /TESTVAL=65000.",
+  regression: "REGRESSION /DEPENDENT=income /METHOD=ENTER age satisfaction.",
+  ctables: "CTABLES /TABLE region [C] BY satisfaction [C][COUNT F40.0, ROWPCT.COUNT PCT40.1].",
+  oneway: "ONEWAY income BY region /STATISTICS DESCRIPTIVES.",
+  graph: "GRAPH /BAR(SIMPLE)=COUNT BY region.",
+};
+
+const SAFE_HTML_TAGS = new Set([
+  "h2", "h3", "h4", "h5", "p", "div", "span", "pre", "code", "ol", "ul", "li",
+  "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
+  "figure", "figcaption", "br", "hr", "strong", "em", "small", "sub", "sup",
+]);
+const SAFE_HTML_ATTRS = new Set(["class", "colspan", "rowspan", "scope", "align", "title", "aria-label", "role"]);
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const SAFE_SVG_TAGS = new Set([
+  "svg", "g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path",
+  "text", "tspan", "title", "desc", "defs", "clippath", "lineargradient", "radialgradient", "stop",
+]);
+const SVG_TAG_CASE = {
+  clippath: "clipPath",
+  lineargradient: "linearGradient",
+  radialgradient: "radialGradient",
+};
+const SAFE_SVG_ATTRS = new Set([
+  "viewbox", "width", "height", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
+  "d", "points", "fill", "fill-opacity", "stroke", "stroke-width", "stroke-dasharray",
+  "stroke-linecap", "stroke-linejoin", "stroke-opacity", "opacity", "transform",
+  "text-anchor", "dominant-baseline", "font-size", "font-family", "font-weight",
+  "class", "id", "offset", "stop-color", "stop-opacity", "preserveaspectratio", "role", "aria-label",
+]);
+const SVG_ATTR_CASE = {
+  viewbox: "viewBox",
+  preserveaspectratio: "preserveAspectRatio",
+};
 
 function setBusy(button, busy, label) {
   button.disabled = busy;
@@ -45,13 +130,36 @@ function clearDatasetError() {
   datasetStatus.classList.remove("status-error");
 }
 
+function setOutputActionsEnabled(enabled) {
+  downloadCsvButton.disabled = !enabled || !outputCsv;
+  downloadHtmlButton.disabled = !enabled;
+  downloadXlsxButton.disabled = !enabled || !activeDataset;
+  downloadSpvButton.disabled = !enabled || !activeDataset;
+  tabFormatted.disabled = !enabled;
+  tabCsv.disabled = !enabled || !outputCsv;
+}
+
+function setOutputView(mode) {
+  activeView = mode;
+  const isFormatted = mode === "formatted";
+  tabFormatted.classList.toggle("is-active", isFormatted);
+  tabFormatted.setAttribute("aria-selected", String(isFormatted));
+  tabCsv.classList.toggle("is-active", !isFormatted);
+  tabCsv.setAttribute("aria-selected", String(!isFormatted));
+  outputFormattedView.hidden = !isFormatted;
+  outputCsvView.hidden = isFormatted;
+}
+
 function showOutputEmpty() {
   outputEmpty.hidden = false;
   outputError.hidden = true;
   outputResults.hidden = true;
-  downloadCsvButton.disabled = true;
-  downloadHtmlButton.disabled = true;
   outputCsv = "";
+  outputHtml = "";
+  outputRawCsv.textContent = "";
+  outputTableWrap.replaceChildren();
+  setOutputView("formatted");
+  setOutputActionsEnabled(false);
 }
 
 function updateRunAvailability() {
@@ -118,11 +226,15 @@ function renderTable(container, columns, rows, captionText, className) {
   table.append(caption);
   const thead = document.createElement("thead");
   const headingRow = document.createElement("tr");
-  columns.forEach((column, index) => {
+  const idxHead = document.createElement("th");
+  idxHead.scope = "col";
+  idxHead.className = "row-index-heading";
+  idxHead.textContent = "#";
+  headingRow.append(idxHead);
+  columns.forEach((column) => {
     const cell = document.createElement("th");
     cell.scope = "col";
     cell.textContent = String(column);
-    if (index === 0) cell.classList.add("row-index-heading");
     headingRow.append(cell);
   });
   thead.append(headingRow);
@@ -249,6 +361,69 @@ async function inspectFile(file) {
   }
 }
 
+// ── Safe HTML & SVG Output Rendering ─────────────────────────────────────────
+
+function sanitizeNode(node, inSvg = false) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return document.createTextNode(node.textContent || "");
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return null;
+  const rawTag = node.tagName.toLowerCase();
+
+  if (rawTag === "svg" || inSvg) {
+    if (!SAFE_SVG_TAGS.has(rawTag)) return null;
+    const tag = SVG_TAG_CASE[rawTag] || rawTag;
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const attr of node.attributes) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on") || !SAFE_SVG_ATTRS.has(name)) continue;
+      const val = attr.value;
+      if (/javascript:/i.test(val)) continue;
+      el.setAttribute(SVG_ATTR_CASE[name] || name, val);
+    }
+    for (const child of node.childNodes) {
+      const safeChild = sanitizeNode(child, true);
+      if (safeChild) el.append(safeChild);
+    }
+    return el;
+  }
+
+  if (!SAFE_HTML_TAGS.has(rawTag)) return null;
+  const el = document.createElement(rawTag);
+  for (const attr of node.attributes) {
+    const name = attr.name.toLowerCase();
+    if (name.startsWith("on") || !SAFE_HTML_ATTRS.has(name)) continue;
+    el.setAttribute(name, attr.value);
+  }
+  for (const child of node.childNodes) {
+    const safeChild = sanitizeNode(child, false);
+    if (safeChild) el.append(safeChild);
+  }
+  if (rawTag === "table") {
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-scroll output-table-scroll sh-table-wrap";
+    wrapper.append(el);
+    return wrapper;
+  }
+  return el;
+}
+
+function renderSanitizedHtml(htmlSource) {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(htmlSource, "text/html");
+  const frag = document.createDocumentFragment();
+  let itemCount = 0;
+  for (const child of parsed.body.childNodes) {
+    const safe = sanitizeNode(child, false);
+    if (!safe) continue;
+    if (safe.nodeType === Node.ELEMENT_NODE) itemCount += 1;
+    frag.append(safe);
+  }
+  if (!itemCount) return 0;
+  outputTableWrap.replaceChildren(frag);
+  return itemCount;
+}
+
 function parseCsv(source) {
   const rows = [];
   let row = [];
@@ -286,6 +461,7 @@ function parseCsv(source) {
   }
   return rows;
 }
+
 function parseResultTables(source) {
   const rows = parseCsv(source);
   if (!rows.length) return [];
@@ -333,6 +509,7 @@ function renderResultTables(tables) {
   }
   outputTableWrap.replaceChildren(content);
 }
+
 async function runSyntax() {
   if (!activeDataset || isRunning || !syntaxInput.value.trim()) return;
   isRunning = true;
@@ -343,41 +520,54 @@ async function runSyntax() {
   outputEmpty.hidden = true;
   outputError.hidden = true;
   outputResults.hidden = true;
-  downloadCsvButton.disabled = true;
-  downloadHtmlButton.disabled = true;
+  setOutputActionsEnabled(false);
   const startedAt = performance.now();
   try {
     const response = await fetch("/api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ datasetId: activeDataset.datasetId, syntax: syntaxInput.value }),
+      body: JSON.stringify({ datasetId: activeDataset.datasetId, syntax: syntaxInput.value, format: "both" }),
     });
     const result = await responseJson(response);
     outputCsv = result.csv || "";
+    outputHtml = result.html || "";
+    outputRawCsv.textContent = outputCsv;
     if (result.exitCode !== 0) {
       byId("output-error-message").textContent = result.stderr || `Stubhead exited with status ${result.exitCode}.`;
       outputError.hidden = false;
       runStatus.textContent = result.exitCode === null ? "Run timed out." : `Run stopped · exit ${result.exitCode}.`;
       return;
     }
+
     const tables = parseResultTables(outputCsv);
-    if (!tables.length) {
-      byId("output-error-message").textContent = result.stderr || "No table was produced. Try a supported procedure such as DESCRIPTIVES or FREQUENCIES.";
+    const renderedHtmlCount = outputHtml ? renderSanitizedHtml(outputHtml) : 0;
+    if (!renderedHtmlCount && !tables.length) {
+      byId("output-error-message").textContent = result.stderr || "No table or chart was produced. Try a supported procedure such as DESCRIPTIVES or FREQUENCIES.";
       outputError.hidden = false;
-      runStatus.textContent = "Run finished without a table.";
+      runStatus.textContent = "Run finished without output.";
       return;
     }
-    const rowCount = tables.reduce((count, table) => count + table.rows.length, 0);
-    renderResultTables(tables);
-    outputStatus.textContent = `${tables.length} ${tables.length === 1 ? "table" : "tables"} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${((performance.now() - startedAt) / 1000).toFixed(2)} s`;
+    if (!renderedHtmlCount && tables.length) {
+      renderResultTables(tables);
+    }
+
+    const tableCount = outputTableWrap.querySelectorAll("table").length || tables.length;
+    const chartCount = outputTableWrap.querySelectorAll("svg, figure.sh-chart").length;
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(2);
+    const parts = [];
+    if (tableCount) parts.push(`${tableCount} ${tableCount === 1 ? "table" : "tables"}`);
+    if (chartCount) parts.push(`${chartCount} ${chartCount === 1 ? "chart" : "charts"}`);
+    if (!parts.length) parts.push(`${renderedHtmlCount} output items`);
+    parts.push(`${elapsed} s`);
+    outputStatus.textContent = parts.join(" · ");
+
     outputResults.hidden = false;
-    downloadCsvButton.disabled = false;
-    downloadHtmlButton.disabled = false;
+    setOutputView(activeView === "csv" && outputCsv ? "csv" : "formatted");
+    setOutputActionsEnabled(true);
     runStatus.textContent = "Run complete.";
   } catch (error) {
     byId("output-error-message").textContent = error instanceof Error ? error.message : "The analysis could not be run.";
     if (error && typeof error === "object" && "code" in error && error.code === "LICENCE_REQUIRED") {
-      const upgradeDialog = byId("upgrade-dialog");
       if (!upgradeDialog.open) upgradeDialog.showModal();
     }
     outputError.hidden = false;
@@ -390,7 +580,7 @@ async function runSyntax() {
 }
 
 function downloadBlob(content, type, filename) {
-  const url = URL.createObjectURL(new Blob([content], { type }));
+  const url = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
@@ -401,21 +591,357 @@ function downloadBlob(content, type, filename) {
 }
 
 function downloadHtml() {
+  if (outputHtml) {
+    downloadBlob(outputHtml, "text/html;charset=utf-8", "stubhead-output.html");
+    return;
+  }
   const sections = [...outputTableWrap.querySelectorAll(".result-table-section")];
   if (!sections.length) return;
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Stubhead analysis output</title><style>:root{--ink:#1c2a26;--rule:#d4d0c3;--inset:#eeeade}body{font:14px system-ui,sans-serif;color:var(--ink);margin:2rem}.result-table-title{font:600 16px system-ui,sans-serif;margin:1.5rem 0 .5rem}table{border-collapse:collapse;max-width:100%;overflow:auto}th,td{border:1px solid var(--rule);padding:.45rem .6rem;text-align:left;white-space:nowrap}th{background:var(--inset)}caption{font-weight:700;margin-bottom:1rem}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}</style></head><body>${sections.map((section) => section.outerHTML).join("")}</body></html>`;
   downloadBlob(html, "text/html;charset=utf-8", "stubhead-output.html");
 }
 
+async function downloadBinaryExport(format, button) {
+  if (!activeDataset || !syntaxInput.value.trim()) return;
+  const origLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    const response = await fetch("/api/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ datasetId: activeDataset.datasetId, syntax: syntaxInput.value, format }),
+    });
+    if (!response.ok) {
+      await responseJson(response);
+      return;
+    }
+    const blob = await response.blob();
+    downloadBlob(blob, blob.type || "application/octet-stream", `stubhead-output.${format}`);
+    runStatus.textContent = `Exported ${format.toUpperCase()}.`;
+  } catch (error) {
+    runStatus.textContent = error instanceof Error ? error.message : `Could not export ${format.toUpperCase()}.`;
+  } finally {
+    button.textContent = origLabel;
+    button.disabled = false;
+  }
+}
+
+// ── Account, Saved Projects & Team Seats ─────────────────────────────────────
+
+function updateAccountUi(account) {
+  currentAccount = account && account.authenticated ? account : null;
+  if (!currentAccount) {
+    accountSignedOut.hidden = false;
+    accountSignedIn.hidden = true;
+    accountPanels.hidden = true;
+    teamSeatsPanel.hidden = true;
+    editingProjectId = null;
+    resetProjectButton.hidden = true;
+    saveProjectButton.textContent = "Save syntax";
+    return;
+  }
+
+  accountSignedOut.hidden = true;
+  accountSignedIn.hidden = false;
+  accountTierBadge.textContent = `${String(currentAccount.tier || "PRO").toUpperCase()}${currentAccount.isSeat ? " SEAT" : ""}`;
+  accountEmail.textContent = currentAccount.email || "";
+  accountPanels.hidden = false;
+
+  const canManageTeam = !currentAccount.isSeat && (currentAccount.tier === "team" || currentAccount.tier === "site");
+  teamSeatsPanel.hidden = !canManageTeam;
+
+  void loadProjects();
+  if (canManageTeam) void loadTeamSeats();
+}
+
+async function refreshAccount() {
+  try {
+    const response = await fetch("/api/me");
+    const data = await responseJson(response);
+    updateAccountUi(data);
+  } catch {
+    updateAccountUi(null);
+  }
+}
+
+async function loadProjects() {
+  if (!currentAccount) return;
+  try {
+    const data = await responseJson(await fetch("/api/projects"));
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    projectsCount.textContent = `${projects.length} SAVED`;
+    projectsList.replaceChildren();
+    if (!projects.length) {
+      const empty = document.createElement("li");
+      empty.className = "record-empty";
+      empty.textContent = "No saved scripts yet. Name your current syntax above to keep it.";
+      projectsList.append(empty);
+      return;
+    }
+    for (const project of projects) {
+      const li = document.createElement("li");
+      li.className = "record-item";
+      const meta = document.createElement("div");
+      meta.className = "record-meta";
+      const title = document.createElement("strong");
+      title.textContent = project.name;
+      const sub = document.createElement("span");
+      sub.textContent = project.datasetFilename ? `Dataset: ${project.datasetFilename}` : "Syntax script";
+      meta.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "record-actions";
+      const loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = "button button-small button-secondary";
+      loadBtn.textContent = "Load";
+      loadBtn.addEventListener("click", () => {
+        syntaxInput.value = project.syntax;
+        projectNameInput.value = project.name;
+        editingProjectId = project.id;
+        saveProjectButton.textContent = "Update";
+        resetProjectButton.hidden = false;
+        projectsStatus.textContent = `Loaded "${project.name}".`;
+        updateRunAvailability();
+        syntaxInput.focus();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "button button-small button-quiet";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await responseJson(await fetch(`/api/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" }));
+          if (editingProjectId === project.id) {
+            editingProjectId = null;
+            projectNameInput.value = "";
+            saveProjectButton.textContent = "Save syntax";
+            resetProjectButton.hidden = true;
+          }
+          projectsStatus.textContent = `Deleted "${project.name}".`;
+          await loadProjects();
+        } catch (error) {
+          projectsStatus.textContent = error instanceof Error ? error.message : "Could not delete project.";
+        }
+      });
+
+      actions.append(loadBtn, delBtn);
+      li.append(meta, actions);
+      projectsList.append(li);
+    }
+  } catch (error) {
+    projectsStatus.textContent = error instanceof Error ? error.message : "Could not load saved projects.";
+  }
+}
+
+async function loadTeamSeats() {
+  if (!currentAccount || teamSeatsPanel.hidden) return;
+  try {
+    const data = await responseJson(await fetch("/api/team/seats"));
+    const limitLabel = data.seatsLimit === 0 ? "UNLIMITED" : String(data.seatsLimit);
+    seatsQuota.textContent = `${data.activeCount} / ${limitLabel} ACTIVE`;
+    seatsList.replaceChildren();
+    const seats = Array.isArray(data.seats) ? data.seats : [];
+    if (!seats.length) {
+      const empty = document.createElement("li");
+      empty.className = "record-empty";
+      empty.textContent = "No seat keys issued yet. Enter a teammate's email above.";
+      seatsList.append(empty);
+      return;
+    }
+    for (const seat of seats) {
+      const li = document.createElement("li");
+      li.className = "record-item";
+      const meta = document.createElement("div");
+      meta.className = "record-meta";
+      const emailEl = document.createElement("strong");
+      emailEl.textContent = seat.email;
+      const statusEl = document.createElement("span");
+      statusEl.className = seat.status === "active" ? "seat-active" : "seat-revoked";
+      statusEl.textContent = seat.status.toUpperCase();
+      meta.append(emailEl, statusEl);
+
+      const actions = document.createElement("div");
+      actions.className = "record-actions";
+      if (seat.status === "active") {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "button button-small button-secondary";
+        copyBtn.textContent = "Copy key";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(seat.key);
+            seatsStatus.textContent = `Copied seat key for ${seat.email}.`;
+          } catch {
+            seatsStatus.textContent = seat.key;
+          }
+        });
+
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "button button-small button-quiet";
+        revokeBtn.textContent = "Revoke";
+        revokeBtn.addEventListener("click", async () => {
+          try {
+            await responseJson(await fetch(`/api/team/seats/${encodeURIComponent(seat.id)}`, { method: "DELETE" }));
+            seatsStatus.textContent = `Revoked seat for ${seat.email}.`;
+            await loadTeamSeats();
+          } catch (error) {
+            seatsStatus.textContent = error instanceof Error ? error.message : "Could not revoke seat.";
+          }
+        });
+        actions.append(copyBtn, revokeBtn);
+      }
+      li.append(meta, actions);
+      seatsList.append(li);
+    }
+  } catch (error) {
+    seatsStatus.textContent = error instanceof Error ? error.message : "Could not load team seats.";
+  }
+}
+
+// ── Event Wiring ─────────────────────────────────────────────────────────────
+
 useDemoButton.addEventListener("click", loadDemo);
 fileInput.addEventListener("change", () => inspectFile(fileInput.files?.[0]));
 chooseFileButton.addEventListener("click", () => fileInput.click());
-const upgradeDialog = byId("upgrade-dialog");
+
 byId("close-upgrade").addEventListener("click", () => upgradeDialog.close());
 byId("close-upgrade-secondary").addEventListener("click", () => upgradeDialog.close());
+byId("upgrade-sign-in").addEventListener("click", () => {
+  upgradeDialog.close();
+  activateError.hidden = true;
+  activateDialog.showModal();
+  activateKeyInput.focus();
+});
 upgradeDialog.addEventListener("click", (event) => {
   if (event.target === upgradeDialog) upgradeDialog.close();
 });
+
+openActivateButton.addEventListener("click", () => {
+  activateError.hidden = true;
+  activateKeyInput.value = "";
+  activateDialog.showModal();
+  activateKeyInput.focus();
+});
+byId("close-activate").addEventListener("click", () => activateDialog.close());
+byId("close-activate-secondary").addEventListener("click", () => activateDialog.close());
+activateDialog.addEventListener("click", (event) => {
+  if (event.target === activateDialog) activateDialog.close();
+});
+
+activateForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  activateError.hidden = true;
+  const key = activateKeyInput.value.trim();
+  if (!key) return;
+  activateSubmitButton.disabled = true;
+  activateSubmitButton.textContent = "Verifying…";
+  try {
+    const response = await fetch("/api/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+    const data = await responseJson(response);
+    activateDialog.close();
+    updateAccountUi(data);
+  } catch (error) {
+    activateError.textContent = error instanceof Error ? error.message : "Could not verify licence key.";
+    activateError.hidden = false;
+  } finally {
+    activateSubmitButton.disabled = false;
+    activateSubmitButton.textContent = "Activate licence";
+  }
+});
+
+signOutButton.addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" }).catch(() => {});
+  updateAccountUi(null);
+});
+
+projectForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = projectNameInput.value.trim();
+  const syntax = syntaxInput.value;
+  if (!name) return;
+  if (!syntax.trim()) {
+    projectsStatus.textContent = "Write some syntax in the editor first.";
+    return;
+  }
+  saveProjectButton.disabled = true;
+  try {
+    const url = editingProjectId ? `/api/projects/${encodeURIComponent(editingProjectId)}` : "/api/projects";
+    const method = editingProjectId ? "PUT" : "POST";
+    await responseJson(
+      await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          syntax,
+          datasetFilename: activeDataset ? activeDataset.filename : null,
+        }),
+      }),
+    );
+    projectsStatus.textContent = editingProjectId ? `Updated "${name}".` : `Saved "${name}".`;
+    editingProjectId = null;
+    projectNameInput.value = "";
+    saveProjectButton.textContent = "Save syntax";
+    resetProjectButton.hidden = true;
+    await loadProjects();
+  } catch (error) {
+    projectsStatus.textContent = error instanceof Error ? error.message : "Could not save project.";
+  } finally {
+    saveProjectButton.disabled = false;
+  }
+});
+
+resetProjectButton.addEventListener("click", () => {
+  editingProjectId = null;
+  projectNameInput.value = "";
+  saveProjectButton.textContent = "Save syntax";
+  resetProjectButton.hidden = true;
+  projectsStatus.textContent = "";
+});
+
+seatForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const email = seatEmailInput.value.trim();
+  if (!email) return;
+  addSeatButton.disabled = true;
+  newSeatBanner.hidden = true;
+  try {
+    const seat = await responseJson(
+      await fetch("/api/team/seats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      }),
+    );
+    seatEmailInput.value = "";
+    newSeatKeyEl.textContent = seat.key;
+    newSeatBanner.hidden = false;
+    seatsStatus.textContent = `Issued seat key for ${seat.email}.`;
+    await loadTeamSeats();
+  } catch (error) {
+    seatsStatus.textContent = error instanceof Error ? error.message : "Could not issue seat key.";
+  } finally {
+    addSeatButton.disabled = false;
+  }
+});
+
+copyNewSeatButton.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(newSeatKeyEl.textContent || "");
+    seatsStatus.textContent = "New seat key copied.";
+  } catch {
+    seatsStatus.textContent = "Copy the key shown above.";
+  }
+});
+
 for (const eventName of ["dragenter", "dragover"]) {
   dropzone.addEventListener(eventName, (event) => {
     event.preventDefault();
@@ -432,17 +958,15 @@ dropzone.addEventListener("drop", (event) => {
   const file = event.dataTransfer?.files?.[0];
   if (file) inspectFile(file);
 });
+
 for (const button of document.querySelectorAll("[data-sample]")) {
   button.addEventListener("click", () => {
-    const samples = {
-      descriptives: "DESCRIPTIVES VARIABLES=age income satisfaction.",
-      frequencies: "FREQUENCIES VARIABLES=region satisfaction.",
-    };
-    syntaxInput.value = samples[button.dataset.sample] || "";
+    syntaxInput.value = SAMPLES[button.dataset.sample] || "";
     updateRunAvailability();
     syntaxInput.focus();
   });
 }
+
 runButton.addEventListener("click", runSyntax);
 syntaxInput.addEventListener("input", updateRunAvailability);
 syntaxInput.addEventListener("keydown", (event) => {
@@ -451,7 +975,15 @@ syntaxInput.addEventListener("keydown", (event) => {
     runSyntax();
   }
 });
+
+tabFormatted.addEventListener("click", () => setOutputView("formatted"));
+tabCsv.addEventListener("click", () => setOutputView("csv"));
+
 downloadCsvButton.addEventListener("click", () => {
   if (outputCsv) downloadBlob(outputCsv, "text/csv;charset=utf-8", "stubhead-output.csv");
 });
 downloadHtmlButton.addEventListener("click", downloadHtml);
+downloadXlsxButton.addEventListener("click", () => downloadBinaryExport("xlsx", downloadXlsxButton));
+downloadSpvButton.addEventListener("click", () => downloadBinaryExport("spv", downloadSpvButton));
+
+void refreshAccount();

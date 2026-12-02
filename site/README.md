@@ -12,8 +12,14 @@ For a local Stripe sandbox checkout, enable the authenticated CLI fallback:
 cd site && STUBHEAD_STRIPE_CLI_FALLBACK=1 bun server.ts
 ```
 
-The Bun server binds to `0.0.0.0` on port `3000` by default; set `PORT` for another port. It serves `public/`, inspects `.sav` / `.zsav` uploads with `target/release/stubhead`, and runs syntax through that same binary using `run <script.sps> --data <dataset.sav>`. Uploads are capped at 100 MB and private temporary datasets expire after one hour. The seeded 500-case survey is `demo/demo.sav`.
+The Bun server binds to `0.0.0.0` on port `3000` by default; set `PORT` for another port. Set `STUBHEAD_BIN` to override the `stubhead` CLI path (defaults to `../target/release/stubhead`).
 
-The hosted tier config must provide all three values per tier: `STUBHEAD_PRICE_{PRO,TEAM,SITE}`, `STUBHEAD_PAYMENT_LINK_ID_{PRO,TEAM,SITE}`, and `STUBHEAD_PAYMENT_LINK_{PRO,TEAM,SITE}`. Startup validates that every unique price id maps to exactly one tier and refuses incomplete deployed configuration. Fly also requires `STUBHEAD_STRIPE_WEBHOOK_SECRET` and either `STUBHEAD_SIGNING_KEY_PEM` or `STUBHEAD_SIGNING_KEY_PATH`. `POST /api/stripe-webhook` verifies the timestamped Stripe HMAC, issues only paid, mapped tiers, handles paid renewal invoices, and is idempotent by event id. The authenticated Stripe CLI fallback is disabled unless `STUBHEAD_STRIPE_CLI_FALLBACK=1`; it is not needed to start the hosted server.
+## Durable storage & APIs (M2)
 
-Issued keys are stored outside the repository at `~/.local/share/stubhead/issued-licences.json` with owner-only permissions; the signing key defaults to `~/.config/stubhead/licence-signing.pem`. The JSON store is local to the instance and is not yet backed by a durable volume; licence revocation is not implemented.
+- **SQLite store**: Persisted at `STUBHEAD_DB_PATH` (default `<STUBHEAD_DATA_DIR>/stubhead.db`, falling back to `~/.local/share/stubhead/stubhead.db`) with `0700` directory mode and WAL mode enabled. Legacy `issued-licences.json` files are automatically migrated when the `licences` table is empty.
+- **Datasets**: Uploaded `.sav`/`.zsav` files (max 100 MB) and demo sessions expire after 1 hour; when `STUBHEAD_DATA_DIR` is set, datasets are stored under `<STUBHEAD_DATA_DIR>/datasets` and survive restarts while unexpired.
+- **Stripe webhooks (`POST /api/stripe-webhook`)**: Verifies timestamped HMAC-SHA256 signatures, deduplicates by event id in SQLite, issues licences on `checkout.session.completed`, renews on `invoice.paid`, and revokes licences (cascading to all team seats) on `charge.refunded`, `customer.subscription.deleted`, and canceled/unpaid `customer.subscription.updated`.
+- **Auth (`GET /api/me`, `POST /api/activate`, `POST /api/logout`)**: Accepts either the `sh_licence` HttpOnly cookie or `Authorization: Bearer SBH1...` header; enforces both cryptographic Ed25519 verification and SQLite revocation status.
+- **Team seats (`/api/team/seats`)**: Active Team (5 seats) and Site (unlimited) parent licence holders can list, mint signed `SBH1` seat keys, and revoke seats.
+- **Saved projects (`/api/projects`)**: Authenticated users can create, list, update, and delete saved syntax scripts with strict per-owner isolation.
+- **Batch & Export (`/api/batch`, `/api/export`)**: Run `.sav` uploads or loaded datasets headlessly over HTTP with Bearer or cookie auth (CSV/HTML persisted in `batch_jobs`), and export runs directly to `.xlsx`, `.spv`, `.html`, or `.csv`.

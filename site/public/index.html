@@ -20,11 +20,19 @@
           <span class="eyebrow">SURVEY COMPUTING / 01</span>
           <p>Syntax in. Tables out. Your data stays in view.</p>
         </div>
-        <div class="plan-strip" aria-label="Plan information">
-          <span class="plan-free">FREE <b>£0</b></span>
-          <span class="plan-divider" aria-hidden="true"></span>
-          <span class="plan-pro">PRO <b>£390 / seat / year</b></span>
-          <a id="upgrade" class="button button-small button-quiet" href="#pricing">Plans</a>
+        <div class="plan-strip" aria-label="Plan and account information">
+          <div id="account-signed-out" class="account-bar">
+            <span class="plan-free">FREE <b>£0</b></span>
+            <span class="plan-divider" aria-hidden="true"></span>
+            <span class="plan-pro">PRO <b>£390 / yr</b></span>
+            <button id="open-activate" class="button button-small button-secondary" type="button">Sign in</button>
+            <a id="upgrade" class="button button-small button-quiet" href="#pricing">Plans</a>
+          </div>
+          <div id="account-signed-in" class="account-bar account-signed-in" hidden>
+            <span id="account-tier-badge" class="tier-badge">PRO</span>
+            <span id="account-email" class="account-email"></span>
+            <button id="sign-out" class="button button-small button-quiet" type="button">Sign out</button>
+          </div>
         </div>
       </header>
 
@@ -103,9 +111,15 @@
                 <button id="run" class="button button-primary run-button" type="button" disabled><span class="run-glyph" aria-hidden="true">▶</span> Run syntax</button>
               </div>
               <div class="sample-strip" aria-label="Sample syntax snippets">
-                <span class="sample-label">START WITH</span>
+                <span class="sample-label">PRESETS</span>
                 <button class="sample-button" type="button" data-sample="descriptives">DESCRIPTIVES</button>
                 <button class="sample-button" type="button" data-sample="frequencies">FREQUENCIES</button>
+                <button class="sample-button" type="button" data-sample="crosstabs">CROSSTABS</button>
+                <button class="sample-button" type="button" data-sample="ttest">T-TEST</button>
+                <button class="sample-button" type="button" data-sample="regression">REGRESSION</button>
+                <button class="sample-button" type="button" data-sample="ctables">CTABLES</button>
+                <button class="sample-button" type="button" data-sample="oneway">ONEWAY / MEANS</button>
+                <button class="sample-button" type="button" data-sample="graph">CHART (GRAPH)</button>
               </div>
               <p id="run-status" class="run-status" role="status" aria-live="polite"></p>
             </section>
@@ -117,8 +131,14 @@
                   <h2 id="output-heading">Output</h2>
                 </div>
                 <div class="output-actions">
+                  <div class="view-tabs" role="tablist" aria-label="Output view mode">
+                    <button id="tab-formatted" class="view-tab is-active" type="button" role="tab" aria-selected="true" disabled>Formatted</button>
+                    <button id="tab-csv" class="view-tab" type="button" role="tab" aria-selected="false" disabled>Raw CSV</button>
+                  </div>
                   <button id="download-csv" class="button button-small button-quiet" type="button" disabled>CSV</button>
                   <button id="download-html" class="button button-small button-quiet" type="button" disabled>HTML</button>
+                  <button id="download-xlsx" class="button button-small button-quiet" type="button" disabled>XLSX</button>
+                  <button id="download-spv" class="button button-small button-quiet" type="button" disabled>SPV</button>
                 </div>
               </div>
               <div id="output-empty" class="output-empty">
@@ -132,7 +152,12 @@
               </div>
               <div id="output-results" hidden>
                 <p id="output-status" class="output-status" role="status" aria-live="polite"></p>
-                <div id="output-table-wrap" class="output-table-list"></div>
+                <div id="output-formatted-view">
+                  <div id="output-table-wrap" class="output-table-list"></div>
+                </div>
+                <div id="output-csv-view" hidden>
+                  <pre id="output-raw-csv" class="raw-csv-block"></pre>
+                </div>
               </div>
             </section>
           </div>
@@ -140,6 +165,50 @@
             <span><i aria-hidden="true"></i> SESSION FILES EXPIRE AFTER 1 HOUR</span>
             <span>SESSION WORKBENCH · USER PATHS REJECTED</span>
           </div>
+        </section>
+
+        <section id="account-panels" class="account-panels" aria-label="Saved projects and team seats" hidden>
+          <section id="projects-panel" class="panel account-card" aria-labelledby="projects-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">LIBRARY / SAVED SYNTAX</p>
+                <h2 id="projects-heading">Saved Projects</h2>
+              </div>
+              <span id="projects-count" class="status-chip">0 SAVED</span>
+            </div>
+            <form id="project-form" class="compact-form">
+              <label class="visually-hidden" for="project-name">Project name</label>
+              <input id="project-name" class="text-input" type="text" maxlength="200" placeholder="Name this syntax script…" required>
+              <button id="save-project" class="button button-primary button-small" type="submit">Save syntax</button>
+              <button id="reset-project" class="button button-quiet button-small" type="button" hidden>New</button>
+            </form>
+            <p id="projects-status" class="run-status" role="status" aria-live="polite"></p>
+            <ul id="projects-list" class="record-list" aria-label="Saved syntax projects"></ul>
+          </section>
+
+          <section id="team-seats-panel" class="panel account-card" aria-labelledby="team-seats-heading" hidden>
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">TEAM / SEAT LICENCES</p>
+                <h2 id="team-seats-heading">Team Seats</h2>
+              </div>
+              <span id="seats-quota" class="status-chip">0 / 5 ACTIVE</span>
+            </div>
+            <form id="seat-form" class="compact-form">
+              <label class="visually-hidden" for="seat-email-input">Teammate email</label>
+              <input id="seat-email-input" class="text-input" type="email" maxlength="320" placeholder="colleague@organisation.org" required>
+              <button id="add-seat" class="button button-primary button-small" type="submit">Issue seat key</button>
+            </form>
+            <div id="new-seat-banner" class="new-seat-banner" hidden>
+              <div class="new-seat-meta">
+                <span>NEW SEAT KEY</span>
+                <button id="copy-new-seat" class="button button-small button-secondary" type="button">Copy key</button>
+              </div>
+              <code id="new-seat-key" class="seat-key-preview"></code>
+            </div>
+            <p id="seats-status" class="run-status" role="status" aria-live="polite"></p>
+            <ul id="seats-list" class="record-list" aria-label="Issued team seats"></ul>
+          </section>
         </section>
 
         <section id="pricing" class="pricing-section" aria-labelledby="pricing-heading">
@@ -161,7 +230,7 @@
               <p class="eyebrow">FOR THE RESEARCH TEAM</p>
               <h3>Team</h3>
               <p class="price-amount"><strong>£1,500</strong><span>/ year · 5 seats</span></p>
-              <p class="price-description">Shared templates, batch runs and an audit log for five people.</p>
+              <p class="price-description">Shared templates, batch runs and seat keys for five people.</p>
               <a class="button button-secondary" href="/checkout?tier=team">Choose Team</a>
             </article>
             <article class="price-card">
@@ -178,6 +247,7 @@
           <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
           <div class="footer-plan"><span>Free · £0</span><span class="footer-separator" aria-hidden="true">/</span><span>Pro · £390 per seat / year</span><a id="upgrade-footer" class="text-link" href="#pricing">See all plans</a></div>
         </footer>
+
         <dialog id="upgrade-dialog" class="upgrade-dialog" aria-labelledby="upgrade-title">
           <div class="dialog-sheet">
             <button id="close-upgrade" class="dialog-close" type="button" aria-label="Close upgrade information">×</button>
@@ -186,8 +256,27 @@
             <p>Syntax runs on uploaded datasets need a valid licence. Pro is £390 per seat per year; the checkout buttons use the Stripe sandbox.</p>
             <div class="dialog-actions">
               <a class="button button-primary" href="/checkout?tier=pro">Choose Pro · £390 / year</a>
-              <button id="close-upgrade-secondary" class="button button-secondary" type="button">Stay with Free</button>
+              <button id="upgrade-sign-in" class="button button-secondary" type="button">Sign in with key</button>
+              <button id="close-upgrade-secondary" class="button button-quiet" type="button">Stay with Free</button>
             </div>
+          </div>
+        </dialog>
+
+        <dialog id="activate-dialog" class="upgrade-dialog" aria-labelledby="activate-title">
+          <div class="dialog-sheet">
+            <button id="close-activate" class="dialog-close" type="button" aria-label="Close sign in dialog">×</button>
+            <p class="eyebrow">ACCOUNT / LICENCE KEY</p>
+            <h2 id="activate-title">Sign in with your SBH1 key.</h2>
+            <p>Paste your signed Stubhead licence key to unlock uploaded datasets, saved projects, batch runs and seat management.</p>
+            <form id="activate-form">
+              <label class="visually-hidden" for="activate-key-input">Stubhead licence key</label>
+              <textarea id="activate-key-input" class="key-textarea" spellcheck="false" placeholder="SBH1.eyJ..." required></textarea>
+              <p id="activate-error" class="inline-error" role="alert" hidden></p>
+              <div class="dialog-actions">
+                <button id="activate-submit" class="button button-primary" type="submit">Activate licence</button>
+                <button id="close-activate-secondary" class="button button-secondary" type="button">Cancel</button>
+              </div>
+            </form>
           </div>
         </dialog>
       </main>

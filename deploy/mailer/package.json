@@ -1,0 +1,6 @@
+{
+  "name": "stubhead-mailer",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "bun test", "deploy": "wrangler deploy" }
+}

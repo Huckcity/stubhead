@@ -1,0 +1,12 @@
+{
+  // Stubhead licence mailer: the Fly app (STUBHEAD_EMAIL_WEBHOOK_URL) posts a rendered licence
+  // email here and this Worker sends it with Cloudflare Email Sending from licence@stubhead.com.
+  // Secret: MAILER_TOKEN (shared with Fly as STUBHEAD_EMAIL_WEBHOOK_TOKEN). Deploy: npx wrangler deploy
+  "name": "stubhead-mailer",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "account_id": "e94a36090777d8eea8968737e7c9ffe8",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["licence@stubhead.com"] }]
+}

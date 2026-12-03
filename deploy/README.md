@@ -51,3 +51,25 @@ STUBHEAD_LICENCE='SBH1...' stubhead licence status
 * domain `stubhead.com` (DNS via Cloudflare, cert issued),
 * live Stripe objects (product + prices + links) and a live webhook endpoint,
 * then `stripe-live` checklist before any card is charged.
+
+## Licence email (`deploy/mailer`)
+
+The Fly app has no mail transport of its own. Licence and resend emails go to a
+small Cloudflare Worker, `stubhead-mailer`, which sends them through Cloudflare
+Email Sending from `licence@stubhead.com` (reply-to `support@stubhead.com`).
+The Worker fixes the sender and only accepts mail that carries an SBH1 key.
+
+```sh
+# once: stubhead.com must be onboarded to Email Sending
+npx wrangler email sending enable stubhead.com
+# deploy + shared token (never printed)
+cd deploy/mailer && npx wrangler deploy
+TOK=$(openssl rand -hex 32)
+printf %s "$TOK" | npx wrangler secret put MAILER_TOKEN
+flyctl secrets set --app stubhead \
+  STUBHEAD_EMAIL_WEBHOOK_URL=https://stubhead-mailer.<subdomain>.workers.dev/send \
+  STUBHEAD_EMAIL_WEBHOOK_TOKEN="$TOK"
+```
+
+`/healthz` then reports `email: true`. `GET /health` on the Worker reports
+whether its token and binding are present.

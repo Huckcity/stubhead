@@ -33,3 +33,6 @@ jobs:
       - name: Hosted workbench tests
         working-directory: site
         run: bun test
+      - name: Licence mailer Worker tests
+        working-directory: deploy/mailer
+        run: bun test

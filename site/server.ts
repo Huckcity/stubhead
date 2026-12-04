@@ -3333,6 +3333,9 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if (pathname === "/checkout" && request.method === "GET") return checkoutRedirect(request, ip);
   if (pathname === "/thanks" && request.method === "GET") return thanks(request, ip);
   if (pathname === "/resend" && request.method === "GET") return resend(request, ip);
+  if ((pathname === "/open-sav-file" || pathname === "/open-sav-file/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("open-sav-file.html");
+  }
   if ((pathname === "/compare" || pathname === "/compare/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("compare.html");
   }

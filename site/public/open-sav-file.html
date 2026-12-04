@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Open an SPSS .sav or .zsav file without SPSS. Free browser viewer shows every variable, label, value label and the first 200 cases. No install, no SPSS licence.">
+    <title>Open a .sav File Without SPSS — Free SAV Viewer — Stubhead</title>
+    <link rel="canonical" href="https://stubhead.com/open-sav-file">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Stubhead">
+    <meta property="og:title" content="Open a .sav File Without SPSS — Free SAV Viewer">
+    <meta property="og:description" content="Drop an SPSS .sav or .zsav file into the browser and read its variables, labels, value labels and first 200 cases. No SPSS licence needed.">
+    <meta property="og:url" content="https://stubhead.com/open-sav-file">
+    <meta property="og:image" content="https://stubhead.com/og.png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Stubhead: SPSS syntax, .sav files and CTABLES without an SPSS licence">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Open a .sav File Without SPSS — Free SAV Viewer">
+    <meta name="twitter:description" content="Drop an SPSS .sav or .zsav file into the browser and read its variables, labels, value labels and first 200 cases. No SPSS licence needed.">
+    <meta name="twitter:image" content="https://stubhead.com/og.png">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+    <script defer src="/err.js"></script>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Can I open a .sav file without SPSS?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. The free Stubhead viewer at stubhead.com reads SPSS .sav and compressed .zsav files up to 100 MB in the browser and shows the variable dictionary, value labels and the first 200 cases. GNU PSPP, R (haven) and Python (pyreadstat) can also read .sav files." }
+        },
+        {
+          "@type": "Question",
+          "name": "Is the Stubhead .sav viewer free?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Opening a file and reading its dictionary and first 200 rows is free with no account. Running SPSS syntax on your own file and exporting tables to Excel, .spv or PDF needs a Pro licence at £390 per seat per year." }
+        },
+        {
+          "@type": "Question",
+          "name": "What happens to the file I upload?",
+          "acceptedAnswer": { "@type": "Answer", "text": "The file is read on Stubhead's server in London (Fly.io), never changed, and expires one hour after upload, when it is deleted." }
+        },
+        {
+          "@type": "Question",
+          "name": "Can Excel open a .sav file?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Not directly. Excel has no .sav importer. Open the file in a .sav reader first to see the variables and labels, then export the tables or data you need." }
+        },
+        {
+          "@type": "Question",
+          "name": "What about .por portable files?",
+          "acceptedAnswer": { "@type": "Answer", "text": "The browser viewer takes .sav and .zsav. The free Stubhead command-line tool also reads legacy .por portable files with stubhead vars and stubhead savdump." }
+        }
+      ]
+    }
+    </script>
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link" href="/compare">Compare</a>
+          <a class="nav-link" href="/migrate">Migrate</a>
+          <a class="nav-link" href="/download">Download</a>
+          <a class="nav-link" href="/support">Support</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-primary" href="/#workbench">Open the free viewer</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="open-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> FILE GUIDE / .SAV</p>
+            <h1 id="open-title">Open a .sav file<br><em>without SPSS.</em></h1>
+            <p class="hero-deck">Someone sent you an SPSS data file and you have no SPSS licence. Drop the <code>.sav</code> or <code>.zsav</code> into the free Stubhead viewer and read every variable, label, value label and the first 200 cases in your browser. Nothing to install and no account.</p>
+            <div class="doc-cta-row">
+              <a class="button button-primary" href="/#workbench">Open your .sav file free</a>
+              <a class="button button-secondary" href="/#workbench">Try the 500-case demo first</a>
+            </div>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>005</strong>
+            <span>FREE VIEWER · 100 MB</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="steps-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">01 / THREE STEPS</p>
+            <h2 id="steps-heading">From file to readable dictionary in under a minute</h2>
+          </div>
+          <div class="three-col-grid">
+            <article class="doc-card">
+              <p class="eyebrow">STEP 01 / LOAD</p>
+              <h3>Drop the file on the workbench</h3>
+              <p>Go to the <a href="/#workbench">workbench</a> and choose or drag in a <code>.sav</code> or zlib-compressed <code>.zsav</code> file of up to 100 MB.</p>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">STEP 02 / READ</p>
+              <h3>Read the dictionary</h3>
+              <p>Every variable is listed with its name, type, label, display format, measurement level and value labels, beside the file label and the case count.</p>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">STEP 03 / CHECK</p>
+              <h3>Check the first 200 cases</h3>
+              <p>Open the row preview to see the actual values, so you can confirm it is the right file and the right wave before you do anything else with it.</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="sample-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">02 / WHAT YOU SEE</p>
+            <h2 id="sample-heading">The dictionary SPSS would show you in Variable View</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card">
+              <p class="eyebrow">EXCERPT / STUBHEAD-SURVEY-DEMO.SAV · 500 CASES</p>
+              <ul class="variable-list sample-dictionary" aria-label="Example variable dictionary from the demo file">
+                <li class="variable-item">
+                  <div class="variable-topline"><span class="variable-serial">01</span><code class="variable-name">region</code><span class="variable-type">numeric</span></div>
+                  <p class="variable-label">Region of residence</p>
+                  <div class="variable-facts"><span>FORMAT F8.2</span><span>MEASURE nominal</span></div>
+                  <p class="value-labels">VALUES  1 = North · 2 = Midlands · 3 = South · 4 = Scotland &amp; Wales</p>
+                </li>
+                <li class="variable-item">
+                  <div class="variable-topline"><span class="variable-serial">02</span><code class="variable-name">age</code><span class="variable-type">numeric</span></div>
+                  <p class="variable-label">Age in years</p>
+                  <div class="variable-facts"><span>FORMAT F8.2</span><span>MEASURE scale</span></div>
+                </li>
+                <li class="variable-item">
+                  <div class="variable-topline"><span class="variable-serial">03</span><code class="variable-name">income</code><span class="variable-type">numeric</span></div>
+                  <p class="variable-label">Annual household income (GBP)</p>
+                  <div class="variable-facts"><span>FORMAT N10</span><span>MEASURE scale</span></div>
+                </li>
+                <li class="variable-item">
+                  <div class="variable-topline"><span class="variable-serial">04</span><code class="variable-name">satisfaction</code><span class="variable-type">numeric</span></div>
+                  <p class="variable-label">Overall service satisfaction</p>
+                  <div class="variable-facts"><span>FORMAT F8.2</span><span>MEASURE ordinal</span></div>
+                  <p class="value-labels">VALUES  1 = Very dissatisfied · 2 = Dissatisfied · 3 = Neither · 4 = Satisfied · 5 = Very satisfied</p>
+                </li>
+                <li class="variable-item">
+                  <div class="variable-topline"><span class="variable-serial">05</span><code class="variable-name">weight</code><span class="variable-type">numeric</span></div>
+                  <p class="variable-label">Post-stratification weight</p>
+                  <div class="variable-facts"><span>FORMAT F8.3</span><span>MEASURE scale</span></div>
+                </li>
+              </ul>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">PREVIEW / FIRST ROWS</p>
+              <div class="table-scroll preview-sample">
+                <table class="data-table scoreboard-table">
+                  <thead>
+                    <tr><th scope="col">region</th><th scope="col" class="num">age</th><th scope="col" class="num">income</th><th scope="col" class="num">satisfaction</th><th scope="col" class="num">weight</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>3</td><td class="num">40</td><td class="num">87000</td><td class="num">3</td><td class="num">0.673</td></tr>
+                    <tr><td>1</td><td class="num">40</td><td class="num">76000</td><td class="num">1</td><td class="num">0.860</td></tr>
+                    <tr><td>2</td><td class="num">28</td><td class="num">18000</td><td class="num">4</td><td class="num">1.087</td></tr>
+                    <tr><td>2</td><td class="num">54</td><td class="num">66000</td><td class="num">5</td><td class="num">0.942</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="doc-note">The codes in the rows are what is stored in the file. The value labels in the dictionary tell you what they mean: region 3 is South, satisfaction 5 is Very satisfied. Load the demo on the workbench to see the same file live.</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="options-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">03 / EVERY WAY TO OPEN A .SAV</p>
+            <h2 id="options-heading">Your options without an SPSS licence</h2>
+          </div>
+          <div class="doc-card table-card">
+            <div class="table-scroll">
+              <table class="data-table compare-table options-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Tool</th>
+                    <th scope="col">Cost</th>
+                    <th scope="col">What it takes</th>
+                    <th scope="col">Good for</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" class="col-stubhead">Stubhead viewer</th>
+                    <td class="col-stubhead">Free</td>
+                    <td class="col-stubhead">A browser. Files up to 100 MB, <code>.sav</code> and <code>.zsav</code>.</td>
+                    <td class="col-stubhead">Reading the dictionary and value labels quickly, on any computer, including a locked-down work laptop.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Stubhead CLI</th>
+                    <td>Free for <code>vars</code> and <code>savdump</code></td>
+                    <td>One download for Linux, macOS or Windows. Also reads <code>.por</code>.</td>
+                    <td>Large files, many files, or scripts: <code>stubhead savdump survey.sav</code> writes the dictionary and data as JSON.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">GNU PSPP</th>
+                    <td>Free (GPL)</td>
+                    <td>A desktop install.</td>
+                    <td>A point-and-click data view and many classic procedures, if you can install software.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">R or Python</th>
+                    <td>Free</td>
+                    <td>Code: <code>haven::read_sav()</code> in R, <code>pyreadstat.read_sav()</code> or <code>pandas.read_spss()</code> in Python.</td>
+                    <td>Analysts who already work in R or Python and want the data in a data frame.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Excel</th>
+                    <td>—</td>
+                    <td>Excel has no <code>.sav</code> importer.</td>
+                    <td>Use one of the tools above first, then take the tables you need into a workbook.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">IBM SPSS Statistics</th>
+                    <td>~£1,160–£2,600+ / seat / yr</td>
+                    <td>A licence and a desktop install.</td>
+                    <td>Teams that need the full IBM module set.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="doc-callout">
+            <p><strong>How we check the reader:</strong> Stubhead's <code>.sav</code>/<code>.zsav</code>/<code>.por</code> reader is judged file by file against <code>pyreadstat</code> (ReadStat), the reader behind R's haven. On the run behind the v0.4.0 release it matched on 340 of 340 files. The judge is <code>bench/scoreboard.py</code> in the public repository <a href="https://github.com/Huckcity/stubhead" rel="noopener">github.com/Huckcity/stubhead</a>, and the full scoreboard is on the <a href="/compare">comparison page</a>.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="more-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">04 / WHEN READING IS NOT ENOUGH</p>
+            <h2 id="more-heading">Run the analysis on the same file</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card card-accent">
+              <p class="eyebrow">PRO / £390 PER SEAT PER YEAR</p>
+              <h3>Run SPSS syntax on your own file</h3>
+              <ul class="doc-list">
+                <li><strong>The syntax you already have:</strong> <code>FREQUENCIES</code>, <code>CROSSTABS</code>, <code>DESCRIPTIVES</code>, <code>REGRESSION</code>, <code>CTABLES</code> with <code>MRSETS</code> and more, run against the uploaded file.</li>
+                <li><strong>Deliverables:</strong> export results to formatted <code>.xlsx</code>, SPSS <code>.spv</code>, HTML, CSV or PDF.</li>
+                <li><strong>Offline too:</strong> the same <code>SBH1</code> key unlocks the desktop app and the CLI on Linux, macOS and Windows.</li>
+              </ul>
+              <div class="doc-cta-row">
+                <a class="button button-primary" href="/checkout?tier=pro">Choose Pro · £390 / year</a>
+                <a class="button button-quiet" href="/compare">Compare with IBM SPSS</a>
+              </div>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">QUESTIONS</p>
+              <h3>Before you upload</h3>
+              <dl class="faq-list">
+                <dt>Is it really free?</dt>
+                <dd>Opening a file and reading its dictionary and first 200 rows is free with no account. Syntax runs and exports on your own file need a licence.</dd>
+                <dt>What happens to my file?</dt>
+                <dd>It is read on our server in London (Fly.io), never modified, and deleted when it expires one hour after upload. See the <a href="/privacy">privacy policy</a>.</dd>
+                <dt>My file is a .por.</dt>
+                <dd>The browser viewer takes <code>.sav</code> and <code>.zsav</code>. The free <a href="/download">CLI</a> reads <code>.por</code> with <code>stubhead vars archive.por</code>.</dd>
+                <dt>It will not open.</dt>
+                <dd>Check the file is under 100 MB and really is an SPSS system file (it starts with <code>$FL2</code> or <code>$FL3</code>). If it still fails, write to <a href="/support">support</a> with the error message.</dd>
+              </dl>
+            </article>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/open-sav-file">Open a .sav</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/download">Download</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/support">Support</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

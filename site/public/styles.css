@@ -256,8 +256,8 @@ h2 { margin: 0; font: 400 25px/1 var(--serif); letter-spacing: -.5px; }
 .licence-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 #licence-feedback { min-height: 14px; color: var(--accent-deep); font: 10px var(--mono); }
 .licence-note { margin: 15px 0 22px; color: var(--muted); font: 12px/1.55 var(--serif); }
-.licence-note a, .back-link { color: var(--accent); text-underline-offset: 3px; }
-.licence-note a:hover, .back-link:hover { color: var(--accent-deep); }
+.licence-note a, .licence-main p a, .back-link { color: var(--accent); text-underline-offset: 3px; }
+.licence-note a:hover, .licence-main p a:hover, .back-link:hover { color: var(--accent-deep); }
 .back-link { display: inline-block; font: 11px var(--mono); }
 
 .nav-inline-link { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule); font: 600 10px/1 var(--mono); letter-spacing: .04em; text-transform: uppercase; margin-left: 2px; }

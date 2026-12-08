@@ -24,6 +24,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Release CLI build (licence gate)
+        run: |
+          cargo clippy -p stubhead-cli --all-targets --features licence-gate -- -D warnings
+          cargo test -p stubhead-cli --features licence-gate
 
   site:
     runs-on: ubuntu-latest

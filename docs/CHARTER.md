@@ -56,8 +56,8 @@ Linux/macOS/Windows, and in CI, at a fraction of IBM's per-seat price.
 
 | Tier | Price | Includes |
 |---|---|---|
-| Free | £0 | browser `.sav` viewer/checker, CLI with 3 procedures, watermarked tables |
-| Pro | £390 / seat / year | full procedure set, syntax, exports, `.spv` |
+| Free | £0 | browser `.sav` viewer/checker; every procedure on inline data or the 500-case demo (CLI, desktop, hosted) |
+| Pro | £390 / seat / year | syntax on your own files (CLI, desktop, hosted), exports, `.spv` |
 | Team | £1,500 / year (5 seats) | shared templates, batch runs, audit log |
 | Site | £4,900 / year | unlimited internal seats, SSO, on-prem binary |
 

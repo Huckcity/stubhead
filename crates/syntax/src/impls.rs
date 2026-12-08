@@ -566,7 +566,7 @@ impl<'a> Runtime<'a> {
             } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
                 saved.clone()
             } else {
-                stubhead_sav::read_path(&path)?
+                crate::fsio::read_sav(self.session, &path)?
             };
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, dataset);
@@ -750,7 +750,8 @@ impl<'a> Runtime<'a> {
                 cell_range,
                 readnames,
             };
-            let (ds, warnings) = crate::spreadsheet::read_ods(&opts)?;
+            let bytes = crate::fsio::read_bytes(self.session, &opts.path)?;
+            let (ds, warnings) = crate::spreadsheet::read_ods(&opts, &bytes)?;
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, ds);
             self.source = Source::Loaded;
@@ -813,7 +814,7 @@ impl<'a> Runtime<'a> {
         }
         if let Some(p) = path {
             let ds = self.data().clone();
-            stubhead_sav::write_por_path(&p, &ds)?;
+            crate::fsio::write_por(self.session, &p, &ds)?;
             self.saved.insert(p.clone(), ds.clone());
             self.saved.insert(norm_path(&p), ds);
         }
@@ -2140,7 +2141,7 @@ impl<'a> Runtime<'a> {
         } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(&path)?
+            crate::fsio::read_sav(self.session, &path)?
         };
         for sv in &src.dict.vars {
             if let Some(idx) = self.data().dict.by_name(&sv.name) {
@@ -2194,7 +2195,7 @@ impl<'a> Runtime<'a> {
         } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(&path)?
+            crate::fsio::read_sav(self.session, &path)?
         };
         let mut info = Table::new("File Information", vec!["File".into(), path]);
         info.push_row(vec![
@@ -2750,14 +2751,14 @@ impl<'a> Runtime<'a> {
                     } else if let Some(saved) = self.saved.get(&norm_path(s)) {
                         saved.clone()
                     } else {
-                        stubhead_sav::read_path(s)?
+                        crate::fsio::read_sav(self.session, s)?
                     };
                     files.push(ds);
                 } else if let Some(w) = cur.word() {
                     let ds = if let Some(saved) = self.saved.get(w) {
                         saved.clone()
                     } else {
-                        stubhead_sav::read_path(w)?
+                        crate::fsio::read_sav(self.session, w)?
                     };
                     files.push(ds);
                 }
@@ -3565,8 +3566,7 @@ impl<'a> Runtime<'a> {
 
         // Open file stream once and advance one record per call.
         if !prog.streams.contains_key(&path) {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| Error::semantic(format!("reading {path}: {e}")))?;
+            let text = crate::fsio::read_text(self.session, &path)?;
             let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
             prog.streams.insert(path.clone(), (lines, skip));
         }

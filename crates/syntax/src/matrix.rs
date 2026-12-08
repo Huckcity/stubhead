@@ -216,10 +216,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     }
 
     let (lines, block_start_line): (Vec<String>, u32) = if let Some(path) = &file {
-        let bytes = std::fs::read(path).map_err(|e| Error::Io {
-            context: format!("reading {path}"),
-            source: e,
-        })?;
+        let bytes = crate::fsio::read_bytes(rt.session, path)?;
         (
             String::from_utf8_lossy(&bytes)
                 .replace("\r\n", "\n")
@@ -950,7 +947,7 @@ pub fn mconvert(rt: &mut Runtime, cmd: &Command) -> Result<()> {
         if let Some(saved) = rt.saved.get(path) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(path)?
+            crate::fsio::read_sav(rt.session, path)?
         }
     } else {
         rt.data().clone()
@@ -1192,8 +1189,9 @@ pub fn mconvert(rt: &mut Runtime, cmd: &Command) -> Result<()> {
     }
 
     if let Some(path) = out_file {
+        crate::fsio::check(rt.session, stubhead_core::FileOp::Write, &path)?;
         rt.saved.insert(path.clone(), out_ds.clone());
-        let _ = stubhead_sav::write_path(&path, &out_ds);
+        let _ = crate::fsio::write_sav(rt.session, &path, &out_ds);
     } else {
         crate::impls::install_matrix_dataset(rt, out_ds);
     }

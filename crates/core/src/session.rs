@@ -3,7 +3,72 @@
 //! Procedures and transformations both operate on a `Session`; that keeps the
 //! syntax engine and the statistics engine decoupled.
 
-use crate::{Chart, Dataset, OutputItem, Result, Table};
+use std::path::{Path, PathBuf};
+
+use crate::{Chart, Dataset, Error, OutputItem, Result, Table};
+
+/// Whether a file operation reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileOp {
+    Read,
+    Write,
+}
+
+/// What syntax may do with the filesystem.
+///
+/// Every file the syntax engine opens (GET, DATA LIST FILE=, MATCH FILES,
+/// APPLY DICTIONARY, SYSFILE INFO, MATRIX DATA, MGET, MSAVE, MCONVERT, EXPORT,
+/// ...) is checked against this policy first. The hosted workbench (`stubhead
+/// run --data`) and the CLI's licence gate deny file access; scripts and tests
+/// that build a session directly get [`FileAccess::Allowed`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FileAccess {
+    #[default]
+    Allowed,
+    /// Syntax may not read or write files, except reading `readable`.
+    Denied {
+        /// Shown to the user after the refused operation.
+        reason: String,
+        /// Canonical paths syntax may still read (the `--data` dataset).
+        readable: Vec<PathBuf>,
+    },
+}
+
+impl FileAccess {
+    /// Deny all file access with `reason`.
+    pub fn denied(reason: impl Into<String>) -> Self {
+        FileAccess::Denied {
+            reason: reason.into(),
+            readable: Vec::new(),
+        }
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, FileAccess::Allowed)
+    }
+
+    /// `Ok` when syntax may perform `op` on `path`.
+    pub fn check(&self, op: FileOp, path: &Path) -> Result<()> {
+        let FileAccess::Denied { reason, readable } = self else {
+            return Ok(());
+        };
+        if op == FileOp::Read
+            && !readable.is_empty()
+            && let Ok(canonical) = std::fs::canonicalize(path)
+            && readable.contains(&canonical)
+        {
+            return Ok(());
+        }
+        let verb = match op {
+            FileOp::Read => "read",
+            FileOp::Write => "write",
+        };
+        Err(Error::Other(format!(
+            "cannot {verb} {}: {reason}",
+            path.display()
+        )))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
@@ -19,6 +84,8 @@ pub struct Session {
     pub output: Vec<OutputItem>,
     pub log: Vec<String>,
     pub settings: Settings,
+    /// Filesystem policy for syntax; see [`FileAccess`].
+    pub file_access: FileAccess,
 }
 
 impl Session {
@@ -32,6 +99,7 @@ impl Session {
                 include_user_missing: false,
                 decimal_char: '.',
             },
+            file_access: FileAccess::Allowed,
         }
     }
 

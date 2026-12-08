@@ -914,7 +914,9 @@ async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
   }
 }
 
-const HOSTED_FORBIDDEN_VERBS = new Set(["HOST", "INCLUDE", "INSERT", "FILE", "HANDLE", "GET", "SAVE", "XSAVE", "ERASE"]);
+// A first, friendly refusal. The real boundary is the engine: `stubhead run --data`
+// denies syntax every file except the supplied dataset (crates/syntax/src/fsio.rs).
+const HOSTED_FORBIDDEN_VERBS = new Set(["HOST", "INCLUDE", "INSERT", "FILE", "HANDLE", "GET", "IMPORT", "SAVE", "XSAVE", "EXPORT", "XEXPORT", "MSAVE", "SYSFILE", "ERASE"]);
 
 function detectForbiddenHostedVerb(source: string): string | null {
   const upper = source.toUpperCase();

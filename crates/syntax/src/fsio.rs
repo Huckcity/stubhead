@@ -1,0 +1,146 @@
+//! The only module in this crate that touches the filesystem.
+//!
+//! Every file a syntax command reads or writes goes through these functions,
+//! which check the session's [`FileAccess`](stubhead_core::FileAccess) policy
+//! first. That is what keeps the hosted workbench (`stubhead run --data`) and
+//! the CLI licence gate from being bypassed by a command nobody thought to put
+//! on a blocklist. A test below fails if any other module in `src/` opens a
+//! file directly.
+
+use std::path::Path;
+
+use stubhead_core::{Dataset, Error, FileOp, Result, Session};
+
+/// `Ok` when the session's policy allows `op` on `path`.
+pub(crate) fn check(session: &Session, op: FileOp, path: impl AsRef<Path>) -> Result<()> {
+    session.file_access.check(op, path.as_ref())
+}
+
+/// Read an SPSS system or portable file.
+pub(crate) fn read_sav(session: &Session, path: impl AsRef<Path>) -> Result<Dataset> {
+    let path = path.as_ref();
+    check(session, FileOp::Read, path)?;
+    stubhead_sav::read_path(path)
+}
+
+/// Write an SPSS system file.
+pub(crate) fn write_sav(session: &Session, path: impl AsRef<Path>, ds: &Dataset) -> Result<()> {
+    let path = path.as_ref();
+    check(session, FileOp::Write, path)?;
+    stubhead_sav::write_path(path, ds)
+}
+
+/// Write an SPSS portable file.
+pub(crate) fn write_por(session: &Session, path: impl AsRef<Path>, ds: &Dataset) -> Result<()> {
+    let path = path.as_ref();
+    check(session, FileOp::Write, path)?;
+    stubhead_sav::write_por_path(path, ds)
+}
+
+/// Read a whole file as bytes; I/O errors carry `reading <path>` as context.
+pub(crate) fn read_bytes(session: &Session, path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let path = path.as_ref();
+    check(session, FileOp::Read, path)?;
+    std::fs::read(path).map_err(|e| Error::Io {
+        context: format!("reading {}", path.display()),
+        source: e,
+    })
+}
+
+/// Read a whole UTF-8 text file; errors are semantic `reading <path>: <e>`.
+pub(crate) fn read_text(session: &Session, path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    check(session, FileOp::Read, path)?;
+    std::fs::read_to_string(path)
+        .map_err(|e| Error::semantic(format!("reading {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use stubhead_core::{Dataset, FileAccess, Session};
+
+    /// Strings that mean "this code opens a file itself".
+    const DIRECT_IO: &[&str] = &[
+        "std::fs",
+        "File::open",
+        "File::create",
+        "OpenOptions",
+        "use stubhead_sav",
+        "stubhead_sav::read_path",
+        "stubhead_sav::write_path",
+        "stubhead_sav::write_por_path",
+    ];
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn only_fsio_touches_the_filesystem() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(
+            files.len() > 5,
+            "expected the crate's sources under {}",
+            src.display()
+        );
+        for file in files {
+            if file.file_name().is_some_and(|n| n == "fsio.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("read source");
+            for needle in DIRECT_IO {
+                assert!(
+                    !text.contains(needle),
+                    "{} uses `{needle}`; route file access through crate::fsio so FileAccess is enforced",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn denied_policy_refuses_reads_and_writes() {
+        let mut session = Session::new(Dataset::default());
+        session.file_access = FileAccess::denied("no files here");
+        let err = super::read_bytes(&session, "/etc/hostname").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot read /etc/hostname: no files here"),
+            "{err}"
+        );
+        let dir = std::env::temp_dir().join(format!("stubhead-fsio-{}", std::process::id()));
+        let target = dir.join("never.sav");
+        let err = super::write_sav(&session, &target, &Dataset::default()).unwrap_err();
+        assert!(err.to_string().contains("cannot write"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn denied_policy_still_reads_the_listed_dataset() {
+        let dir = std::env::temp_dir().join(format!("stubhead-fsio-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.txt");
+        std::fs::write(&file, "1 2\n").unwrap();
+        let mut session = Session::new(Dataset::default());
+        session.file_access = FileAccess::Denied {
+            reason: "only the dataset".into(),
+            readable: vec![std::fs::canonicalize(&file).unwrap()],
+        };
+        assert_eq!(super::read_text(&session, &file).unwrap(), "1 2\n");
+        let other = dir.join("other.txt");
+        std::fs::write(&other, "x").unwrap();
+        assert!(super::read_text(&session, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

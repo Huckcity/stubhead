@@ -25,12 +25,9 @@ struct OdsCell {
     empty: bool,
 }
 
-pub fn read_ods(opts: &SpreadsheetOptions) -> Result<(Dataset, Vec<String>)> {
-    let bytes = std::fs::read(&opts.path).map_err(|e| Error::Io {
-        context: format!("reading {}", opts.path),
-        source: e,
-    })?;
-    let xml_bytes = zip_extract_member(&bytes, "content.xml")
+/// Parse an ODS workbook already read from `opts.path`.
+pub fn read_ods(opts: &SpreadsheetOptions, bytes: &[u8]) -> Result<(Dataset, Vec<String>)> {
+    let xml_bytes = zip_extract_member(bytes, "content.xml")
         .ok_or_else(|| Error::semantic(format!("ODS file {} missing content.xml", opts.path)))?;
     let xml = String::from_utf8_lossy(&xml_bytes);
     let tables = parse_ods_tables(&xml);

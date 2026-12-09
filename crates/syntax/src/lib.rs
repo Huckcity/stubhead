@@ -22,6 +22,7 @@ pub mod examine_ext;
 pub mod expr;
 pub mod factor_matrix;
 pub mod format;
+mod fsio;
 pub mod impls;
 pub mod matrix;
 pub mod matrix_lang;
@@ -546,10 +547,7 @@ impl<'a> Runtime<'a> {
                 }
             }
             Source::TextFile { path, .. } => {
-                let text = std::fs::read(&path).map_err(|e| Error::Io {
-                    context: format!("reading {path}"),
-                    source: e,
-                })?;
+                let text = fsio::read_bytes(self.session, &path)?;
                 let text = String::from_utf8_lossy(&text)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");

@@ -1,0 +1,124 @@
+//! `stubhead run --data` is what the hosted workbench spawns for every user
+//! run. Syntax there may read the supplied dataset and nothing else.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../site/demo/demo.sav");
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("stubhead-cli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `stubhead run <script> --data <dataset>` in `dir`; (success, stdout, stderr).
+fn run_hosted(dir: &Scratch, syntax: &str, dataset: &Path) -> (bool, String, String) {
+    let script = dir.path("job.sps");
+    std::fs::write(&script, syntax).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stubhead"))
+        .arg("run")
+        .arg(&script)
+        .arg("--data")
+        .arg(dataset)
+        .current_dir(&dir.0)
+        .env_remove("STUBHEAD_LICENCE")
+        .output()
+        .expect("spawn stubhead");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn dataset_copy(dir: &Scratch) -> PathBuf {
+    let path = dir.path("upload.sav");
+    std::fs::copy(DEMO, &path).unwrap();
+    path
+}
+
+#[test]
+fn procedures_run_on_the_supplied_dataset() {
+    let dir = Scratch::new("ok");
+    let data = dataset_copy(&dir);
+    let (ok, stdout, stderr) = run_hosted(&dir, "FREQUENCIES VARIABLES=region.\n", &data);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("Scotland & Wales,119"), "stdout: {stdout}");
+}
+
+#[test]
+fn msave_cannot_write_outside_the_sandbox() {
+    let dir = Scratch::new("msave");
+    let data = dataset_copy(&dir);
+    let target = dir.path("planted.sav");
+    let syntax = format!(
+        "MATRIX.\nCOMPUTE X={{1,2;3,4}}.\nMSAVE X /TYPE=COV /OUTFILE='{}'.\nEND MATRIX.\n",
+        target.display()
+    );
+    let (ok, _, stderr) = run_hosted(&dir, &syntax, &data);
+    assert!(!ok, "MSAVE must fail in hosted mode");
+    assert!(!target.exists(), "MSAVE wrote {}", target.display());
+    assert!(stderr.contains("MSAVE"), "stderr: {stderr}");
+}
+
+#[test]
+fn mconvert_cannot_write_outside_the_sandbox() {
+    let dir = Scratch::new("mconvert");
+    let data = dataset_copy(&dir);
+    let target = dir.path("planted.sav");
+    let syntax = format!(
+        "MATRIX DATA VARIABLES=ROWTYPE_ a b /CONTENTS=CORR.\nBEGIN DATA\nCORR 1\nCORR .5 1\nEND DATA.\nMCONVERT MATRIX=OUT('{}').\n",
+        target.display()
+    );
+    let (ok, _, stderr) = run_hosted(&dir, &syntax, &data);
+    assert!(!ok, "MCONVERT OUT must fail in hosted mode");
+    assert!(!target.exists(), "MCONVERT wrote {}", target.display());
+    assert!(stderr.contains("cannot write"), "stderr: {stderr}");
+}
+
+#[test]
+fn other_files_cannot_be_read() {
+    let dir = Scratch::new("read");
+    let data = dataset_copy(&dir);
+    let other = dir.path("someone-else.sav");
+    std::fs::copy(DEMO, &other).unwrap();
+    // No blocklisted word appears here, so the engine policy must refuse it.
+    let syntax = format!("APPLY DICTIONARY FROM '{}'.\n", other.display());
+    let (ok, _, stderr) = run_hosted(&dir, &syntax, &data);
+    assert!(!ok, "APPLY DICTIONARY must fail in hosted mode");
+    assert!(stderr.contains("cannot read"), "stderr: {stderr}");
+
+    let syntax = format!("SYSFILE INFO '{}'.\n", other.display());
+    let (ok, stdout, _) = run_hosted(&dir, &syntax, &data);
+    assert!(!ok, "SYSFILE INFO must fail in hosted mode");
+    assert!(!stdout.contains("File Information"), "stdout: {stdout}");
+}
+
+#[test]
+fn shell_and_include_stay_blocked() {
+    let dir = Scratch::new("host");
+    let data = dataset_copy(&dir);
+    for syntax in [
+        "HOST COMMAND=['id'].\n",
+        "INSERT FILE='x.sps'.\n",
+        "INCLUDE 'x.sps'.\n",
+    ] {
+        let (ok, _, _) = run_hosted(&dir, syntax, &data);
+        assert!(!ok, "{syntax} must fail in hosted mode");
+    }
+}

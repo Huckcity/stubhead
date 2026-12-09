@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use stubhead_core::{ColumnValues, Dataset, Value};
+use stubhead_core::{ColumnValues, Dataset, FileAccess, Value};
 use stubhead_sav::read_path;
 
 fn main() -> ExitCode {
@@ -153,9 +153,12 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         }
         i += 1;
     }
+    let mut file_access = FileAccess::Allowed;
     if let Some(dataset) = &data {
         // Hosted mode: the caller supplies the only dataset and the syntax may
-        // not reach the filesystem or a shell.
+        // not reach the filesystem or a shell. The verb scan gives a clear
+        // message for the common cases; the engine's FileAccess policy is the
+        // boundary, and it refuses every file except the dataset itself.
         if let Some(verb) = forbidden_verb(&source) {
             anyhow::bail!("{verb} is not available when a dataset is supplied with --data");
         }
@@ -163,9 +166,14 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("dataset {}: {e}", dataset))?;
         let escaped = absolute.display().to_string().replace('\'', "''");
         source = format!("GET FILE='{escaped}'.\n{source}");
+        file_access = FileAccess::Denied {
+            reason: "syntax cannot open files when a dataset is supplied with --data".into(),
+            readable: vec![absolute],
+        };
     }
     let empty = Dataset::default();
     let mut session = stubhead_core::Session::new(empty);
+    session.file_access = file_access;
     stubhead_syntax::run(&mut session, &source)?;
     let doc: stubhead_output::Document = session.output.clone().into();
     match format.as_str() {
@@ -206,6 +214,8 @@ fn forbidden_verb(source: &str) -> Option<&'static str> {
             "XSAVE" => return Some("XSAVE"),
             "EXPORT" => return Some("EXPORT"),
             "XEXPORT" => return Some("XEXPORT"),
+            "MSAVE" => return Some("MSAVE"),
+            "SYSFILE" => return Some("SYSFILE INFO"),
             _ => {}
         }
     }

@@ -821,19 +821,30 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    /// `SAVE` / `XSAVE`: write the active dataset to an SPSS system file.
+    ///
+    /// `/RENAME`, `/KEEP`, `/DROP` and `/UNSELECTED=DELETE` shape only the file
+    /// being written; the active dataset is left as it was, as in SPSS.
+    /// Subcommands apply in the order given, so a `/KEEP` after `/RENAME` uses
+    /// the new names. The write goes through [`crate::fsio`], so the session's
+    /// file policy (hosted runs, unlicensed release builds) refuses it before a
+    /// byte is written. A later `GET` in the same run sees the saved copy.
     pub fn save(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
+        let mut to_save = self.data().clone();
         let mut path: Option<String> = None;
-        let mut rename: Vec<(usize, String)> = Vec::new();
         let mut version: u32 = 3;
+        let mut compression: Option<crate::fsio::Compression> = None;
+        let mut delete_unselected = false;
         while !cur.at_end() {
             cur.match_punct('/');
             if cur.match_id("OUTFILE") || cur.match_id("FILE") {
                 cur.match_assign();
-                if let Some(s) = cur.string() {
-                    path = Some(s.to_string());
-                }
+                path = match cur.string() {
+                    Some(s) => Some(s.to_string()),
+                    None => cur.word().map(|w| self.handle_path(w)),
+                };
             } else if cur.match_id("VERSION") {
                 cur.match_assign();
                 if let Some(n) = cur.number() {
@@ -841,83 +852,88 @@ impl<'a> Runtime<'a> {
                 }
             } else if cur.match_id("RENAME") {
                 cur.match_assign();
-                if cur.match_punct('(') {
-                    let old = parse_var_list(self.data(), &mut cur, false)?;
-                    cur.match_assign();
-                    let mut new_names: Vec<String> = Vec::new();
-                    while !cur.at_end() && !cur.peek_punct(')') {
-                        if let Some(w) = cur.peek_word() {
-                            if w.eq_ignore_ascii_case("TO") {
-                                cur.next();
-                                continue;
-                            }
-                            let start = w.to_string();
-                            cur.next();
-                            if cur.match_id("TO") {
-                                if let Some(end) = cur.word() {
-                                    let a = trailing_number(&start).unwrap_or(1);
-                                    let b = trailing_number(end).unwrap_or(a);
-                                    let prefix: String = start
-                                        .trim_end_matches(|c: char| c.is_ascii_digit())
-                                        .to_string();
-                                    for i in a..=b {
-                                        new_names.push(format!("{prefix}{i}"));
-                                    }
-                                }
-                            } else {
-                                new_names.push(start);
-                            }
-                            continue;
-                        }
-                        cur.next();
-                    }
-                    cur.match_punct(')');
-                    for (i, idx) in old.iter().enumerate() {
-                        if let Some(name) = new_names.get(i) {
-                            rename.push((*idx, name.clone()));
-                        }
-                    }
+                let pairs = parse_rename_pairs(&to_save, &mut cur)?;
+                rename_variables(&mut to_save, &pairs)?;
+            } else if cur.match_id("KEEP") {
+                cur.match_assign();
+                let listed = parse_var_list(&to_save, &mut cur, false)?;
+                keep_variables(&mut to_save, &listed);
+            } else if cur.match_id("DROP") {
+                cur.match_assign();
+                let listed = parse_var_list(&to_save, &mut cur, false)?;
+                if listed.len() == to_save.dict.vars.len() {
+                    return Err(Error::semantic(format!(
+                        "{} /DROP would remove every variable; the file was not written",
+                        cmd.name
+                    )));
                 }
+                remove_variables(&mut to_save, &listed);
+                prune_mrsets(&mut to_save);
+            } else if cur.match_id("UNSELECTED") {
+                cur.match_assign();
+                if cur.match_id("DELETE") {
+                    delete_unselected = true;
+                } else if cur.match_id("RETAIN") {
+                    delete_unselected = false;
+                }
+            } else if cur.match_id("COMPRESSED") {
+                compression = Some(crate::fsio::Compression::Bytecode);
+            } else if cur.match_id("UNCOMPRESSED") {
+                compression = Some(crate::fsio::Compression::None);
+            } else if cur.match_id("ZCOMPRESSED") {
+                compression = Some(crate::fsio::Compression::Zlib);
+            } else if cur.match_id("PASSWORD") {
+                return Err(Error::semantic(format!(
+                    "{} /PASSWORD (encrypted system files) is not supported; the file was not written",
+                    cmd.name
+                )));
             } else {
                 cur.next();
             }
         }
-        for (idx, name) in rename {
-            if idx < self.data().dict.vars.len() {
-                self.data_mut().dict.vars[idx].name = name;
-            }
+        let path = path
+            .ok_or_else(|| Error::semantic(format!("{} requires OUTFILE='file.sav'", cmd.name)))?;
+        if delete_unselected && self.data().dict.filter.is_some() {
+            let keep = self.case_keep(self.data().dict.filter);
+            retain_cases(&mut to_save, &keep);
         }
-        if let Some(path) = path {
-            let mut to_save = self.data().clone();
-            if version == 2 {
-                // SPSS v2 format truncates variable names to 8-byte short names (lowercase
-                // with `_a`, `_b`, ... deduplication suffixes).
-                let mut used: Vec<String> = Vec::new();
-                for var in &mut to_save.dict.vars {
-                    let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
-                    let short = if !used.contains(&base) {
-                        base
-                    } else {
-                        let prefix: String =
-                            var.name.to_ascii_lowercase().chars().take(6).collect();
-                        let mut chosen = base;
-                        for ch in b'a'..=b'z' {
-                            let cand = format!("{prefix}_{}", ch as char);
-                            if !used.contains(&cand) {
-                                chosen = cand;
-                                break;
-                            }
+        if version == 2 {
+            // SPSS v2 format truncates variable names to 8-byte short names (lowercase
+            // with `_a`, `_b`, ... deduplication suffixes).
+            let mut used: Vec<String> = Vec::new();
+            for var in &mut to_save.dict.vars {
+                let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
+                let short = if !used.contains(&base) {
+                    base
+                } else {
+                    let prefix: String = var.name.to_ascii_lowercase().chars().take(6).collect();
+                    let mut chosen = base;
+                    for ch in b'a'..=b'z' {
+                        let cand = format!("{prefix}_{}", ch as char);
+                        if !used.contains(&cand) {
+                            chosen = cand;
+                            break;
                         }
-                        chosen
-                    };
-                    used.push(short.clone());
-                    var.name = short;
-                }
+                    }
+                    chosen
+                };
+                used.push(short.clone());
+                var.name = short;
             }
-            self.saved.insert(path.clone(), to_save.clone());
-            self.saved.insert(norm_path(&path), to_save);
         }
+        let compression = compression.unwrap_or_else(|| crate::fsio::default_compression(&path));
+        crate::fsio::write_system_file(self.session, &path, &to_save, compression)?;
+        self.saved.insert(path.clone(), to_save.clone());
+        self.saved.insert(norm_path(&path), to_save);
         Ok(())
+    }
+
+    /// The path a `FILE HANDLE` name stands for, or the word itself.
+    fn handle_path(&self, word: &str) -> String {
+        self.handles
+            .get(&word.to_ascii_uppercase())
+            .map(|h| h.path.clone())
+            .unwrap_or_else(|| word.to_string())
     }
 
     pub fn file_handle(&mut self, cmd: &Command) -> Result<()> {
@@ -7087,6 +7103,127 @@ fn norm_path(path: &str) -> String {
         .canonicalize()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string())
+}
+
+/// `/RENAME` on `SAVE`: `(old=new)(a b=c d)` groups, or a single `old=new`.
+/// New-name lists accept `TO` (`v1 TO v3`). Old names are looked up in `data`.
+fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, String)>> {
+    let mut pairs = Vec::new();
+    loop {
+        let paren = cur.match_punct('(');
+        if !paren && (cur.at_end() || cur.peek_punct('/') || !pairs.is_empty()) {
+            break;
+        }
+        let old = parse_var_list(data, cur, false)?;
+        if !cur.match_assign() {
+            return Err(Error::semantic(
+                "RENAME: `=` expected between old and new names",
+            ));
+        }
+        let mut new_names: Vec<String> = Vec::new();
+        while !cur.at_end() && !cur.peek_punct(')') && !cur.peek_punct('/') {
+            let Some(start) = cur.word().map(str::to_string) else {
+                cur.next();
+                continue;
+            };
+            if cur.match_id("TO") {
+                let end = cur
+                    .word()
+                    .ok_or_else(|| Error::semantic("RENAME: name expected after TO"))?;
+                let a = trailing_number(&start).unwrap_or(1);
+                let b = trailing_number(end).unwrap_or(a);
+                let prefix = start.trim_end_matches(|c: char| c.is_ascii_digit());
+                for i in a..=b {
+                    new_names.push(format!("{prefix}{i}"));
+                }
+            } else {
+                new_names.push(start);
+            }
+        }
+        if paren && !cur.match_punct(')') {
+            return Err(Error::semantic("RENAME: `)` expected"));
+        }
+        if old.len() != new_names.len() {
+            return Err(Error::semantic(format!(
+                "RENAME: {} old names but {} new names",
+                old.len(),
+                new_names.len()
+            )));
+        }
+        pairs.extend(old.into_iter().zip(new_names));
+        if !paren {
+            break;
+        }
+    }
+    Ok(pairs)
+}
+
+/// Rename variables in `data` (and in its multiple response sets). Fails if two
+/// variables would end up with the same name.
+fn rename_variables(data: &mut Dataset, pairs: &[(usize, String)]) -> Result<()> {
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for (idx, name) in pairs {
+        if let Some(var) = data.dict.vars.get_mut(*idx) {
+            renamed.push((var.name.to_ascii_lowercase(), name.clone()));
+            var.name = name.clone();
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for var in &data.dict.vars {
+        let lower = var.name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(Error::semantic(format!(
+                "RENAME would give two variables the name {}",
+                var.name
+            )));
+        }
+        seen.push(lower);
+    }
+    for set in &mut data.dict.mrsets {
+        for member in &mut set.variables {
+            let lower = member.to_ascii_lowercase();
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == lower) {
+                *member = new.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep only the listed variables, in the listed order (`SAVE /KEEP`).
+fn keep_variables(data: &mut Dataset, order: &[usize]) {
+    ensure_columns(data);
+    let order: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| i < data.dict.vars.len() && i < data.columns.len())
+        .collect();
+    let remap = |old: usize| order.iter().position(|&i| i == old);
+    let vars = order.iter().map(|&i| data.dict.vars[i].clone()).collect();
+    let cols = order.iter().map(|&i| data.columns[i].clone()).collect();
+    data.dict.weight = data.dict.weight.and_then(remap);
+    data.dict.filter = data.dict.filter.and_then(remap);
+    data.dict.split = data.dict.split.iter().filter_map(|&i| remap(i)).collect();
+    data.dict.vars = vars;
+    data.columns = cols;
+    prune_mrsets(data);
+}
+
+/// Drop removed variables from multiple response sets; a set left with fewer
+/// than two members is no longer a set and is dropped.
+fn prune_mrsets(data: &mut Dataset) {
+    let present: Vec<String> = data
+        .dict
+        .vars
+        .iter()
+        .map(|v| v.name.to_ascii_lowercase())
+        .collect();
+    data.dict.mrsets.retain_mut(|set| {
+        let before = set.variables.len();
+        set.variables
+            .retain(|n| present.contains(&n.to_ascii_lowercase()));
+        set.variables.len() == before || set.variables.len() >= 2
+    });
 }
 
 fn measure_name(measure: Measure) -> String {

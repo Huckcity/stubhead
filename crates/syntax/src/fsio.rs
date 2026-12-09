@@ -11,6 +11,9 @@ use std::path::Path;
 
 use stubhead_core::{Dataset, Error, FileOp, Result, Session};
 
+/// System-file compression for `SAVE` (`/UNCOMPRESSED`, `/COMPRESSED`, `/ZCOMPRESSED`).
+pub(crate) use stubhead_sav::Compression;
+
 /// `Ok` when the session's policy allows `op` on `path`.
 pub(crate) fn check(session: &Session, op: FileOp, path: impl AsRef<Path>) -> Result<()> {
     session.file_access.check(op, path.as_ref())
@@ -28,6 +31,32 @@ pub(crate) fn write_sav(session: &Session, path: impl AsRef<Path>, ds: &Dataset)
     let path = path.as_ref();
     check(session, FileOp::Write, path)?;
     stubhead_sav::write_path(path, ds)
+}
+
+/// The compression `SAVE` uses when no subcommand asks for one: zlib for a
+/// `.zsav` name, otherwise uncompressed, which every reader accepts.
+pub(crate) fn default_compression(path: impl AsRef<Path>) -> Compression {
+    match path.as_ref().extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("zsav") => Compression::Zlib,
+        _ => Compression::None,
+    }
+}
+
+/// Write an SPSS system file with the given compression, whatever the file's
+/// extension (`SAVE OUTFILE='x.por'` still writes a system file, as SPSS does).
+pub(crate) fn write_system_file(
+    session: &Session,
+    path: impl AsRef<Path>,
+    ds: &Dataset,
+    compression: Compression,
+) -> Result<()> {
+    let path = path.as_ref();
+    check(session, FileOp::Write, path)?;
+    let bytes = stubhead_sav::write_bytes_with(ds, compression)?;
+    std::fs::write(path, bytes).map_err(|source| Error::Io {
+        context: format!("writing {}", path.display()),
+        source,
+    })
 }
 
 /// Write an SPSS portable file.

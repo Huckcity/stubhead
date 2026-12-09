@@ -133,7 +133,15 @@ def at_blocks(path):
                 files[args[0].strip()] = content
         checks = []
         for args in iter_m4_calls(body, "AT_CHECK"):
-            if len(args) >= 2 and args[1].strip().isdigit():
+            if not args:
+                continue
+            if len(args) < 2 or not args[1].strip().isdigit():
+                # `AT_CHECK([pspp save.sps])` (or status `ignore`): not scored,
+                # but Autotest still runs it, and later checks read the files it
+                # writes. Keep it as a run-only step, in order.
+                checks.append((args[0].strip(), None, ""))
+                continue
+            if len(args) >= 2:
                 command = args[0].strip()
                 status = int(args[1].strip())
                 expected = args[2] if len(args) >= 3 else ""
@@ -169,22 +177,31 @@ def run_case(case, tmp: Path):
 
     results = []
     for command, status, expected in case["checks"]:
+        words = command.split()
+        sps = next((w for w in words if w.endswith(".sps")), None)
+        if "pspp" not in words or not sps or sps not in case["files"]:
+            continue
         m = re.search(r"-O\s+format=(\w+)", command)
-        if not m or m.group(1).lower() != "csv":
-            # PSPP's default is its box output; `-o file.csv` writes to a file.
-            continue
-        sps = None
-        for word in command.split():
-            if word.endswith(".sps"):
-                sps = word
-                break
-        if not sps or sps not in case["files"]:
-            continue
-        if status != 0:
-            continue  # error-path checks are not scored yet
         marker = normalize(expected).lower()
-        if marker in ("", "ignore", "stdout", "stderr", "expout"):
-            continue  # Autotest placeholders, not literal output
+        scored = (
+            # PSPP's default is its box output; `-o file.csv` writes to a file.
+            m is not None
+            and m.group(1).lower() == "csv"
+            # Error-path checks are not scored yet.
+            and status == 0
+            # Autotest placeholders, not literal output.
+            and marker not in ("", "ignore", "stdout", "stderr", "expout")
+        )
+        if not scored:
+            # Run it anyway, unscored, as Autotest does: a later check may read
+            # the file this step saves (SAVE, EXPORT, MSAVE, ...).
+            try:
+                subprocess.run(
+                    [BIN, "run", sps], cwd=tmp, capture_output=True, text=True, timeout=60
+                )
+            except subprocess.TimeoutExpired:
+                pass
+            continue
         proc = subprocess.run(
             [BIN, "run", sps],
             cwd=tmp,

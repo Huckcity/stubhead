@@ -3,6 +3,8 @@ FROM rust:1-slim AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# `run --demo` embeds the demo survey with include_bytes!.
+COPY site/demo ./site/demo
 RUN cargo build --release --bin stubhead
 
 FROM oven/bun:1

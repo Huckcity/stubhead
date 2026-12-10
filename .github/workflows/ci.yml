@@ -40,3 +40,17 @@ jobs:
       - name: Licence mailer Worker tests
         working-directory: deploy/mailer
         run: bun test
+
+  image:
+    # The Fly image builds the engine from deploy/Dockerfile's own context;
+    # a crate that reaches outside crates/ (include_bytes!) breaks it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the hosted image
+        run: docker build -f deploy/Dockerfile -t stubhead-ci .
+      - name: Engine in the image runs the demo
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/stubhead stubhead-ci --version
+          printf 'FREQUENCIES VARIABLES=ALL /FORMAT=NOTABLE.\n' > /tmp/ci.sps
+          docker run --rm -v /tmp/ci.sps:/tmp/ci.sps:ro --entrypoint /usr/local/bin/stubhead stubhead-ci run /tmp/ci.sps --demo

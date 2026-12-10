@@ -148,7 +148,7 @@
                 <li><strong>Legacy point-and-click GUI dialogs:</strong> analysts who never touch <code>.sps</code> syntax and rely on decades of desktop menu wizards and interactive chart editing will still prefer the IBM desktop client.</li>
                 <li><strong>Specialized add-on modules:</strong> Stubhead does not include IBM AMOS (structural equation modelling), Exact Tests, Neural Networks, Forecasting, or specialized niche add-ons.</li>
                 <li><strong>Long-tail legacy macros &amp; scripting:</strong> decades-old SPSS macro libraries, Sax Basic scripts, and GUI-embedded Python/R extensions that manipulate desktop Viewer windows remain IBM-only.</li>
-                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 252 / 373 tests (67.6%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
+                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 259 / 373 tests (69.4%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
               </ul>
             </article>
           </div>
@@ -185,9 +185,9 @@
                   <tr>
                     <th scope="row"><code>pspp-conformance</code></th>
                     <td>GNU PSPP Autotest suite</td>
-                    <td class="num">252</td>
+                    <td class="num">259</td>
                     <td class="num">373</td>
-                    <td class="num"><strong>67.6%</strong></td>
+                    <td class="num"><strong>69.4%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>stats-scipy</code></th>
@@ -242,6 +242,7 @@
               </table>
             </div>
           </div>
+          <p class="doc-note">Runs: every row except the two file-corpus rows is from the v0.5.0 release build (10 December 2026). The <code>.sav</code> reader and end-to-end rows are from the v0.4.0 run (2 December 2026) on its 340-file public corpus. The reader is unchanged in v0.5.0, and on the 193 files our fetch returned on 10 December, v0.5.0 matched all 193 and every end-to-end cell.</p>
           <div class="doc-cta-row">
             <a class="button button-primary" href="/migrate">Read the SPSS migration guide</a>
             <a class="button button-secondary" href="/">Try the 500-case demo in your browser</a>

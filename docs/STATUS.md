@@ -16,22 +16,24 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (last full run: 2026-12-02 12:49 UTC)
+## Scoreboard (v0.5.0 run: 2026-12-10)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 340/340 files, 100.0% (10 unreadable fixtures skipped) |
-| PSPP conformance | 252/373 scored checks (67.6%, up from 57.9% in M3, 50.4% in M2, 25.1% in M1 — clears ≥ 65% M4 gate) |
-| Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures + NIST StRD certified sets |
-| CTABLES & MRSETS vs numpy/scipy | 44/44 cases (100.0%, incl. multi-banner APA COMPARETEST & unweighted/weighted/effective bases) |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| PSPP conformance | 259/373 scored checks (69.4%, up from 67.6% in v0.4.0, 57.9% in M3, 50.4% in M2 and 25.1% in M1) |
+| Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
+| CTABLES & MRSETS vs numpy/scipy | 44/44 cases (100.0%) |
 | SPV read/write | 62/62 checks (100.0%) |
-| Charts (SVG + Chromium + SPV + XLSX) | 117/117 checks (100.0%) across Bar, Line, Histogram, Scatter, Boxplot, Normal Q-Q |
-| PDF report exporter (`pdf-report`) | 37/37 checks (100.0%, pure-Rust PDF 1.4 + vector charts validated with `pypdf`) |
-| Desktop Tauri v2 (`desktop-tauri`) | 22/22 checks (100.0%, native backend, offline `SBH1` gating, `.spv`/`.xlsx`/`.pdf` export, signed release workflow) |
-| Hosted workbench, SSO, email & billing (`web-hosted-m2`) | 42/42 checks (100.0%, SQLite durability, revocation, seats, projects, batch API, PDF export, Site OIDC PKCE/RS256 SSO, receipt email, `/download`, `/support`, `/compare`, `/migrate`, legal, live-guard, Python SDK) |
-| End to end (real `.sav` → DESCRIPTIVES → numpy) | 77,040/77,040 cells (100.0%) across 278 `.sav` files |
+| Charts (SVG + Chromium + SPV + XLSX) | 117/117 checks (100.0%) |
+| PDF report exporter (`pdf-report`) | 37/37 checks (100.0%) |
+| Desktop Tauri v2 (`desktop-tauri`) | 22/22 checks (100.0%) |
+| Hosted workbench, SSO, email & billing (`web-hosted-m2`) | 42/42 checks (100.0%) |
+| End to end (real `.sav` → DESCRIPTIVES → numpy) | 29,154/29,154 cells (100.0%) on the 10 Dec corpus. The v0.4.0 run had 77,040/77,040 across 278 files. |
 
-Corpus: 340 system/portable files (PSPP, ReadStat, Dataverse, Zenodo, GitHub samples, plus deterministic 154-file M4 edge-case matrix via `bench/generate_m4_corpus.py`).
+Judge environment: `uv run --no-project --with pyreadstat --with numpy --with scipy --with statsmodels --with pandas --with lifelines --with pypdf --with cryptography --with openpyxl --with lxml python -I bench/scoreboard.py`. Without `openpyxl` the spv and charts judges fail on their XLSX checks.
+
+Corpus: `bench/fetch_corpus.sh`, plus the deterministic 154-file M4 edge-case matrix from `bench/generate_m4_corpus.py`. The GitHub code-search step silently gets nothing when rate-limited (`2>/dev/null … || true`), so the corpus size varies from run to run.
 
 ## What works
 

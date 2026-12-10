@@ -4,7 +4,7 @@ use stubhead_core::{Cell, Command, Error, OutputItem, Result, Session, Table, To
 
 use crate::data::{
     self, case_usable, case_weight, count_cell, include_user_missing, moments_for, num_cell,
-    parse_subcommands, words, words_as_vars,
+    numeric_vars, parse_subcommands, words,
 };
 use crate::ttest::weighted_pearson;
 
@@ -37,9 +37,9 @@ fn is_keyword(word: &str) -> bool {
 }
 
 /// Split a token run on `WITH`, returning variable indices on each side.
+/// `ALL` and `a TO b` expand on either side; strings are skipped.
 fn split_vars(ds: &stubhead_core::Dataset, tokens: &[Token]) -> (Vec<usize>, Vec<usize>) {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
+    let mut sides: [Vec<Token>; 2] = [Vec::new(), Vec::new()];
     let mut seen_with = false;
     for token in tokens {
         if let TokenKind::Word(w) = &token.kind {
@@ -47,26 +47,14 @@ fn split_vars(ds: &stubhead_core::Dataset, tokens: &[Token]) -> (Vec<usize>, Vec
                 seen_with = true;
                 continue;
             }
-            if w.eq_ignore_ascii_case("ALL") {
-                let target = if seen_with { &mut right } else { &mut left };
-                for (idx, var) in ds.dict.vars.iter().enumerate() {
-                    if var.is_numeric() && !target.contains(&idx) {
-                        target.push(idx);
-                    }
-                }
+            if is_keyword(w) && !w.eq_ignore_ascii_case("ALL") {
                 continue;
             }
-            if !is_keyword(w)
-                && let Some(idx) = ds.dict.by_name(w)
-            {
-                let target = if seen_with { &mut right } else { &mut left };
-                if !target.contains(&idx) {
-                    target.push(idx);
-                }
-            }
         }
+        sides[usize::from(seen_with)].push(token.clone());
     }
-    (left, right)
+    let [left, right] = sides;
+    (numeric_vars(ds, &left), numeric_vars(ds, &right))
 }
 
 fn ranks(values: &[f64]) -> Vec<f64> {
@@ -113,14 +101,8 @@ fn build(
             var_tokens.extend_from_slice(tokens);
         }
     }
-    let (mut rows, cols) = split_vars(ds, &var_tokens);
-    if rows.is_empty() {
-        // No WITH: a plain variable list names both sides.
-        rows = words_as_vars(ds, &var_tokens)
-            .into_iter()
-            .filter(|&i| ds.dict.vars[i].is_numeric())
-            .collect();
-    }
+    // Without WITH every variable lands on the left and names both sides.
+    let (rows, cols) = split_vars(ds, &var_tokens);
     let cols = if cols.is_empty() { rows.clone() } else { cols };
     if rows.is_empty() || cols.is_empty() {
         return Err(Error::semantic("CORRELATIONS: no variables named"));

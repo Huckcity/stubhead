@@ -1,10 +1,10 @@
 //! DESCRIPTIVES: summary statistics with SPSS column order.
 
-use stubhead_core::{Cell, Command, OutputItem, Result, Session, Table, Token};
+use stubhead_core::{Cell, Command, OutputItem, Result, Session, Table};
 
 use crate::data::{
-    self, count_cell, include_user_missing, moments_for, num_cell, parse_subcommands, var_decimals,
-    words, words_as_vars,
+    self, count_cell, include_user_missing, moments_for, num_cell, numeric_vars, parse_subcommands,
+    var_decimals, words,
 };
 
 /// Which statistics the user asked for.
@@ -112,22 +112,12 @@ fn build(
 ) -> Result<Vec<Table>> {
     let subs = parse_subcommands(&command.tokens);
 
-    let mut vars = words_as_vars(data, &subs.body);
+    // Strings are skipped: DESCRIPTIVES only describes numeric variables, and
+    // `ALL` or a `TO` range routinely sweeps a string or two in.
+    let mut vars = numeric_vars(data, &subs.body);
     if let Some(tokens) = subs.get("VARIABLES").or_else(|| subs.get("VAR")) {
-        for idx in words_as_vars(data, tokens) {
+        for idx in numeric_vars(data, tokens) {
             if !vars.contains(&idx) {
-                vars.push(idx);
-            }
-        }
-    }
-    // `ALL` expands to every numeric variable.
-    if subs.body.iter().any(|t: &Token| t.is_word("ALL"))
-        || subs
-            .get("VARIABLES")
-            .is_some_and(|t| t.iter().any(|x| x.is_word("ALL")))
-    {
-        for (idx, var) in data.dict.vars.iter().enumerate() {
-            if var.is_numeric() && !vars.contains(&idx) {
                 vars.push(idx);
             }
         }

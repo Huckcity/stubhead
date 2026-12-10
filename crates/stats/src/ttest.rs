@@ -4,7 +4,7 @@ use stubhead_core::{Cell, Command, Error, OutputItem, Result, Session, Table, To
 
 use crate::data::{
     self, WMoments, case_usable, case_weight, count_cell, include_user_missing, moments_for,
-    num_cell, numbers, numeric_label, parse_subcommands, words_as_vars,
+    num_cell, numbers, numeric_label, numeric_vars, parse_subcommands,
 };
 use crate::dist;
 
@@ -41,7 +41,8 @@ fn ci_level(subs: &data::Subcommands) -> f64 {
 
 pub fn run(session: &mut Session, command: &Command) -> Result<()> {
     let include_missing = include_user_missing(session, command);
-    let subs = parse_subcommands(&command.tokens);
+    let mut subs = parse_subcommands(&command.tokens);
+    subs.promote_leading(&["GROUPS", "PAIRS", "TESTVAL"]);
     let listwise = subs
         .get("MISSING")
         .is_some_and(|t| t.iter().any(|x| x.is_word("LISTWISE")));
@@ -58,7 +59,7 @@ pub fn run(session: &mut Session, command: &Command) -> Result<()> {
             let mut vars = Vec::new();
             for key in ["VAR", "VARIABLES"] {
                 if let Some(t) = subs.get(key) {
-                    for idx in words_as_vars(ds, t) {
+                    for idx in numeric_vars(ds, t) {
                         if !vars.contains(&idx) {
                             vars.push(idx);
                         }
@@ -66,7 +67,7 @@ pub fn run(session: &mut Session, command: &Command) -> Result<()> {
                 }
             }
             if vars.is_empty() {
-                vars = words_as_vars(ds, &subs.body);
+                vars = numeric_vars(ds, &subs.body);
             }
             if vars.is_empty() {
                 return Err(Error::semantic("T-TEST: no variables named"));
@@ -215,7 +216,7 @@ fn independent(
     let mut vars = Vec::new();
     for key in ["VAR", "VARIABLES"] {
         if let Some(t) = subs.get(key) {
-            for idx in words_as_vars(ds, t) {
+            for idx in numeric_vars(ds, t) {
                 if idx != group_idx && !vars.contains(&idx) {
                     vars.push(idx);
                 }
@@ -223,7 +224,7 @@ fn independent(
         }
     }
     if vars.is_empty() {
-        for idx in words_as_vars(ds, &subs.body) {
+        for idx in numeric_vars(ds, &subs.body) {
             if idx != group_idx && !vars.contains(&idx) {
                 vars.push(idx);
             }
@@ -435,8 +436,8 @@ fn paired(
             left_tokens.push(token.clone());
         }
     }
-    let left = words_as_vars(ds, &left_tokens);
-    let right = words_as_vars(ds, &right_tokens);
+    let left = numeric_vars(ds, &left_tokens);
+    let right = numeric_vars(ds, &right_tokens);
     let pairs: Vec<(usize, usize)> = if right.is_empty() {
         // `PAIRS=a b c d` pairs consecutive variables.
         if !left.len().is_multiple_of(2) {

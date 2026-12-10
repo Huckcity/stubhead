@@ -4,7 +4,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stubhead_core::{ColumnValues, Dataset, FileAccess, Value};
+use stubhead_licence::{Licence, LicenceError};
 use stubhead_sav::read_path;
+
+/// The 500-case demo survey (`site/demo/demo.sav`), free to run syntax on.
+const DEMO_SAV: &[u8] = include_bytes!("../../../site/demo/demo.sav");
+
+/// What a key unlocks, said the same way on every refusal.
+const FREE_TIER: &str = "Free without a key: savdump, vars, spv, and syntax on inline DATA LIST data or the built-in demo (run --demo)";
+
+/// True in release binaries built with `--features licence-gate`.
+const LICENCE_GATED: bool = cfg!(feature = "licence-gate");
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,8 +31,16 @@ fn main() -> ExitCode {
         }
         Some("help") | Some("--help") | None => {
             println!(
-                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps> [--csv|--html|--xlsx out.xlsx|--spv out.spv|--pdf out.pdf]\n  stubhead spv <file.spv>       render an output file as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n",
-                env!("CARGO_PKG_VERSION")
+                "stubhead {}\n\nUSAGE:\n  stubhead savdump <file.sav>   JSON dump of dictionary and data\n  stubhead vars <file.sav>      variable dictionary\n  stubhead run <file.sps> [--demo|--data file.sav] [--csv|--html|--xlsx out.xlsx|--spv out.spv|--pdf out.pdf]\n                                run syntax; --demo starts on the built-in 500-case survey\n  stubhead spv <file.spv>       render an output file as CSV\n  stubhead licence status       show the active licence\n  stubhead licence activate <k> install a licence key\n  stubhead licence verify <k>   check a key without installing\n{}",
+                env!("CARGO_PKG_VERSION"),
+                if LICENCE_GATED {
+                    format!(
+                        "\nSyntax that reads or writes files (GET, DATA LIST FILE=, MATCH FILES, EXPORT, ...) and --data need a\nStubhead licence: {}. {FREE_TIER}.\n",
+                        stubhead_licence::BUY_URL
+                    )
+                } else {
+                    String::new()
+                }
             );
             Ok(())
         }
@@ -80,7 +98,7 @@ fn licence_command(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("status") | None => match stubhead_licence::current() {
             None => println!(
-                "Free tier: no licence installed. Buy at {}",
+                "No licence installed. {FREE_TIER}. Buy at {}",
                 stubhead_licence::BUY_URL
             ),
             Some(Ok(l)) => println!(
@@ -127,6 +145,7 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
     let mut format = "csv".to_string();
     let mut out_path: Option<String> = None;
     let mut data: Option<String> = None;
+    let mut demo = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -135,6 +154,7 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
             "--xlsx" => format = "xlsx".into(),
             "--spv" => format = "spv".into(),
             "--pdf" => format = "pdf".into(),
+            "--demo" => demo = true,
             "--data" => {
                 data = Some(
                     args.get(i + 1)
@@ -153,8 +173,14 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         }
         i += 1;
     }
-    let mut file_access = FileAccess::Allowed;
+    if demo && data.is_some() {
+        anyhow::bail!("use either --demo or --data, not both");
+    }
+    let mut file_access = syntax_file_access(LICENCE_GATED, stubhead_licence::current());
     if let Some(dataset) = &data {
+        if let FileAccess::Denied { reason, .. } = &file_access {
+            anyhow::bail!("--data {dataset}: {reason}");
+        }
         // Hosted mode: the caller supplies the only dataset and the syntax may
         // not reach the filesystem or a shell. The verb scan gives a clear
         // message for the common cases; the engine's FileAccess policy is the
@@ -171,8 +197,12 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
             readable: vec![absolute],
         };
     }
-    let empty = Dataset::default();
-    let mut session = stubhead_core::Session::new(empty);
+    let start = if demo {
+        stubhead_sav::read_bytes(DEMO_SAV)?
+    } else {
+        Dataset::default()
+    };
+    let mut session = stubhead_core::Session::new(start);
     session.file_access = file_access;
     stubhead_syntax::run(&mut session, &source)?;
     let doc: stubhead_output::Document = session.output.clone().into();
@@ -197,6 +227,26 @@ fn run_sps(args: &[String]) -> anyhow::Result<()> {
         eprintln!("{line}");
     }
     Ok(())
+}
+
+/// File access for `run`, from the build and the installed licence.
+///
+/// Ungated builds allow everything. Gated (release) builds allow syntax to open
+/// files only with a valid key; `$STUBHEAD_DEV` is deliberately not honoured.
+fn syntax_file_access(gated: bool, licence: Option<Result<Licence, LicenceError>>) -> FileAccess {
+    if !gated {
+        return FileAccess::Allowed;
+    }
+    let buy = stubhead_licence::BUY_URL;
+    match licence {
+        Some(Ok(_)) => FileAccess::Allowed,
+        Some(Err(e)) => FileAccess::denied(format!(
+            "syntax that reads or writes files needs a valid Stubhead licence, and the installed key is not valid ({e}). {FREE_TIER}. Renew or buy at {buy}, then run `stubhead licence activate <key>`."
+        )),
+        None => FileAccess::denied(format!(
+            "syntax that reads or writes files needs a Stubhead licence. {FREE_TIER}. Buy at {buy}, then run `stubhead licence activate <key>`."
+        )),
+    }
 }
 
 fn forbidden_verb(source: &str) -> Option<&'static str> {
@@ -326,4 +376,48 @@ fn dataset_json(ds: &Dataset) -> serde_json::Value {
         "variables": variables,
         "data": data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stubhead_licence::Tier;
+
+    fn licence() -> Licence {
+        Licence {
+            v: 1,
+            product: "stubhead".into(),
+            tier: Tier::Pro,
+            email: "a@example.com".into(),
+            seats: 1,
+            iat: 0,
+            exp: 0,
+            order: String::new(),
+        }
+    }
+
+    #[test]
+    fn ungated_builds_allow_files_without_a_key() {
+        assert!(syntax_file_access(false, None).is_allowed());
+        assert!(syntax_file_access(false, Some(Err(LicenceError::Signature))).is_allowed());
+    }
+
+    #[test]
+    fn gated_builds_need_a_valid_key() {
+        assert!(syntax_file_access(true, Some(Ok(licence()))).is_allowed());
+        let FileAccess::Denied { reason, readable } = syntax_file_access(true, None) else {
+            panic!("no key must deny");
+        };
+        assert!(readable.is_empty());
+        assert!(reason.contains("needs a Stubhead licence") && reason.contains("--demo"));
+        let FileAccess::Denied { reason, .. } =
+            syntax_file_access(true, Some(Err(LicenceError::Expired("2026-01-01".into()))))
+        else {
+            panic!("expired key must deny");
+        };
+        assert!(
+            reason.contains("not valid (licence expired on 2026-01-01)"),
+            "{reason}"
+        );
+    }
 }

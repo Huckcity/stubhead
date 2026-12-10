@@ -57,9 +57,12 @@ The PSPP test corpus and the format documentation are fetched into
 ## What is paid
 
 * **Free:** the browser viewer/checker, the demo workbench, the CLI's
-  `vars`/`savdump`.
-* **Pro (£390/seat/year):** running syntax, the full procedure set, exports,
-  `.spv` output, batch mode.
+  `vars`/`savdump`/`spv`, and syntax on inline `DATA LIST` data or the
+  built-in 500-case demo survey (`stubhead run job.sps --demo`), with exports.
+* **Pro (£390/seat/year):** syntax on your own files (`GET`, `DATA LIST FILE=`,
+  `MATCH FILES`, `--data`) in the CLI, the desktop app and the hosted
+  workbench. Release binaries enforce this (`licence-gate` feature); builds
+  from source do not.
 * **Team / Site:** published prices in `docs/REVENUE.md`.
 
 Licence keys are Ed25519, verified offline (`crates/licence`).

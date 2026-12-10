@@ -40,7 +40,8 @@ jobs:
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Build CLI binary
-        run: cargo build --release --bin stubhead --target ${{ matrix.target }}
+        # Released binaries enforce the licence (crates/cli: licence-gate).
+        run: cargo build --release --bin stubhead --features stubhead-cli/licence-gate --target ${{ matrix.target }}
 
       - name: Sign and notarise macOS CLI binary
         if: runner.os == 'macOS'

@@ -9,7 +9,9 @@ use std::time::Instant;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use stubhead_core::{ColumnValues, Dataset, MissingRules, OutputItem, Session, Value, VarType};
+use stubhead_core::{
+    ColumnValues, Dataset, FileAccess, MissingRules, OutputItem, Session, Value, VarType,
+};
 use stubhead_licence::{BUY_URL, Licence, LicenceError, PREFIX, PUBLIC_KEY_B64};
 use stubhead_output::{
     DocItem, Document, chart_to_html, document_to_html, html_escape, items_to_csv, items_to_html,
@@ -611,6 +613,9 @@ fn check_forbidden_syntax(syntax: &str, licensed: bool) -> Result<(), EngineErro
     Ok(())
 }
 
+/// Why unlicensed syntax may not open files (shown after the refused path).
+const UNLICENSED_FILES: &str = "syntax that reads or writes files requires a valid Stubhead licence. Activate a key or use the 500-case demo dataset";
+
 struct ExecutionBundle {
     session: Session,
     doc: Document,
@@ -660,8 +665,20 @@ fn execute_syntax_internal(
 
     let start = Instant::now();
     let mut session = Session::new(dataset);
-    stubhead_syntax::run(&mut session, syntax)
-        .map_err(|e| EngineError::syntax(e.to_string()))?;
+    if !licensed {
+        // The verb check above gives the common refusals; the engine policy
+        // catches every other command that opens a file (MSAVE, SYSFILE INFO,
+        // APPLY DICTIONARY, DATA LIST FILE=, ...).
+        session.file_access = FileAccess::denied(UNLICENSED_FILES);
+    }
+    stubhead_syntax::run(&mut session, syntax).map_err(|e| {
+        let message = e.to_string();
+        if !licensed && message.contains(UNLICENSED_FILES) {
+            EngineError::licence_required(message)
+        } else {
+            EngineError::syntax(message)
+        }
+    })?;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let doc = Document::from_output_items(&session.output);
 
@@ -1084,6 +1101,32 @@ mod tests {
         .expect_err("GET FILE must be rejected in unlicensed demo mode");
         assert_eq!(bypass_err.status, 402);
         assert_eq!(bypass_err.code, "LICENCE_REQUIRED");
+    }
+
+    #[test]
+    fn unlicensed_demo_syntax_cannot_open_files_through_any_command() {
+        let dir = TestDir::new("unlicensed-files");
+        let (_, pubkey) = make_test_keypair();
+        let ctx = make_ctx(&dir, pubkey, 1_750_000_000);
+        let sav_path = dir.path.join("client.sav");
+        std::fs::write(&sav_path, DEMO_SAV_BYTES).expect("write sav");
+        let planted = dir.path.join("planted.sav");
+
+        let msave = format!(
+            "MATRIX.\nCOMPUTE X={{1,2;3,4}}.\nMSAVE X /TYPE=COV /OUTFILE='{}'.\nEND MATRIX.",
+            planted.display()
+        );
+        let err = run_syntax_with_context(None, &msave, true, &ctx)
+            .expect_err("MSAVE must be refused unlicensed");
+        assert_eq!(err.status, 402);
+        assert_eq!(err.code, "LICENCE_REQUIRED");
+        assert!(!planted.exists());
+
+        let info = format!("SYSFILE INFO '{}'.", sav_path.display());
+        let err = run_syntax_with_context(None, &info, true, &ctx)
+            .expect_err("SYSFILE INFO must be refused unlicensed");
+        assert_eq!(err.status, 402);
+        assert_eq!(err.code, "LICENCE_REQUIRED");
     }
 
     #[test]

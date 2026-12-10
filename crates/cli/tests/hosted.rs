@@ -1,5 +1,7 @@
 //! `stubhead run --data` is what the hosted workbench spawns for every user
-//! run. Syntax there may read the supplied dataset and nothing else.
+//! run. Syntax there may read the supplied dataset and nothing else. The
+//! hosted image builds without `licence-gate` (it gates server-side).
+#![cfg(not(feature = "licence-gate"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,6 +109,26 @@ fn other_files_cannot_be_read() {
     let (ok, stdout, _) = run_hosted(&dir, &syntax, &data);
     assert!(!ok, "SYSFILE INFO must fail in hosted mode");
     assert!(!stdout.contains("File Information"), "stdout: {stdout}");
+}
+
+#[test]
+fn demo_flag_starts_on_the_built_in_survey() {
+    let dir = Scratch::new("demo");
+    let script = dir.path("demo.sps");
+    std::fs::write(&script, "FREQUENCIES VARIABLES=region.\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stubhead"))
+        .arg("run")
+        .arg(&script)
+        .arg("--demo")
+        .output()
+        .expect("spawn stubhead");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Scotland & Wales,119"), "stdout: {stdout}");
 }
 
 #[test]

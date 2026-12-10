@@ -161,6 +161,26 @@ jobs:
         with:
           files: dist/*.tar.gz
 
+  vscode-extension:
+    # /download links "Get .vsix on GitHub Releases" to releases/latest, so
+    # every release carries the extension.
+    name: VS Code extension (.vsix)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Package
+        working-directory: plugins/vscode
+        run: |
+          version=$(node -p "require('./package.json').version")
+          npx -y @vscode/vsce@3 package --no-dependencies -o "../../stubhead-sps-$version.vsix"
+      - name: Upload
+        uses: softprops/action-gh-release@v2
+        with:
+          files: stubhead-sps-*.vsix
+
   build-desktop:
     name: Desktop (${{ matrix.os }})
     strategy:
@@ -330,6 +350,7 @@ jobs:
           mkdir -p dist-desktop
           find desktop/src-tauri/target/release/bundle -maxdepth 3 -type f \
             \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \) \
+            ! -name 'linuxdeploy*' \
             -exec cp {} dist-desktop/ \;
           ls -la dist-desktop/
 

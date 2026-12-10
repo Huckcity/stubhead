@@ -90,6 +90,9 @@ fn writes_are_refused_and_leave_no_file() {
     let dir = Scratch::new("writes");
     let cases = [
         ("export.por", "EXPORT OUTFILE=%."),
+        ("save.sav", "SAVE OUTFILE=%."),
+        ("xsave.sav", "XSAVE OUTFILE=%."),
+        ("save.zsav", "SAVE OUTFILE=% /ZCOMPRESSED /KEEP=region."),
         (
             "msave.sav",
             "MATRIX.\nCOMPUTE X={1,2;3,4}.\nMSAVE X /TYPE=COV /OUTFILE=%.\nEND MATRIX.",

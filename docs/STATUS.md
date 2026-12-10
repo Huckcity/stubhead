@@ -1,12 +1,20 @@
 # Status
 
-**Milestone:** M4 shipped (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.5.0` (10 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
 `Huckcity/stubhead` with macOS Developer ID & Windows Azure Trusted Signing configured on
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
+
+## v0.5.0 (10 Dec 2026)
+
+* **One file-access policy** (`Session::file_access`, `crates/syntax/src/fsio.rs`): every syntax file read and write goes through one module, enforced by a test. Hosted `--data` runs can touch only the uploaded dataset. Before this, `MSAVE`, `MCONVERT`, `SYSFILE INFO`, `APPLY DICTIONARY`, `MATCH FILES /TABLE`, `FACTOR /MATRIX=IN` and `MGET` slipped past the verb lists.
+* **Licence gate in the released CLI** (`licence-gate` feature, on only in `release.yml`): `savdump`, `vars`, `spv`, `licence`, inline `DATA LIST` syntax and `run --demo` are free. Syntax that opens your own files, and `--data`, need an SBH1 key. This is the same rule as the desktop app and the hosted workbench.
+* **`SAVE`/`XSAVE OUTFILE` write the file.** They used to keep it in memory only. `/RENAME`, `/KEEP`, `/DROP`, `/UNSELECTED`, `/COMPRESSED`, `/ZCOMPRESSED` and `/UNCOMPRESSED` are supported.
+* **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
+* **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
 ## Scoreboard (last full run: 2026-12-02 12:49 UTC)
 

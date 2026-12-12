@@ -2253,12 +2253,19 @@ impl<'a> Runtime<'a> {
                 tokens: cmd.tokens[1..].to_vec(),
                 line: cmd.line,
             };
-            return self.value_labels(&sub);
+            return self.set_value_labels(&sub, false);
         }
         Ok(())
     }
 
+    /// VALUE LABELS: each listed variable's labels are replaced by the new set.
     pub fn value_labels(&mut self, cmd: &Command) -> Result<()> {
+        self.set_value_labels(cmd, true)
+    }
+
+    /// VALUE LABELS (`replace`) or ADD VALUE LABELS (keep the other labels).
+    /// Either way a value that already has a label gets the new one.
+    fn set_value_labels(&mut self, cmd: &Command, replace: bool) -> Result<()> {
         let mut rest = cmd.tokens.clone();
         if rest.first().and_then(|t| t.word()).is_some_and(|w| {
             matches!(
@@ -2332,11 +2339,14 @@ impl<'a> Runtime<'a> {
                             | FormatKind::DateTime
                             | FormatKind::YmdHms
                     );
-                    let existing = self.data().dict.vars[idx]
-                        .value_labels
-                        .clone()
-                        .unwrap_or_default();
-                    let mut all = existing;
+                    let mut all = if replace {
+                        Default::default()
+                    } else {
+                        self.data().dict.vars[idx]
+                            .value_labels
+                            .clone()
+                            .unwrap_or_default()
+                    };
                     for (val, lbl) in &labels {
                         let converted = if is_date
                             && let Value::Str(s) = val
@@ -2346,7 +2356,7 @@ impl<'a> Runtime<'a> {
                         } else {
                             val.clone()
                         };
-                        all.labels.push((converted, lbl.clone()));
+                        all.set(converted, lbl.clone());
                     }
                     self.data_mut().dict.vars[idx].value_labels = Some(all);
                 }

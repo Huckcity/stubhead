@@ -914,16 +914,16 @@ async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
   }
 }
 
-// A first, friendly refusal. The real boundary is the engine: `stubhead run --data`
-// denies syntax every file except the supplied dataset (crates/syntax/src/fsio.rs).
-const HOSTED_FORBIDDEN_VERBS = new Set(["HOST", "INCLUDE", "INSERT", "FILE", "HANDLE", "GET", "IMPORT", "SAVE", "XSAVE", "EXPORT", "XEXPORT", "MSAVE", "SYSFILE", "ERASE"]);
+// Every hosted run goes through `stubhead run --data`. The CLI refuses file and shell
+// commands by name (it reads the script with the engine's own tokenizer, so `SPLIT FILE`
+// or a label that says "file" are not mistaken for them), and the engine denies syntax
+// every file except the supplied dataset (crates/syntax/src/fsio.rs). The server keeps
+// no word list of its own: a second copy matched words anywhere in the script.
 
-function detectForbiddenHostedVerb(source: string): string | null {
-  const upper = source.toUpperCase();
-  for (const word of upper.split(/[^A-Z0-9_@]+/)) {
-    if (word && HOSTED_FORBIDDEN_VERBS.has(word)) return word;
-  }
-  return null;
+// The CLI words its refusals for its own command line ("when a dataset is supplied
+// with --data"); in the browser the dataset is attached for the user.
+function hostedMessage(stderr: string): string {
+  return stderr.replaceAll("when a dataset is supplied with --data", "in the hosted workbench");
 }
 
 // ── Dataset Inspection ───────────────────────────────────────────────────────
@@ -1355,32 +1355,23 @@ async function executeSyntaxOnDataset(
   userSyntax: string,
   format: OutputFormat,
 ): Promise<{ csv: string; html: string | null; exitCode: number | null; stderr: string }> {
-  const forbidden = detectForbiddenHostedVerb(userSyntax);
-  if (forbidden) {
-    return {
-      csv: "",
-      html: null,
-      exitCode: 1,
-      stderr: `stubhead: ${forbidden} is not available when a dataset is supplied with --data\n`,
-    };
-  }
   const scriptPath = join(directory, `script-${randomUUID()}.sps`);
   await Bun.write(scriptPath, userSyntax);
   try {
     if (format === "html") {
       const res = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
-      return { csv: "", html: res.stdout, exitCode: res.exitCode, stderr: res.stderr };
+      return { csv: "", html: res.stdout, exitCode: res.exitCode, stderr: hostedMessage(res.stderr) };
     }
     const csvRes = await runStubhead(["run", scriptPath, "--data", datasetPath], directory);
     if (format === "csv" || csvRes.exitCode !== 0) {
-      return { csv: csvRes.stdout, html: null, exitCode: csvRes.exitCode, stderr: csvRes.stderr };
+      return { csv: csvRes.stdout, html: null, exitCode: csvRes.exitCode, stderr: hostedMessage(csvRes.stderr) };
     }
     const htmlRes = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
     return {
       csv: csvRes.stdout,
       html: htmlRes.exitCode === 0 ? htmlRes.stdout : null,
       exitCode: csvRes.exitCode,
-      stderr: csvRes.stderr || htmlRes.stderr,
+      stderr: hostedMessage(csvRes.stderr || htmlRes.stderr),
     };
   } finally {
     await rm(scriptPath, { force: true }).catch(() => {});
@@ -1467,10 +1458,6 @@ async function exportRun(request: Request): Promise<Response> {
     const auth = await authenticateRequest(request, 402);
     if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
   }
-  const forbidden = detectForbiddenHostedVerb(userSyntax);
-  if (forbidden) {
-    return json({ error: `${forbidden} is not available in hosted mode.` }, 400);
-  }
 
   const runId = randomUUID();
   const scriptPath = join(record.directory, `export-${runId}.sps`);
@@ -1481,7 +1468,7 @@ async function exportRun(request: Request): Promise<Response> {
     if (format === "csv" || format === "html") {
       const args = ["run", scriptPath, "--data", datasetPath, ...(format === "html" ? ["--html"] : [])];
       const res = await runStubhead(args, record.directory);
-      if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+      if (res.exitCode !== 0) return json({ error: hostedMessage(res.stderr).trim() || "Export failed." }, 422);
       const mime = format === "html" ? "text/html; charset=utf-8" : "text/csv; charset=utf-8";
       return new Response(res.stdout, {
         headers: {
@@ -1494,7 +1481,7 @@ async function exportRun(request: Request): Promise<Response> {
     }
     const flag = format === "xlsx" ? "--xlsx" : format === "spv" ? "--spv" : "--pdf";
     const res = await runStubhead(["run", scriptPath, "--data", datasetPath, flag, outPath], record.directory);
-    if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+    if (res.exitCode !== 0) return json({ error: hostedMessage(res.stderr).trim() || "Export failed." }, 422);
     const bytes = await Bun.file(outPath).arrayBuffer();
     const mime =
       format === "xlsx"

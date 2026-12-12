@@ -132,6 +132,95 @@ fn demo_flag_starts_on_the_built_in_survey() {
 }
 
 #[test]
+fn ordinary_syntax_that_mentions_file_words_runs() {
+    // Each of these was refused before 0.5.1 because a word anywhere in the
+    // script (FILE, GET, SAVE, HOST) matched the hosted blocklist.
+    let dir = Scratch::new("words");
+    let data = dataset_copy(&dir);
+    for (syntax, expect) in [
+        (
+            "SORT CASES BY region.\nSPLIT FILE LAYERED BY region.\nDESCRIPTIVES VARIABLES=age.\n",
+            "Split Values\nVariable,Value\nregion,4.00",
+        ),
+        (
+            "VARIABLE LABELS satisfaction 'Satisfaction after you file a claim'.\nFREQUENCIES VARIABLES=satisfaction.\n",
+            "Table: satisfaction",
+        ),
+        (
+            "VALUE LABELS region 1 'Get North' 2 'Midlands' 3 'South' 4 'Scotland & Wales'.\nFREQUENCIES VARIABLES=region.\n",
+            "Get North",
+        ),
+        (
+            "COMPUTE save = income / 10.\nDESCRIPTIVES VARIABLES=save.\n",
+            "save",
+        ),
+        (
+            "TITLE 'Host survey, wave 2'.\nDESCRIPTIVES VARIABLES=age.\n",
+            "age",
+        ),
+        (
+            "FILE LABEL 'Import check'.\nDESCRIPTIVES VARIABLES=age.\n",
+            "age",
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_hosted(&dir, syntax, &data);
+        assert!(ok, "{syntax:?} must run in hosted mode; stderr: {stderr}");
+        assert!(stdout.contains(expect), "{syntax:?}: stdout: {stdout}");
+    }
+}
+
+#[test]
+fn file_and_shell_commands_are_refused_by_name() {
+    let dir = Scratch::new("verbs");
+    let data = dataset_copy(&dir);
+    for (syntax, verb) in [
+        ("GET FILE='other.sav'.\n", "GET"),
+        ("get file='other.sav'.\n", "GET"),
+        ("  GET DATA /TYPE=TXT /FILE='x.csv'.\n", "GET"),
+        ("* a comment.\nIMPORT FILE='x.por'.\n", "IMPORT"),
+        (
+            "DESCRIPTIVES VARIABLES=age. SAVE OUTFILE='x.sav'.\n",
+            "SAVE",
+        ),
+        ("XSAVE OUTFILE='x.sav'.\nEXECUTE.\n", "XSAVE"),
+        ("EXPORT OUTFILE='x.por'.\n", "EXPORT"),
+        ("FILE HANDLE h /NAME='x.sav'.\n", "FILE HANDLE"),
+        ("SYSFILE INFO 'x.sav'.\n", "SYSFILE INFO"),
+        ("ERASE FILE='x.sav'.\n", "ERASE"),
+        ("HOST COMMAND=['id'].\n", "HOST"),
+    ] {
+        let (ok, _, stderr) = run_hosted(&dir, syntax, &data);
+        assert!(!ok, "{syntax:?} must fail in hosted mode");
+        assert!(
+            stderr.contains(&format!("{verb} is not available")),
+            "{syntax:?}: stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn commands_built_at_run_time_still_cannot_reach_files_or_a_shell() {
+    // The verb check reads the script as written. A macro or DO REPEAT that
+    // produces GET or HOST must still be refused by the engine itself.
+    let dir = Scratch::new("macro");
+    let data = dataset_copy(&dir);
+    let other = dir.path("other.sav");
+    std::fs::copy(DEMO, &other).unwrap();
+    let other = other.display().to_string();
+    for syntax in [
+        format!("DEFINE !load () GET FILE='{other}' !ENDDEFINE.\n!load.\nLIST.\n"),
+        "DEFINE !sh () HOST COMMAND=['id'] !ENDDEFINE.\n!sh.\n".to_string(),
+        format!("DO REPEAT v = 'x'.\nGET FILE='{other}'.\nEND REPEAT.\n"),
+    ] {
+        let (ok, stdout, stderr) = run_hosted(&dir, &syntax, &data);
+        assert!(
+            !ok,
+            "{syntax:?} must fail in hosted mode; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn shell_and_include_stay_blocked() {
     let dir = Scratch::new("host");
     let data = dataset_copy(&dir);

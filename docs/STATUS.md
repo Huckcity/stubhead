@@ -8,6 +8,12 @@ live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pag
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
 
+## Unreleased (on `main`, live on the hosted workbench; not yet tagged)
+
+* **Hosted runs refuse commands by verb only.** `stubhead run --data` used to refuse any script with FILE, GET, SAVE, HOST, IMPORT, EXPORT or INSERT *anywhere* in it, so `SPLIT FILE`, a label like 'file a claim', a variable called `save` or a `TITLE` mentioning "host" never ran on stubhead.com. The CLI now reads the script with the engine's tokenizer and refuses only a command whose verb is a file or shell command. The server's own copy of the word list is gone. The engine still refuses HOST/INCLUDE/INSERT in every build, and the FileAccess policy still refuses every file except the dataset (tests cover commands built by DEFINE macros and DO REPEAT).
+* **SPLIT FILE output names each group.** With `SPLIT FILE BY` (LAYERED, the default), procedures whose tables can't be layered (DESCRIPTIVES, CROSSTABS, MEANS, T-TEST, CORRELATIONS, REGRESSION and more) printed one table per group with nothing to say which group it was for. Each group now follows a Split Values table, as SEPARATE does. This parts from PSPP in one Autotest check, `MEANS split`, where PSPP itself prints unlabelled groups; PSPP is 258/373 on this build for that reason only.
+* **VALUE LABELS replaces, ADD VALUE LABELS relabels.** Both used to append, and lookups took the first match, so relabelling a category (including one from the `.sav`) silently did nothing.
+
 ## v0.5.0 (10 Dec 2026)
 
 * **One file-access policy** (`Session::file_access`, `crates/syntax/src/fsio.rs`): every syntax file read and write goes through one module, enforced by a test. Hosted `--data` runs can touch only the uploaded dataset. Before this, `MSAVE`, `MCONVERT`, `SYSFILE INFO`, `APPLY DICTIONARY`, `MATCH FILES /TABLE`, `FACTOR /MATRIX=IN` and `MGET` slipped past the verb lists.

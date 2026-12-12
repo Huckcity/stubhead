@@ -249,27 +249,39 @@ fn syntax_file_access(gated: bool, licence: Option<Result<Licence, LicenceError>
     }
 }
 
+/// The command that a hosted (`--data`) run refuses up front, with a message
+/// that names it.
+///
+/// Only a command's own verb counts, as the engine splits the script, so
+/// `SPLIT FILE`, `FILE LABEL`, a label reading 'file a claim' or a variable
+/// called `save` are ordinary syntax. This is wording, not the boundary: the
+/// engine refuses HOST and INCLUDE/INSERT in every build, and the FileAccess
+/// policy refuses every file except the dataset, including commands that a
+/// macro or DO REPEAT builds at run time.
 fn forbidden_verb(source: &str) -> Option<&'static str> {
-    let upper = source.to_ascii_uppercase();
-    for word in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@') {
-        match word {
-            "HOST" => return Some("HOST"),
-            "INCLUDE" => return Some("INCLUDE"),
-            "INSERT" => return Some("INSERT"),
-            "FILE" => return Some("FILE"),
-            "HANDLE" => return Some("FILE HANDLE"),
-            "GET" => return Some("GET"),
-            "IMPORT" => return Some("IMPORT"),
-            "SAVE" => return Some("SAVE"),
-            "XSAVE" => return Some("XSAVE"),
-            "EXPORT" => return Some("EXPORT"),
-            "XEXPORT" => return Some("XEXPORT"),
-            "MSAVE" => return Some("MSAVE"),
-            "SYSFILE" => return Some("SYSFILE INFO"),
-            _ => {}
-        }
-    }
-    None
+    // A script that does not lex fails in the engine with the lexer's message.
+    let lexed = stubhead_syntax::tokenizer::lex(source).ok()?;
+    stubhead_syntax::split_commands(lexed.tokens)
+        .iter()
+        .find_map(|cmd| {
+            let next_is = |word: &str| cmd.tokens.first().is_some_and(|t| t.is_word(word));
+            match cmd.name.as_str() {
+                "HOST" => Some("HOST"),
+                "INCLUDE" => Some("INCLUDE"),
+                "INSERT" => Some("INSERT"),
+                "FILE" if next_is("HANDLE") => Some("FILE HANDLE"),
+                "GET" => Some("GET"),
+                "IMPORT" => Some("IMPORT"),
+                "SAVE" => Some("SAVE"),
+                "XSAVE" => Some("XSAVE"),
+                "EXPORT" => Some("EXPORT"),
+                "XEXPORT" => Some("XEXPORT"),
+                "MSAVE" => Some("MSAVE"),
+                "SYSFILE" => Some("SYSFILE INFO"),
+                "ERASE" => Some("ERASE"),
+                _ => None,
+            }
+        })
 }
 
 fn spv_dump(path: &str) -> anyhow::Result<()> {

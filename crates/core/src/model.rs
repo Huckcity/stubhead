@@ -100,6 +100,19 @@ impl ValueLabelSet {
             _ => None,
         })
     }
+    /// Label `value`, replacing its old label if it has one. Lookups take the
+    /// first match, so pushing a second entry for a value would be ignored.
+    pub fn set(&mut self, value: Value, label: String) {
+        let existing = self.labels.iter_mut().find(|(v, _)| match (v, &value) {
+            (Value::Num(a), Value::Num(b)) => (*a - *b).abs() < 1e-12,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            _ => false,
+        });
+        match existing {
+            Some((_, old)) => *old = label,
+            None => self.labels.push((value, label)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

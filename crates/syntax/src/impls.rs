@@ -6780,8 +6780,16 @@ fn merge_layered_output(
         return vec![OutputItem::Table(table)];
     }
 
+    // Tables that can't be layered into one print group by group, each after a
+    // Split Values table as SEPARATE does; without it nothing says which group
+    // a table belongs to.
     let mut out = Vec::new();
-    for (_, items) in per_run {
+    for (keys, items) in per_run {
+        let mut split_table = Table::new("Split Values", vec!["Variable".into(), "Value".into()]);
+        for (name, key) in split_names.iter().zip(keys.iter()) {
+            split_table.push_row(vec![Cell::Text(name.clone()), Cell::Text(key.clone())]);
+        }
+        out.push(OutputItem::Table(split_table));
         out.extend(items);
     }
     out

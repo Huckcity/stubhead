@@ -64,3 +64,14 @@ test("no public page loads third-party analytics", () => {
     expect(html).not.toContain("googletagmanager");
   }
 });
+
+test("every public page footer links the partner programme (plain link, no script)", () => {
+  const publicDir = join(import.meta.dir, "public");
+  for (const name of readdirSync(publicDir).filter((f) => f.endsWith(".html"))) {
+    const html = readFileSync(join(publicDir, name), "utf8");
+    const footer = html.match(/<footer[\s\S]*?<\/footer>/)?.[0];
+    if (!footer) continue;
+    expect(footer).toContain('<a class="text-link" href="https://partners.algd.store/?p=stubhead">Partners</a>');
+    expect(html).not.toContain('src="https://partners.algd.store');
+  }
+});

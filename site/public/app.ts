@@ -78,6 +78,25 @@ const SAMPLES = {
   ctables: "CTABLES /TABLE region [C] BY satisfaction [C][COUNT F40.0, ROWPCT.COUNT PCT40.1].",
   oneway: "ONEWAY income BY region /STATISTICS DESCRIPTIVES.",
   graph: "GRAPH /BAR(SIMPLE)=COUNT BY region.",
+  recode: [
+    "RECODE age (LOWEST THRU 34=1) (35 THRU 54=2) (55 THRU HIGHEST=3) INTO ageband.",
+    "VARIABLE LABELS ageband 'Age band'.",
+    "VALUE LABELS ageband 1 '18-34' 2 '35-54' 3 '55+'.",
+    "CTABLES /TABLE ageband [C] BY satisfaction [C][COUNT F40.0, ROWPCT.COUNT PCT40.1].",
+  ].join("\n"),
+  inline: [
+    "DATA LIST LIST /group score.",
+    "BEGIN DATA",
+    "1 12",
+    "1 15",
+    "1 11",
+    "2 18",
+    "2 20",
+    "2 17",
+    "END DATA.",
+    "VALUE LABELS group 1 'Control' 2 'Treatment'.",
+    "T-TEST GROUPS=group(1 2) /VARIABLES=score.",
+  ].join("\n"),
 };
 
 const SAFE_HTML_TAGS = new Set([
@@ -969,6 +988,18 @@ for (const button of document.querySelectorAll("[data-sample]")) {
   });
 }
 
+// /?try=<preset>#workbench (linked from the guide pages): load the demo file and put
+// the preset in the editor. Only known preset names are accepted, and nothing runs
+// until the visitor presses Run.
+async function applyTryPreset() {
+  const name = new URLSearchParams(window.location.search).get("try");
+  if (!name || !Object.prototype.hasOwnProperty.call(SAMPLES, name)) return;
+  await loadDemo();
+  syntaxInput.value = SAMPLES[name];
+  updateRunAvailability();
+  byId("workbench")?.scrollIntoView({ block: "start" });
+}
+
 runButton.addEventListener("click", runSyntax);
 syntaxInput.addEventListener("input", updateRunAvailability);
 syntaxInput.addEventListener("keydown", (event) => {
@@ -990,3 +1021,4 @@ downloadSpvButton.addEventListener("click", () => downloadBinaryExport("spv", do
 downloadPdfButton.addEventListener("click", () => downloadBinaryExport("pdf", downloadPdfButton));
 
 void refreshAccount();
+void applyTryPreset();

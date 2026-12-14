@@ -56,6 +56,40 @@ test("every public page footer links to open-sav-file", () => {
   }
 });
 
+test("run-spss-syntax-online page is served with its own canonical and FAQ", async () => {
+  for (const path of ["/run-spss-syntax-online", "/run-spss-syntax-online/"]) {
+    const res = await fetch(`${base}${path}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    expect(html).toContain('<link rel="canonical" href="https://stubhead.com/run-spss-syntax-online">');
+    expect(html).toContain('"@type": "FAQPage"');
+    expect(html).toContain('<h1 id="run-title">Run SPSS syntax online</h1>');
+  }
+  const xml = await (await fetch(`${base}/sitemap.xml`)).text();
+  expect(xml).toContain("<loc>https://stubhead.com/run-spss-syntax-online</loc>");
+});
+
+test("every public page footer links to run-spss-syntax-online", () => {
+  const publicDir = join(import.meta.dir, "public");
+  for (const name of ["index.html", "compare.html", "migrate.html", "download.html", "support.html", "open-sav-file.html", "run-spss-syntax-online.html"]) {
+    expect(readFileSync(join(publicDir, name), "utf8")).toContain('href="/run-spss-syntax-online"');
+  }
+});
+
+test("try-links on the syntax page name presets the workbench knows", () => {
+  const publicDir = join(import.meta.dir, "public");
+  const app = readFileSync(join(publicDir, "app.ts"), "utf8");
+  const samples = app.match(/const SAMPLES = \{([\s\S]*?)\n\};/)?.[1] ?? "";
+  const known = new Set([...samples.matchAll(/^  ([a-z]+):/gm)].map((m) => m[1]));
+  const html = readFileSync(join(publicDir, "run-spss-syntax-online.html"), "utf8");
+  const tries = [...html.matchAll(/href="\/\?try=([a-z]+)#workbench"/g)].map((m) => m[1]);
+  expect(tries.length).toBeGreaterThan(0);
+  for (const name of tries) expect(known.has(name)).toBe(true);
+  const index = readFileSync(join(publicDir, "index.html"), "utf8");
+  for (const name of ["inline", "recode"]) expect(index).toContain(`data-sample="${name}"`);
+});
+
 test("no public page loads third-party analytics", () => {
   const publicDir = join(import.meta.dir, "public");
   for (const name of readdirSync(publicDir).filter((f) => f.endsWith(".html"))) {

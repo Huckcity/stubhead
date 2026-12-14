@@ -268,6 +268,8 @@ h2 { margin: 0; font: 400 25px/1 var(--serif); letter-spacing: -.5px; }
 .nav-link.is-current { color: var(--ink); border-color: var(--accent); }
 .doc-main { padding-bottom: 24px; }
 .doc-hero .hero-deck code { font: 13px var(--mono); color: var(--ink); background: var(--inset); padding: 1px 4px; }
+.doc-hero .hero-copy { flex: 1 1 auto; min-width: 0; }
+.doc-hero .hero-deck { max-width: none; }
 .doc-section { margin-top: 34px; }
 .doc-section-head { margin-bottom: 14px; }
 .doc-section-head .eyebrow { margin-bottom: 6px; }

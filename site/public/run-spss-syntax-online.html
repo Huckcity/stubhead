@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f2e9">
+    <meta name="description" content="Run SPSS syntax online in your browser. Paste a .sps script and run FREQUENCIES, CROSSTABS, T-TEST, REGRESSION or CTABLES on a demo survey file or inline DATA LIST data. Free, no SPSS licence, no install.">
+    <title>Run SPSS Syntax Online — Free Browser Workbench — Stubhead</title>
+    <link rel="canonical" href="https://stubhead.com/run-spss-syntax-online">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Stubhead">
+    <meta property="og:title" content="Run SPSS Syntax Online — Free Browser Workbench">
+    <meta property="og:description" content="Paste SPSS syntax into the browser and get formatted tables back: T-TEST, CROSSTABS, REGRESSION, CTABLES and more, on a demo survey file or your own inline data.">
+    <meta property="og:url" content="https://stubhead.com/run-spss-syntax-online">
+    <meta property="og:image" content="https://stubhead.com/og.png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Stubhead: SPSS syntax, .sav files and CTABLES without an SPSS licence">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Run SPSS Syntax Online — Free Browser Workbench">
+    <meta name="twitter:description" content="Paste SPSS syntax into the browser and get formatted tables back: T-TEST, CROSSTABS, REGRESSION, CTABLES and more, on a demo survey file or your own inline data.">
+    <meta name="twitter:image" content="https://stubhead.com/og.png">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+    <script defer src="/err.js"></script>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Can I run SPSS syntax online for free?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. The Stubhead workbench at stubhead.com runs SPSS syntax in the browser against a 500-case demo survey file, or against data you type into the script with DATA LIST and BEGIN DATA. Runs and the .xlsx, .spv and PDF exports are free on the demo with no account. Running syntax on your own uploaded .sav file needs a Pro licence at £390 per seat per year." }
+        },
+        {
+          "@type": "Question",
+          "name": "Which SPSS commands run in the browser?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Data preparation (COMPUTE, RECODE, IF, DO IF, DO REPEAT, SELECT IF, FILTER, TEMPORARY, AGGREGATE, COUNT, SPLIT FILE, WEIGHT, VARIABLE LABELS, VALUE LABELS, MISSING VALUES, DEFINE macros) and procedures including FREQUENCIES, DESCRIPTIVES, CROSSTABS, MEANS, T-TEST, ONEWAY, CORRELATIONS, REGRESSION, CTABLES with MRSETS, and GRAPH." }
+        },
+        {
+          "@type": "Question",
+          "name": "Why does GET FILE not work in the online workbench?",
+          "acceptedAnswer": { "@type": "Answer", "text": "The workbench attaches the dataset for you, so delete GET FILE lines before you run. Commands that open or write files (GET, SAVE, IMPORT, EXPORT) and HOST, INCLUDE and INSERT are refused in the browser. The desktop app and the command-line tool run GET FILE and SAVE OUTFILE on your own disk." }
+        },
+        {
+          "@type": "Question",
+          "name": "Are the results the same as SPSS?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Stubhead's statistics are checked cell by cell against SciPy, statsmodels and lifelines: 1,885 of 1,885 cells matched on the v0.5.0 release, and 44 of 44 CTABLES and MRSETS banner checks passed. On the GNU PSPP test suite it passes 259 of 373 tests, so test unusual legacy scripts before you rely on them." }
+        }
+      ]
+    }
+    </script>
+  </head>
+  <body class="doc-page">
+    <div class="page-shell">
+      <header class="masthead">
+        <a class="brand" href="/" aria-label="Stubhead home">
+          <span class="brand-stamp" aria-hidden="true">S<span>/</span></span>
+          <span class="brand-name">stubhead</span>
+        </a>
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a class="nav-link" href="/">Workbench</a>
+          <a class="nav-link" href="/compare">Compare</a>
+          <a class="nav-link" href="/migrate">Migrate</a>
+          <a class="nav-link" href="/download">Download</a>
+          <a class="nav-link" href="/support">Support</a>
+          <a class="nav-link" href="/#pricing">Plans</a>
+        </nav>
+        <div class="plan-strip">
+          <a class="button button-small button-primary" href="/?try=inline#workbench">Run an example</a>
+        </div>
+      </header>
+
+      <main class="doc-main">
+        <section class="hero doc-hero" aria-labelledby="run-title">
+          <div class="hero-copy">
+            <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span> SYNTAX GUIDE / .SPS</p>
+            <h1 id="run-title">Run SPSS syntax online</h1>
+            <p class="hero-deck">Paste a <code>.sps</code> script into the Stubhead workbench and press Run. It runs on a 500-case demo survey file, or on data you type into the script with <code>DATA LIST</code>, and the tables come back formatted, ready to export to <code>.xlsx</code>, <code>.spv</code> or PDF. No SPSS licence, no install and no account.</p>
+            <div class="doc-cta-row">
+              <a class="button button-primary" href="/?try=inline#workbench">Run the T-TEST example</a>
+              <a class="button button-secondary" href="/?try=recode#workbench">Run the CTABLES example</a>
+            </div>
+          </div>
+          <div class="hero-index" aria-label="Document reference">
+            <span>FIELD NOTE</span>
+            <strong>006</strong>
+            <span>DEMO RUNS · FREE</span>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="examples-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">01 / TWO WORKED EXAMPLES</p>
+            <h2 id="examples-heading">Real syntax, and the tables stubhead.com returned</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card">
+              <p class="eyebrow">EXAMPLE A / YOUR OWN NUMBERS, NO FILE</p>
+              <h3>An independent-samples t-test on typed-in data</h3>
+              <p>Three control and three treatment scores, entered with <code>DATA LIST</code> and <code>BEGIN DATA</code>. Inline data replaces the demo file for that run, so this is how you test a small dataset of your own for free.</p>
+<pre class="code-block"><code>DATA LIST LIST /group score.
+BEGIN DATA
+1 12
+1 15
+1 11
+2 18
+2 20
+2 17
+END DATA.
+VALUE LABELS group 1 'Control' 2 'Treatment'.
+T-TEST GROUPS=group(1 2) /VARIABLES=score.</code></pre>
+              <p class="eyebrow">OUTPUT / GROUP STATISTICS</p>
+              <div class="table-scroll preview-sample">
+                <table class="data-table scoreboard-table">
+                  <thead>
+                    <tr><th scope="col">Group</th><th scope="col" class="num">N</th><th scope="col" class="num">Mean</th><th scope="col" class="num">Std. Deviation</th><th scope="col" class="num">S.E. Mean</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>Control</td><td class="num">3</td><td class="num">12.67</td><td class="num">2.08</td><td class="num">1.20</td></tr>
+                    <tr><td>Treatment</td><td class="num">3</td><td class="num">18.33</td><td class="num">1.53</td><td class="num">.88</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="eyebrow">OUTPUT / INDEPENDENT SAMPLES TEST</p>
+              <div class="table-scroll preview-sample">
+                <table class="data-table scoreboard-table">
+                  <thead>
+                    <tr><th scope="col">Variances</th><th scope="col" class="num">Levene F</th><th scope="col" class="num">Sig.</th><th scope="col" class="num">t</th><th scope="col" class="num">df</th><th scope="col" class="num">Sig. (2-tailed)</th><th scope="col" class="num">Mean Diff.</th><th scope="col" class="num">95% CI</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>Equal assumed</td><td class="num">.50</td><td class="num">.519</td><td class="num">-3.80</td><td class="num">4</td><td class="num">.019</td><td class="num">-5.67</td><td class="num">-9.81 to -1.53</td></tr>
+                    <tr><td>Not assumed</td><td class="num"></td><td class="num"></td><td class="num">-3.80</td><td class="num">3.670</td><td class="num">.022</td><td class="num">-5.67</td><td class="num">-9.96 to -1.38</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="doc-note">Checked against SciPy: <code>ttest_ind</code> gives t = −3.801, p = .0191 (df 4) and the Welch test p = .0223 (df 3.670); <code>levene(center='mean')</code> gives F = .500, p = .519.</p>
+              <div class="doc-cta-row">
+                <a class="button button-primary" href="/?try=inline#workbench">Open this in the workbench</a>
+              </div>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">EXAMPLE B / THE DEMO SURVEY FILE</p>
+              <h3>Recode age into bands, label it, and run a banner table</h3>
+              <p>The demo file is a 500-case customer survey with region, age, income, satisfaction and a weight. This script builds an age band with <code>RECODE … INTO</code>, labels it, and cross-tabulates it against satisfaction with <code>CTABLES</code>, counts and row percentages.</p>
+<pre class="code-block"><code>RECODE age (LOWEST THRU 34=1) (35 THRU 54=2)
+  (55 THRU HIGHEST=3) INTO ageband.
+VARIABLE LABELS ageband 'Age band'.
+VALUE LABELS ageband 1 '18-34' 2 '35-54' 3 '55+'.
+CTABLES /TABLE ageband [C] BY satisfaction [C]
+  [COUNT F40.0, ROWPCT.COUNT PCT40.1].</code></pre>
+              <p class="eyebrow">OUTPUT / CUSTOM TABLES · OVERALL SERVICE SATISFACTION</p>
+              <div class="table-scroll preview-sample">
+                <table class="data-table scoreboard-table">
+                  <thead>
+                    <tr><th scope="col">Age band</th><th scope="col"></th><th scope="col" class="num">Very dissatisfied</th><th scope="col" class="num">Dissatisfied</th><th scope="col" class="num">Neither</th><th scope="col" class="num">Satisfied</th><th scope="col" class="num">Very satisfied</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>18-34</td><td>Count</td><td class="num">6</td><td class="num">25</td><td class="num">53</td><td class="num">47</td><td class="num">29</td></tr>
+                    <tr><td></td><td>Row %</td><td class="num">3.8%</td><td class="num">15.6%</td><td class="num">33.1%</td><td class="num">29.4%</td><td class="num">18.1%</td></tr>
+                    <tr><td>35-54</td><td>Count</td><td class="num">5</td><td class="num">38</td><td class="num">80</td><td class="num">75</td><td class="num">51</td></tr>
+                    <tr><td></td><td>Row %</td><td class="num">2.0%</td><td class="num">15.3%</td><td class="num">32.1%</td><td class="num">30.1%</td><td class="num">20.5%</td></tr>
+                    <tr><td>55+</td><td>Count</td><td class="num">2</td><td class="num">5</td><td class="num">31</td><td class="num">31</td><td class="num">22</td></tr>
+                    <tr><td></td><td>Row %</td><td class="num">2.2%</td><td class="num">5.5%</td><td class="num">34.1%</td><td class="num">34.1%</td><td class="num">24.2%</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="doc-note">Checked against the same file read with <code>pyreadstat</code> and a pandas crosstab: every count and row percentage matches.</p>
+              <div class="doc-cta-row">
+                <a class="button button-primary" href="/?try=recode#workbench">Open this in the workbench</a>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="runs-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">02 / WHAT RUNS IN THE BROWSER</p>
+            <h2 id="runs-heading">The commands a survey script is made of</h2>
+          </div>
+          <div class="three-col-grid">
+            <article class="doc-card">
+              <p class="eyebrow">DATA PREPARATION</p>
+              <h3>Build the variables you report on</h3>
+              <p><code>COMPUTE</code>, <code>RECODE</code> (into the same or a new variable), <code>IF</code>, <code>DO IF</code>, <code>DO REPEAT</code>, <code>COUNT</code>, <code>AGGREGATE</code> with <code>MODE=ADDVARIABLES</code>, <code>SELECT IF</code>, <code>FILTER</code>, <code>TEMPORARY</code>, <code>SORT CASES</code>, <code>SPLIT FILE</code> and <code>WEIGHT</code>. <code>DEFINE</code> macros expand as in SPSS.</p>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">LABELS AND METADATA</p>
+              <h3>Keep the dictionary honest</h3>
+              <p><code>VARIABLE LABELS</code>, <code>VALUE LABELS</code> and <code>ADD VALUE LABELS</code>, <code>MISSING VALUES</code>, <code>FORMATS</code>, <code>MRSETS</code> for multiple-response questions, <code>TITLE</code> and <code>FILE LABEL</code>. Labels from the <code>.sav</code> carry through to every table.</p>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">PROCEDURES</p>
+              <h3>The tables and tests you deliver</h3>
+              <p><code>FREQUENCIES</code>, <code>DESCRIPTIVES</code>, <code>CROSSTABS</code>, <code>MEANS</code>, <code>T-TEST</code>, <code>ONEWAY</code>, <code>CORRELATIONS</code>, <code>REGRESSION</code>, <code>CTABLES</code> with <code>COMPARETEST</code>, and <code>GRAPH</code> charts. The full list of judged procedures is on the <a href="/compare">comparison page</a>.</p>
+            </article>
+          </div>
+          <div class="doc-callout">
+            <p><strong>Delete the <code>GET FILE</code> line.</strong> The workbench attaches the dataset for you. Commands that open or write files (<code>GET</code>, <code>SAVE</code>, <code>IMPORT</code>, <code>EXPORT</code>) are refused in the browser, and so are <code>HOST</code>, <code>INCLUDE</code> and <code>INSERT</code>. The <a href="/download">desktop app and CLI</a> run <code>GET FILE</code> and <code>SAVE OUTFILE</code> on your own disk.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="free-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">03 / FREE AND PRO</p>
+            <h2 id="free-heading">What you can run without paying</h2>
+          </div>
+          <div class="doc-card table-card">
+            <div class="table-scroll">
+              <table class="data-table compare-table options-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Data</th>
+                    <th scope="col">Run syntax</th>
+                    <th scope="col">Export .xlsx / .spv / PDF</th>
+                    <th scope="col">Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" class="col-stubhead">500-case demo survey</th>
+                    <td class="col-stubhead">Yes</td>
+                    <td class="col-stubhead">Yes</td>
+                    <td class="col-stubhead">Free, no account</td>
+                  </tr>
+                  <tr>
+                    <th scope="row" class="col-stubhead">Inline <code>DATA LIST</code> data</th>
+                    <td class="col-stubhead">Yes</td>
+                    <td class="col-stubhead">Yes</td>
+                    <td class="col-stubhead">Free, no account</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Your own <code>.sav</code> / <code>.zsav</code></th>
+                    <td>Pro</td>
+                    <td>Pro</td>
+                    <td>Dictionary and first 200 rows free; syntax with Pro at £390 / seat / year</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Desktop app and CLI, offline</th>
+                    <td>Pro</td>
+                    <td>Pro</td>
+                    <td>The same <code>SBH1</code> key unlocks Linux, macOS and Windows</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="options-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">04 / EVERY WAY TO RUN A .SPS</p>
+            <h2 id="options-heading">Your options without an SPSS licence</h2>
+          </div>
+          <div class="doc-card table-card">
+            <div class="table-scroll">
+              <table class="data-table compare-table options-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Tool</th>
+                    <th scope="col">Cost</th>
+                    <th scope="col">What it takes</th>
+                    <th scope="col">Good for</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row" class="col-stubhead">Stubhead workbench</th>
+                    <td class="col-stubhead">Free on the demo; Pro £390 / yr for your files</td>
+                    <td class="col-stubhead">A browser.</td>
+                    <td class="col-stubhead">Running a script now, on any computer, with formatted tables and <code>CTABLES</code> banners.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">GNU PSPP</th>
+                    <td>Free (GPL)</td>
+                    <td>A desktop install.</td>
+                    <td>Classic procedures in SPSS syntax, on your own disk.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">R or Python</th>
+                    <td>Free</td>
+                    <td>Rewriting the script in another language.</td>
+                    <td>Analysts moving off SPSS syntax for good.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">IBM SPSS Statistics</th>
+                    <td>~£1,160–£2,600+ / seat / yr</td>
+                    <td>A licence and a desktop install.</td>
+                    <td>Teams that need the full IBM module set.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="doc-callout">
+            <p><strong>How we check the results:</strong> on the v0.5.0 release, 1,885 of 1,885 statistics cells matched SciPy, statsmodels and lifelines, and 44 of 44 <code>CTABLES</code>/<code>MRSETS</code> banner checks passed. On the GNU PSPP test suite Stubhead passes 259 of 373 tests (69.4%), so try unusual legacy scripts on the demo before you rely on them. The judges are in the public repository <a href="https://github.com/Huckcity/stubhead" rel="noopener">github.com/Huckcity/stubhead</a> and the full scoreboard is on the <a href="/compare">comparison page</a>.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" aria-labelledby="more-heading">
+          <div class="doc-section-head">
+            <p class="eyebrow">05 / ON YOUR OWN DATA</p>
+            <h2 id="more-heading">Run the same script on your survey file</h2>
+          </div>
+          <div class="two-col-grid">
+            <article class="doc-card card-accent">
+              <p class="eyebrow">PRO / £390 PER SEAT PER YEAR</p>
+              <h3>Your .sav, your syntax, your deliverables</h3>
+              <ul class="doc-list">
+                <li><strong>Upload and run:</strong> any script from this page, or your own, against your <code>.sav</code> or <code>.zsav</code> of up to 100 MB.</li>
+                <li><strong>Deliverables:</strong> formatted <code>.xlsx</code>, SPSS <code>.spv</code>, HTML, CSV or PDF.</li>
+                <li><strong>Offline too:</strong> the desktop app and the CLI run the same syntax on your own disk, including <code>GET FILE</code> and <code>SAVE OUTFILE</code>.</li>
+              </ul>
+              <div class="doc-cta-row">
+                <a class="button button-primary" href="/checkout?tier=pro">Choose Pro · £390 / year</a>
+                <a class="button button-quiet" href="/migrate">Migrating from SPSS</a>
+              </div>
+            </article>
+            <article class="doc-card">
+              <p class="eyebrow">QUESTIONS</p>
+              <h3>Before you paste a script</h3>
+              <dl class="faq-list">
+                <dt>Do I need an account?</dt>
+                <dd>No. Runs and exports on the demo file and on inline <code>DATA LIST</code> data need no account and no key.</dd>
+                <dt>My script starts with GET FILE.</dt>
+                <dd>Delete that line: the workbench attaches the dataset. Keep the rest of the script as it is.</dd>
+                <dt>A command fails.</dt>
+                <dd>The error says which command and why. If it is a command SPSS runs and Stubhead does not, write to <a href="/support">support</a> with the line.</dd>
+                <dt>I only need to read a .sav file.</dt>
+                <dd>That is free: <a href="/open-sav-file">open a .sav file without SPSS</a>.</dd>
+              </dl>
+            </article>
+          </div>
+        </section>
+
+        <footer class="page-footer">
+          <p><strong>Stubhead</strong> keeps the survey file and the syntax on the same page.</p>
+          <div class="footer-plan">
+            <a class="text-link" href="/">Workbench</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/open-sav-file">Open a .sav</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/run-spss-syntax-online">Run syntax online</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/compare">Compare</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/migrate">Migrate</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/download">Download</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/support">Support</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="https://partners.algd.store/?p=stubhead">Partners</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/terms">Terms</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/privacy">Privacy</a>
+            <span class="footer-separator" aria-hidden="true">/</span>
+            <a class="text-link" href="/refunds">Refunds</a>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

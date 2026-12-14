@@ -3325,6 +3325,9 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if ((pathname === "/open-sav-file" || pathname === "/open-sav-file/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("open-sav-file.html");
   }
+  if ((pathname === "/run-spss-syntax-online" || pathname === "/run-spss-syntax-online/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("run-spss-syntax-online.html");
+  }
   if ((pathname === "/compare" || pathname === "/compare/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("compare.html");
   }

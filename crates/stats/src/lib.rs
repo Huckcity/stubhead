@@ -31,6 +31,8 @@ mod roc;
 mod survival;
 mod ttest;
 
+pub use crosstabs::CountRule;
+
 pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
     match command.name.as_str() {
         "DESCRIPTIVES" => {

@@ -16,6 +16,11 @@ use crate::factor_matrix::{chi2_sf, fmt_f};
 use crate::format::format_num;
 use crate::regression_ext::t_two_tail;
 
+/// One weighted cell: (layer, row, column, weight).
+type ZrcWeight = (f64, f64, f64, f64);
+/// A layer value and its weighted (row, column, weight) cells.
+type Layer = (f64, Vec<(f64, f64, f64)>);
+
 #[derive(Default)]
 struct XtabStats {
     chisq: bool,
@@ -157,12 +162,12 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
     let zvar = &ds.dict.vars[zi];
     let dec = rt.default_format.decimals as usize;
 
-    // Collect valid (r, c, z) numeric triples.
-    let mut valid_triples: Vec<(f64, f64, f64)> = Vec::new();
-    let mut missing = 0usize;
+    // Accumulate weighted (z, r, c) cells, then apply `/COUNT`.
+    let count = stubhead_stats::CountRule::from_tokens(toks);
+    let mut missing = 0.0f64;
     let weight_idx = ds.dict.weight;
     let mut all_cols_set: BTreeMap<u64, f64> = BTreeMap::new();
-    let mut layers_map: BTreeMap<u64, (f64, Vec<(f64, f64)>)> = BTreeMap::new();
+    let mut cells_map: BTreeMap<(u64, u64, u64), ZrcWeight> = BTreeMap::new();
 
     for case in 0..ds.n_cases() {
         let w = match weight_idx {
@@ -172,12 +177,15 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
                         && wv > 0.0
                         && !ds.dict.vars[wi].missing.is_missing_num(wv) =>
                 {
-                    wv.round() as usize
+                    count.case_weight(wv)
                 }
                 _ => continue,
             },
-            None => 1,
+            None => 1.0,
         };
+        if w <= 0.0 {
+            continue;
+        }
         let rv = match ds.value(ri, case) {
             Some(Value::Num(v)) if v.is_finite() && !rvar.missing.is_missing_num(v) => Some(v),
             _ => None,
@@ -191,22 +199,43 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
             _ => None,
         };
         if let (Some(r), Some(c), Some(z)) = (rv, cv, zv) {
-            for _ in 0..w {
-                valid_triples.push((r, c, z));
-                all_cols_set.insert(f64_key(c), c);
-                layers_map
-                    .entry(f64_key(z))
-                    .or_insert_with(|| (z, Vec::new()))
-                    .1
-                    .push((r, c));
-            }
+            cells_map
+                .entry((f64_key(z), f64_key(r), f64_key(c)))
+                .or_insert((z, r, c, 0.0))
+                .3 += w;
         } else {
             missing += w;
         }
     }
+    let mut layers_map: BTreeMap<u64, Layer> = BTreeMap::new();
+    for (_, (z, r, c, w)) in cells_map {
+        let w = count.cell(w);
+        if w <= 0.0 {
+            continue;
+        }
+        all_cols_set.insert(f64_key(c), c);
+        layers_map
+            .entry(f64_key(z))
+            .or_insert_with(|| (z, Vec::new()))
+            .1
+            .push((r, c, w));
+    }
+    let valid: f64 = layers_map
+        .values()
+        .flat_map(|(_, cells)| cells.iter().map(|&(_, _, w)| w))
+        .sum();
+    // Counts print with the weight variable's decimals (as PSPP), whole otherwise.
+    let count_dec = weight_idx
+        .map(|wi| ds.dict.vars[wi].print_format.decimals as usize)
+        .unwrap_or(0);
+    let fmt_count = |v: f64| -> String {
+        if count_dec == 0 {
+            format!("{}", v.round() as i64)
+        } else {
+            fmt_f(v, count_dec)
+        }
+    };
 
-    let valid = valid_triples.len();
-    let total = valid + missing;
     let title = format!("{} × {} × {}", rvar.name, cvar.name, zvar.name);
 
     // 1. Summary table
@@ -240,30 +269,31 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
         Cell::Text("N".to_string()),
         Cell::Text("Percent".to_string()),
     ]);
-    let vpct = if total > 0 {
-        100.0 * valid as f64 / total as f64
+    let total = valid + missing;
+    let vpct = if total > 0.0 {
+        100.0 * valid / total
     } else {
         0.0
     };
-    let mpct = if total > 0 {
-        100.0 * missing as f64 / total as f64
+    let mpct = if total > 0.0 {
+        100.0 * missing / total
     } else {
         0.0
     };
     summary.rows.push(vec![
         Cell::Text(title.clone()),
-        Cell::Text(valid.to_string()),
+        Cell::Text(fmt_count(valid)),
         Cell::Text(format!("{}%", fmt_f(vpct, 1))),
-        Cell::Text(missing.to_string()),
+        Cell::Text(fmt_count(missing)),
         Cell::Text(format!("{}%", fmt_f(mpct, 1))),
-        Cell::Text(total.to_string()),
+        Cell::Text(fmt_count(total)),
         Cell::Text("100.0%".to_string()),
     ]);
     rt.session.emit(OutputItem::Table(summary));
 
     let mut all_cols: Vec<f64> = all_cols_set.into_values().collect();
     all_cols.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut layers: Vec<(f64, Vec<(f64, f64)>)> = layers_map.into_values().collect();
+    let mut layers: Vec<Layer> = layers_map.into_values().collect();
     layers.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // 2. Layered Crosstabulation table
@@ -312,7 +342,7 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
         let z_str = format_num(zvar.print_format, *zv).trim().to_string();
         let mut r_set: BTreeMap<u64, f64> = BTreeMap::new();
         let mut c_set: BTreeMap<u64, f64> = BTreeMap::new();
-        for &(r, c) in pairs {
+        for &(r, c, _) in pairs {
             r_set.insert(f64_key(r), r);
             c_set.insert(f64_key(c), c);
         }
@@ -323,11 +353,11 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
 
         // Build full-column display grid (using `all_cols`)
         let nr = r_vals.len();
-        let mut disp_grid = vec![vec![0usize; nc_all]; nr];
-        for &(r, c) in pairs {
+        let mut disp_grid = vec![vec![0.0f64; nc_all]; nr];
+        for &(r, c, w) in pairs {
             let ri_p = r_vals.iter().position(|&v| v == r).unwrap();
             let ci_p = all_cols.iter().position(|&v| v == c).unwrap();
-            disp_grid[ri_p][ci_p] += 1;
+            disp_grid[ri_p][ci_p] += w;
         }
         for (ri_p, &rv) in r_vals.iter().enumerate() {
             let mut row = vec![
@@ -349,11 +379,11 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
                 Cell::Text(format_num(rvar.print_format, rv).trim().to_string()),
                 Cell::Text("Count".to_string()),
             ];
-            let rsum: usize = disp_grid[ri_p].iter().sum();
+            let rsum: f64 = disp_grid[ri_p].iter().sum();
             for &cnt in &disp_grid[ri_p] {
-                row.push(Cell::Text(cnt.to_string()));
+                row.push(Cell::Text(fmt_count(cnt)));
             }
-            row.push(Cell::Text(rsum.to_string()));
+            row.push(Cell::Text(fmt_count(rsum)));
             xt_table.rows.push(row);
         }
         let mut tot_row = vec![
@@ -364,10 +394,11 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
             Cell::Text("Count".to_string()),
         ];
         for ci_p in 0..nc_all {
-            let csum: usize = (0..nr).map(|r| disp_grid[r][ci_p]).sum();
-            tot_row.push(Cell::Text(csum.to_string()));
+            let csum: f64 = (0..nr).map(|r| disp_grid[r][ci_p]).sum();
+            tot_row.push(Cell::Text(fmt_count(csum)));
         }
-        tot_row.push(Cell::Text(pairs.len().to_string()));
+        let layer_total: f64 = pairs.iter().map(|&(_, _, w)| w).sum();
+        tot_row.push(Cell::Text(fmt_count(layer_total)));
         xt_table.rows.push(tot_row);
 
         // Compact populated grid for statistics
@@ -375,12 +406,12 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
         let mut mat = vec![vec![0.0; nc]; nr];
         let mut row_tot = vec![0.0; nr];
         let mut col_tot = vec![0.0; nc];
-        for &(r, c) in pairs {
+        for &(r, c, w) in pairs {
             let ri_p = r_vals.iter().position(|&v| v == r).unwrap();
             let ci_p = c_vals.iter().position(|&v| v == c).unwrap();
-            mat[ri_p][ci_p] += 1.0;
-            row_tot[ri_p] += 1.0;
-            col_tot[ci_p] += 1.0;
+            mat[ri_p][ci_p] += w;
+            row_tot[ri_p] += w;
+            col_tot[ci_p] += w;
         }
         layer_grids.push(LayerGrid {
             z_str,
@@ -389,7 +420,7 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
             mat,
             row_tot,
             col_tot,
-            total: pairs.len() as f64,
+            total: layer_total,
         });
     }
     rt.session.emit(OutputItem::Table(xt_table));
@@ -462,7 +493,7 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
                 Cell::Text("N of Valid Cases".to_string()),
-                Cell::Text(format!("{}", g.total.round() as i64)),
+                Cell::Text(fmt_count(g.total)),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
             ]);
@@ -640,7 +671,7 @@ pub fn try_run_3way(rt: &mut Runtime, cmd: &Command) -> Result<bool> {
                 Cell::Text(String::new()),
                 Cell::Text("N of Valid Cases".to_string()),
                 Cell::Text(String::new()),
-                Cell::Text(format!("{}", g.total.round() as i64)),
+                Cell::Text(fmt_count(g.total)),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),

@@ -83,3 +83,16 @@ fn split_file_off_returns_to_one_table() {
     assert!(!out.contains("Split Values"), "{out}");
     assert!(out.contains("x,6,6.50"), "{out}");
 }
+
+#[test]
+fn split_values_show_value_labels() {
+    // SPSS names a labelled group by its label (region = North), not its code.
+    // Values without a label still print formatted.
+    for mode in ["", "SEPARATE "] {
+        let out = csv(&format!(
+            "VALUE LABELS g 1 'North'.\nSPLIT FILE {mode}BY g.\nDESCRIPTIVES VARIABLES=x."
+        ));
+        let found: Vec<String> = groups(&out).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(found, ["g,North", "g,2.00"], "{mode}: {out}");
+    }
+}

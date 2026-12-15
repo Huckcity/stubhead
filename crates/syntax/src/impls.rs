@@ -1109,7 +1109,7 @@ impl<'a> Runtime<'a> {
         for &idx in splits {
             table.push_row(vec![
                 Cell::Text(data.dict.vars[idx].name.clone()),
-                Cell::Text(format_cell(data, idx, case)),
+                Cell::Text(split_value_text(data, idx, &format_cell(data, idx, case))),
             ]);
         }
         self.session.emit(OutputItem::Table(table));
@@ -4251,7 +4251,10 @@ impl<'a> Runtime<'a> {
             let handled = stubhead_stats::dispatch(self.session, cmd);
             let produced: Vec<OutputItem> = self.session.output.drain(out_before..).collect();
             match handled {
-                Ok(true) => per_run.push((keys, combine_statistics_tables(produced))),
+                Ok(true) => per_run.push((
+                    split_key_labels(&full, &splits, &keys),
+                    combine_statistics_tables(produced),
+                )),
                 Ok(false) => {
                     *self.data_mut() = full;
                     return Ok(false);
@@ -6650,12 +6653,40 @@ fn slice_dataset(data: &Dataset, indices: &[usize]) -> Dataset {
     sub
 }
 
+/// A split group's value as SPSS shows it: the value label when one exists,
+/// the formatted value otherwise. `key` is the formatted value.
+fn split_value_text(data: &Dataset, idx: usize, key: &str) -> String {
+    let var = &data.dict.vars[idx];
+    let Some(set) = &var.value_labels else {
+        return key.to_string();
+    };
+    let key = key.trim();
+    set.labels
+        .iter()
+        .find_map(|(value, label)| {
+            let shown = match value {
+                Value::Num(n) => format_num(var.print_format, *n),
+                Value::Str(s) => s.clone(),
+            };
+            (shown.trim() == key).then(|| label.clone())
+        })
+        .unwrap_or_else(|| key.to_string())
+}
+
+fn split_key_labels(data: &Dataset, splits: &[usize], keys: &[String]) -> Vec<String> {
+    splits
+        .iter()
+        .zip(keys)
+        .map(|(&idx, key)| split_value_text(data, idx, key))
+        .collect()
+}
+
 fn make_split_values_table(data: &Dataset, splits: &[usize], keys: &[String]) -> Table {
     let mut table = Table::new("Split Values", vec!["Variable".into(), "Value".into()]);
     for (&idx, val) in splits.iter().zip(keys.iter()) {
         table.push_row(vec![
             Cell::Text(data.dict.vars[idx].name.clone()),
-            Cell::Text(val.clone()),
+            Cell::Text(split_value_text(data, idx, val)),
         ]);
     }
     table

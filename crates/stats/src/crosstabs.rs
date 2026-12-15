@@ -13,6 +13,87 @@ use crate::data::{
 };
 use crate::dist;
 
+/// How CROSSTABS treats non-integer case weights (`/COUNT`).
+///
+/// Without `/COUNT`, weights are used as they are (ASIS), as in PSPP; the
+/// IBM reference names no default for an omitted subcommand. SPSS's Crosstabs
+/// dialog pastes `/COUNT ROUND CELL`, so syntax pasted from SPSS rounds. A bare
+/// `/COUNT` (or `/COUNT ROUND`/`TRUNCATE`) means CELL, as in PSPP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountRule {
+    /// Round or truncate each case weight before it is counted (`CASE`).
+    pub round_case: bool,
+    /// Round or truncate accumulated cell counts before any statistic (`CELL`).
+    pub round_cell: bool,
+    /// `TRUNCATE` (toward zero) rather than `ROUND` (to the nearest integer).
+    pub truncate: bool,
+}
+
+impl CountRule {
+    /// Reads `/COUNT [ASIS|CASE|CELL] [ROUND|TRUNCATE]` from a command's tokens.
+    pub fn from_tokens(tokens: &[Token]) -> Self {
+        let mut rule = CountRule::default();
+        let mut i = 0;
+        while i < tokens.len() {
+            let is_count = matches!(tokens[i].kind, TokenKind::Punct('/'))
+                && tokens.get(i + 1).is_some_and(|t| t.is_word("COUNT"));
+            if !is_count {
+                i += 1;
+                continue;
+            }
+            rule = CountRule {
+                round_case: false,
+                round_cell: true,
+                truncate: false,
+            };
+            i += 2;
+            while i < tokens.len() && !matches!(tokens[i].kind, TokenKind::Punct('/')) {
+                match tokens[i].word().map(|w| w.to_ascii_uppercase()).as_deref() {
+                    Some("ASIS") => {
+                        rule.round_case = false;
+                        rule.round_cell = false;
+                    }
+                    Some("CASE") => {
+                        rule.round_case = true;
+                        rule.round_cell = false;
+                    }
+                    Some("CELL") => {
+                        rule.round_case = false;
+                        rule.round_cell = true;
+                    }
+                    Some("ROUND") => rule.truncate = false,
+                    Some("TRUNCATE") => rule.truncate = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        rule
+    }
+
+    fn adjust(&self, w: f64) -> f64 {
+        if self.truncate {
+            w.floor()
+        } else {
+            (w + 0.5).floor()
+        }
+    }
+
+    /// The weight a case contributes (rounded under `CASE`).
+    pub fn case_weight(&self, w: f64) -> f64 {
+        if self.round_case { self.adjust(w) } else { w }
+    }
+
+    /// An accumulated cell count as the statistics see it (rounded under `CELL`).
+    pub fn cell(&self, count: f64) -> f64 {
+        if self.round_cell {
+            self.adjust(count)
+        } else {
+            count
+        }
+    }
+}
+
 fn xtab_count_cell(ds: &stubhead_core::Dataset, value: f64) -> Cell {
     if let Some(w_idx) = ds.dict.weight {
         let dec = var_decimals(ds, w_idx);
@@ -210,6 +291,7 @@ struct Options {
     resid: bool,
     sresid: bool,
     asresid: bool,
+    count: CountRule,
 }
 
 fn parse_options(subs: &data::Subcommands) -> Options {
@@ -323,35 +405,56 @@ fn fisher_two_tailed(a: f64, b: f64, c: f64, d: f64) -> f64 {
     total.min(1.0)
 }
 
+/// One-tailed Fisher exact significance, as in _SPSS Statistical Algorithms_
+/// Appendix 5 (PSPP's `calc_fisher`): the table is first oriented so that the
+/// tail summed is the one on the observed side. Summing the lower tail of the
+/// first cell regardless gave .881 for [[3,3],[1,2]], where SPSS and SciPy's
+/// observed-direction test give .595.
 fn fisher_one_tailed(a: f64, b: f64, c: f64, d: f64) -> f64 {
-    let a = a.round() as i64;
-    let b = b.round() as i64;
-    let c = c.round() as i64;
-    let d = d.round() as i64;
+    let (mut a, mut b, mut c, mut d) = (
+        (a + 0.5).floor() as i64,
+        (b + 0.5).floor() as i64,
+        (c + 0.5).floor() as i64,
+        (d + 0.5).floor() as i64,
+    );
     if a < 0 || b < 0 || c < 0 || d < 0 {
         return f64::NAN;
     }
-    let r1 = a + b;
-    let r2 = c + d;
-    let c1 = a + c;
-    let n = r1 + r2;
-    let prob = |k: i64| {
-        if k < 0 || k > r1.min(c1) || (c1 - k) < 0 || (r1 - k) < 0 {
-            return 0.0;
+    if c.min(d) < a.min(b) {
+        std::mem::swap(&mut a, &mut c);
+        std::mem::swap(&mut b, &mut d);
+    }
+    if b.min(d) < a.min(c) {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut c, &mut d);
+    }
+    if b * c < a * d {
+        if b < c {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut c, &mut d);
+        } else {
+            std::mem::swap(&mut a, &mut c);
+            std::mem::swap(&mut b, &mut d);
         }
-        (ln_factorial(r1 as u64)
-            + ln_factorial(r2 as u64)
-            + ln_factorial(c1 as u64)
-            + ln_factorial((n - c1) as u64)
-            - ln_factorial(n as u64)
-            - ln_factorial(k as u64)
-            - ln_factorial((r1 - k) as u64)
-            - ln_factorial((c1 - k) as u64)
-            - ln_factorial((n - c1 - r1 + k) as u64))
+    }
+    let pr = |a: i64, b: i64, c: i64, d: i64| -> f64 {
+        let n = (a + b + c + d) as u64;
+        (ln_factorial((a + b) as u64)
+            + ln_factorial((c + d) as u64)
+            + ln_factorial((a + c) as u64)
+            + ln_factorial((b + d) as u64)
+            - ln_factorial(n)
+            - ln_factorial(a as u64)
+            - ln_factorial(b as u64)
+            - ln_factorial(c as u64)
+            - ln_factorial(d as u64))
         .exp()
     };
-    let lo = 0.max(c1 - r2);
-    (lo..=a).map(prob).sum::<f64>().min(1.0)
+    let mut p = pr(a, b, c, d);
+    for x in 1..=a {
+        p += pr(a - x, b + x, c + x, d - x);
+    }
+    p.min(1.0)
 }
 
 fn mcnemar_exact(b: f64, c: f64) -> (f64, f64, f64, f64) {
@@ -455,7 +558,8 @@ fn build(
     include_missing: bool,
 ) -> Result<Vec<Table>> {
     let subs = parse_subcommands(&command.tokens);
-    let opts = parse_options(&subs);
+    let mut opts = parse_options(&subs);
+    opts.count = CountRule::from_tokens(&command.tokens);
 
     let mut bounds = HashMap::new();
     if let Some(var_toks) = subs.get("VARIABLES").or_else(|| subs.get("VAR")) {
@@ -528,6 +632,45 @@ fn build(
     Ok(out)
 }
 
+/// Rounds (or truncates) every cell under `/COUNT CELL`. A row or column whose
+/// cells all fall to zero is dropped, as PSPP drops zero cells before it
+/// enumerates categories, unless integer mode fixed the axis range.
+fn round_cells(
+    cells: &mut Vec<Vec<f64>>,
+    rows: &mut Axis,
+    cols: &mut Axis,
+    rule: &CountRule,
+    bounds: &HashMap<usize, (i64, i64)>,
+) {
+    for v in cells.iter_mut().flatten() {
+        *v = rule.cell(*v);
+        if *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+    if !bounds.contains_key(&rows.var) {
+        let keep: Vec<bool> = cells.iter().map(|r| r.iter().any(|&v| v != 0.0)).collect();
+        let mut k = keep.iter();
+        cells.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        rows.cats.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        rows.labels.retain(|_| *k.next().unwrap());
+    }
+    if !bounds.contains_key(&cols.var) {
+        let nc = cols.cats.len();
+        let keep: Vec<bool> = (0..nc).map(|j| cells.iter().any(|r| r[j] != 0.0)).collect();
+        for r in cells.iter_mut() {
+            let mut k = keep.iter();
+            r.retain(|_| *k.next().unwrap());
+        }
+        let mut k = keep.iter();
+        cols.cats.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        cols.labels.retain(|_| *k.next().unwrap());
+    }
+}
+
 fn crosstab(
     out: &mut Vec<Table>,
     ds: &stubhead_core::Dataset,
@@ -537,23 +680,22 @@ fn crosstab(
     opts: &Options,
     bounds: &HashMap<usize, (i64, i64)>,
 ) {
-    let total_weight: f64 = (0..ds.n_cases()).map(|c| case_weight(ds, c)).sum();
+    let weight = |c: usize| opts.count.case_weight(case_weight(ds, c));
+    let raw_total: f64 = (0..ds.n_cases()).map(weight).sum();
     let valid_cases: Vec<usize> = (0..ds.n_cases())
         .filter(|&c| {
-            case_weight(ds, c) > 0.0
+            weight(c) > 0.0
                 && case_usable(ds, row_idx, c, include_missing)
                 && case_usable(ds, col_idx, c, include_missing)
                 && case_in_bounds(ds, row_idx, c, bounds)
                 && case_in_bounds(ds, col_idx, c, bounds)
         })
         .collect();
-    let axis_rows = build_axis(ds, row_idx, &valid_cases, include_missing, bounds);
-    let axis_cols = build_axis(ds, col_idx, &valid_cases, include_missing, bounds);
-    let nr = axis_rows.cats.len();
-    let nc = axis_cols.cats.len();
+    let mut axis_rows = build_axis(ds, row_idx, &valid_cases, include_missing, bounds);
+    let mut axis_cols = build_axis(ds, col_idx, &valid_cases, include_missing, bounds);
 
-    let mut cells = vec![vec![0.0f64; nc]; nr];
-    let mut valid_n = 0.0;
+    let mut cells = vec![vec![0.0f64; axis_cols.cats.len()]; axis_rows.cats.len()];
+    let mut raw_valid = 0.0;
     for &case in &valid_cases {
         let (Some(i), Some(j)) = (
             cat_index(&axis_rows, ds, case),
@@ -561,10 +703,25 @@ fn crosstab(
         ) else {
             continue;
         };
-        let w = case_weight(ds, case);
+        let w = weight(case);
         cells[i][j] += w;
-        valid_n += w;
+        raw_valid += w;
     }
+    if opts.count.round_cell {
+        round_cells(
+            &mut cells,
+            &mut axis_rows,
+            &mut axis_cols,
+            &opts.count,
+            bounds,
+        );
+    }
+    let nr = axis_rows.cats.len();
+    let nc = axis_cols.cats.len();
+    let valid_n: f64 = cells.iter().flatten().sum();
+    // Missing cases are not cells, so they keep their weights; the total is
+    // valid + missing, as in PSPP's summary.
+    let total_weight = valid_n + (raw_total - raw_valid);
 
     // Case processing summary.
     let mut summary = Table::new(

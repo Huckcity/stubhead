@@ -140,7 +140,7 @@ fn ordinary_syntax_that_mentions_file_words_runs() {
     for (syntax, expect) in [
         (
             "SORT CASES BY region.\nSPLIT FILE LAYERED BY region.\nDESCRIPTIVES VARIABLES=age.\n",
-            "Split Values\nVariable,Value\nregion,4.00",
+            "Split Values\nVariable,Value\nregion,Scotland & Wales",
         ),
         (
             "VARIABLE LABELS satisfaction 'Satisfaction after you file a claim'.\nFREQUENCIES VARIABLES=satisfaction.\n",

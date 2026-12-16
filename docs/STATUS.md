@@ -27,12 +27,12 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.5.0 run: 2026-12-10)
+## Scoreboard (v0.5.1 run: 2026-12-16)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
-| PSPP conformance | 259/373 scored checks (69.4%, up from 67.6% in v0.4.0, 57.9% in M3, 50.4% in M2 and 25.1% in M1) |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.1 run 16 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| PSPP conformance | 258/373 scored checks (69.2%; v0.5.0 had 259, and the one check lost is `MEANS split`, where Stubhead labels split groups and PSPP doesn't (12 Dec decision); 67.6% in v0.4.0, 57.9% in M3, 50.4% in M2 and 25.1% in M1) |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
 | CTABLES & MRSETS vs numpy/scipy | 44/44 cases (100.0%) |
 | SPV read/write | 62/62 checks (100.0%) |

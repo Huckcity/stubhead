@@ -1,6 +1,6 @@
 # Status
 
-**Milestone:** `v0.5.0` (10 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.5.1` (16 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
@@ -8,8 +8,13 @@ live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pag
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
 
-## Unreleased (on `main`, live on the hosted workbench; not yet tagged)
+## v0.5.1 (16 Dec 2026)
 
+* **`+`/`-` command prefixes run the command.** Batch syntax may start a command with `+` or `-`. `+FREQUENCIES VARIABLES=r.` used to print nothing and exit 0, because the sign was taken as the command name and an empty name was skipped. The sign is now dropped before the name is read, and anything left that is neither data nor a named command (`1 + 2.`) stops with "expecting command name" instead of being skipped. PSPP Autotest is unchanged (258/373, identical case by case).
+* **CROSSTABS `/COUNT`.** ASIS|CASE|CELL with ROUND|TRUNCATE, as SPSS's Crosstabs dialog pastes (`/COUNT ROUND CELL`). Before, the subcommand was ignored, so pasted syntax printed unrounded weighted counts. An omitted `/COUNT` means ASIS (PSPP's documented default and its own Autotest). The 3-way path no longer applies CASE ROUND to every weighted table.
+* **One-tailed Fisher exact test** follows SPSS Algorithms Appendix 5. It used to sum the lower tail of cell a every time, which was wrong in 5 of the 8 one-tailed cells in PSPP's crosstabs tests.
+* **Split Values tables show value labels** (`region, North`, not `1.00`).
+* **Site:** `/run-spss-syntax-online` guide with two worked examples checked against SciPy and pandas; `recode` and `inline` workbench presets, loadable with `/?try=<preset>#workbench`.
 * **Hosted runs refuse commands by verb only.** `stubhead run --data` used to refuse any script with FILE, GET, SAVE, HOST, IMPORT, EXPORT or INSERT *anywhere* in it, so `SPLIT FILE`, a label like 'file a claim', a variable called `save` or a `TITLE` mentioning "host" never ran on stubhead.com. The CLI now reads the script with the engine's tokenizer and refuses only a command whose verb is a file or shell command. The server's own copy of the word list is gone. The engine still refuses HOST/INCLUDE/INSERT in every build, and the FileAccess policy still refuses every file except the dataset (tests cover commands built by DEFINE macros and DO REPEAT).
 * **SPLIT FILE output names each group.** With `SPLIT FILE BY` (LAYERED, the default), procedures whose tables can't be layered (DESCRIPTIVES, CROSSTABS, MEANS, T-TEST, CORRELATIONS, REGRESSION and more) printed one table per group with nothing to say which group it was for. Each group now follows a Split Values table, as SEPARATE does. This parts from PSPP in one Autotest check, `MEANS split`, where PSPP itself prints unlabelled groups; PSPP is 258/373 on this build for that reason only.
 * **VALUE LABELS replaces, ADD VALUE LABELS relabels.** Both used to append, and lookups took the first match, so relabelling a category (including one from the `.sav`) silently did nothing.

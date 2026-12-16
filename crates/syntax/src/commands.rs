@@ -401,6 +401,16 @@ impl<'a> Runtime<'a> {
             }
             match name.as_str() {
                 "" => {
+                    let cmd = &commands[*i];
+                    if !cmd
+                        .tokens
+                        .iter()
+                        .any(|t| matches!(t.kind, TokenKind::Data(_)))
+                    {
+                        // Anything that is neither data nor a named command
+                        // (`1 + 2.`, `+.`) used to be skipped without a word.
+                        return Err(Error::syntax(cmd.line, 1, "expecting command name"));
+                    }
                     for tok in &commands[*i].tokens {
                         if let TokenKind::Data(lines) = &tok.kind
                             && let Some(first) = lines.first()

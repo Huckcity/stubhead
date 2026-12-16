@@ -78,57 +78,55 @@ pub(crate) fn csv_escape_diag(raw: &str) -> String {
 
 /// Split a token stream into commands.  A `BEGIN DATA` block is its own
 /// command with an empty name (the token payload carries the block index).
+///
+/// A command may begin with `+` or `-` (batch syntax marks a new command
+/// that way, and SPSS accepts it everywhere); the sign is not part of the
+/// name, so it is dropped before the name is taken.
 pub fn split_commands(tokens: Vec<Token>) -> Vec<Command> {
     let mut out = Vec::new();
     let mut current: Vec<Token> = Vec::new();
     for token in tokens {
         if matches!(token.kind, TokenKind::End) {
-            if let Some(first) = current.first() {
-                if matches!(first.kind, TokenKind::Data(_)) {
-                    out.push(Command {
-                        name: String::new(),
-                        tokens: current.clone(),
-                        line: first.line,
-                    });
-                } else {
-                    let is_word = first.word().is_some();
-                    out.push(Command {
-                        name: first.word().unwrap_or("").to_ascii_uppercase(),
-                        line: first.line,
-                        tokens: if is_word {
-                            current[1..].to_vec()
-                        } else {
-                            current.clone()
-                        },
-                    });
-                }
+            if let Some(cmd) = command_from(&current) {
+                out.push(cmd);
             }
             current.clear();
         } else {
             current.push(token);
         }
     }
-    if let Some(first) = current.first() {
-        if matches!(first.kind, TokenKind::Data(_)) {
-            out.push(Command {
-                name: String::new(),
-                line: first.line,
-                tokens: current.clone(),
-            });
-        } else {
-            let is_word = first.word().is_some();
-            out.push(Command {
-                name: first.word().unwrap_or("").to_ascii_uppercase(),
-                line: first.line,
-                tokens: if is_word {
-                    current[1..].to_vec()
-                } else {
-                    current.clone()
-                },
-            });
-        }
+    if let Some(cmd) = command_from(&current) {
+        out.push(cmd);
     }
     out
+}
+
+fn command_from(current: &[Token]) -> Option<Command> {
+    let first = current.first()?;
+    if matches!(first.kind, TokenKind::Data(_)) {
+        return Some(Command {
+            name: String::new(),
+            line: first.line,
+            tokens: current.to_vec(),
+        });
+    }
+    let current = match (&first.kind, current.get(1)) {
+        (TokenKind::Punct('+' | '-'), Some(next)) if next.word().is_some() => &current[1..],
+        _ => current,
+    };
+    let first = &current[0];
+    Some(match first.word() {
+        Some(word) => Command {
+            name: word.to_ascii_uppercase(),
+            line: first.line,
+            tokens: current[1..].to_vec(),
+        },
+        None => Command {
+            name: String::new(),
+            line: first.line,
+            tokens: current.to_vec(),
+        },
+    })
 }
 
 /// Where the active dataset's cases come from.

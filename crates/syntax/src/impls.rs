@@ -1906,74 +1906,151 @@ impl<'a> Runtime<'a> {
             }
             self.temporary = None;
         }
-        let mut cur = Cur::new(&cmd.tokens);
+        // Bring the dictionary up to date so the source list resolves against
+        // variables created earlier in the script (STRING, COMPUTE, …).
+        self.flush()?;
+        let toks = &cmd.tokens;
+        let mut cur = Cur::new(toks);
         cur.match_id("VARIABLES");
-        let mut vars: Vec<String> = Vec::new();
-        while let Some(w) = cur.peek_word() {
-            if w.eq_ignore_ascii_case("INTO") {
-                break;
-            }
-            if cur.peek_punct('/') {
-                break;
-            }
-            let word = w.to_string();
-            cur.next();
-            if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
-                for i in a..=b {
-                    vars.push(format!("{prefix}{i}"));
-                }
-            } else {
-                vars.push(word);
-            }
+        cur.match_assign();
+
+        // The source list runs up to INTO (optionally preceded by `/`).
+        let src_start = cur.save();
+        let into_at = toks[src_start..]
+            .iter()
+            .position(|t| matches!(&t.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("INTO")))
+            .map(|i| src_start + i)
+            .ok_or_else(|| Error::semantic("AUTORECODE: expecting INTO".to_string()))?;
+        let mut src_end = into_at;
+        if src_end > src_start && matches!(&toks[src_end - 1].kind, TokenKind::Punct('/')) {
+            src_end -= 1;
         }
-        cur.match_punct('/');
-        cur.match_id("INTO");
+        let mut src_cur = Cur::new(&toks[src_start..src_end]);
+        let src_idx = parse_var_list(self.data(), &mut src_cur, true)?;
+        if !src_cur.at_end() {
+            return Err(Error::semantic(
+                "AUTORECODE: syntax error in the source variable list".to_string(),
+            ));
+        }
+        if src_idx.is_empty() {
+            return Err(Error::semantic(
+                "AUTORECODE: expecting a variable name before INTO".to_string(),
+            ));
+        }
+        let mut vars: Vec<String> = Vec::new();
+        for &i in &src_idx {
+            let name = self.data().dict.vars[i].name.clone();
+            if vars.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: variable {name} appears twice in variable list."
+                )));
+            }
+            if name.starts_with('#') {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: scratch variable {name} not allowed here."
+                )));
+            }
+            vars.push(name);
+        }
+
+        cur.restore(into_at + 1);
+        cur.match_assign();
+        // Targets are new names; `A1 TO A3` names a numbered sequence, as on
+        // DATA LIST.
         let mut targets: Vec<String> = Vec::new();
         while let Some(w) = cur.peek_word() {
-            if cur.peek_punct('/') {
-                break;
-            }
             let word = w.to_string();
             cur.next();
             if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
+                let end = cur.word().ok_or_else(|| {
+                    Error::semantic("AUTORECODE: variable name expected after TO".to_string())
+                })?;
+                let prefix = word.trim_end_matches(|c: char| c.is_ascii_digit());
+                let end_prefix = end.trim_end_matches(|c: char| c.is_ascii_digit());
+                let (Some(a), Some(b)) = (trailing_number(&word), trailing_number(end)) else {
+                    return Err(Error::semantic(format!(
+                        "AUTORECODE: {word} TO {end} needs names ending in numbers."
+                    )));
+                };
+                if !prefix.eq_ignore_ascii_case(end_prefix) || a > b {
+                    return Err(Error::semantic(format!(
+                        "AUTORECODE: {word} TO {end} is not a numbered range."
+                    )));
+                }
+                let width = word.len() - prefix.len();
                 for i in a..=b {
-                    targets.push(format!("{prefix}{i}"));
+                    targets.push(format!("{prefix}{i:0width$}"));
                 }
             } else {
                 targets.push(word);
             }
         }
+        if targets.len() != vars.len() {
+            return Err(Error::semantic(format!(
+                "AUTORECODE: Source variable count ({}) does not match target variable count ({}).",
+                vars.len(),
+                targets.len()
+            )));
+        }
+        for (i, name) in targets.iter().enumerate() {
+            if self.data().dict.by_name(name).is_some()
+                || targets[..i].iter().any(|t| t.eq_ignore_ascii_case(name))
+            {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: Target variable {name} duplicates existing variable {name}."
+                )));
+            }
+        }
+
         let mut descend = false;
         let mut print = false;
         let mut group = false;
         let mut blank_missing = false;
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("DESCEND") {
+        while cur.match_punct('/') {
+            if cur.match_kw("DESCENDING") {
                 descend = true;
-            } else if cur.match_id("PRINT") {
+            } else if cur.match_kw("ASCENDING") {
+                descend = false;
+            } else if cur.match_kw("PRINT") {
                 print = true;
-            } else if cur.match_id("GROUP") {
+            } else if cur.match_kw("GROUP") {
                 group = true;
-            } else if cur.match_id("BLANK") {
+            } else if cur.match_kw("BLANK") {
                 cur.match_assign();
-                if cur.match_id("MISSING") {
+                if cur.match_kw("MISSING") {
                     blank_missing = true;
+                } else if cur.match_kw("VALID") {
+                    blank_missing = false;
+                } else {
+                    return Err(Error::semantic(
+                        "AUTORECODE: /BLANK needs VALID or MISSING".to_string(),
+                    ));
                 }
             } else {
-                cur.next();
+                let found = cur.peek_word().unwrap_or("").to_string();
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: unknown subcommand {found}; expecting DESCENDING, PRINT, GROUP or BLANK"
+                )));
+            }
+        }
+        if !cur.at_end() {
+            return Err(Error::semantic(
+                "AUTORECODE: syntax error expecting end of command".to_string(),
+            ));
+        }
+        if group {
+            let first_str = matches!(
+                self.data().dict.vars[src_idx[0]].var_type,
+                VarType::String(_)
+            );
+            if let Some(&bad) = src_idx.iter().find(|&&i| {
+                matches!(self.data().dict.vars[i].var_type, VarType::String(_)) != first_str
+            }) {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: /GROUP needs all string or all numeric variables; {} differs from {}.",
+                    self.data().dict.vars[bad].name,
+                    self.data().dict.vars[src_idx[0]].name
+                )));
             }
         }
         self.instrs.push(Instr::AutoCode(AutoCodeCmd {

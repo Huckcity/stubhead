@@ -75,6 +75,21 @@ impl<'t> Cur<'t> {
         }
         false
     }
+    /// Matches `keyword` or an abbreviation of it of at least three letters,
+    /// as PSPP's `lex_match_id` and SPSS do (`DESCEND`, `DESC` for
+    /// `DESCENDING`).
+    pub fn match_kw(&mut self, keyword: &str) -> bool {
+        if let Some(Token {
+            kind: TokenKind::Word(w),
+            ..
+        }) = self.peek()
+            && keyword_matches(w, keyword)
+        {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
     pub fn match_punct(&mut self, c: char) -> bool {
         if let Some(Token {
             kind: TokenKind::Punct(p),
@@ -161,6 +176,18 @@ impl<'t> Cur<'t> {
     pub fn rest(&self) -> &'t [Token] {
         &self.tokens[self.pos.min(self.tokens.len())..]
     }
+}
+
+/// True if `word` is `keyword` or an abbreviation of it with at least three
+/// letters, ignoring case.
+pub fn keyword_matches(word: &str, keyword: &str) -> bool {
+    if word.eq_ignore_ascii_case(keyword) {
+        return true;
+    }
+    word.len() >= 3
+        && word.len() < keyword.len()
+        && keyword.is_char_boundary(word.len())
+        && keyword[..word.len()].eq_ignore_ascii_case(word)
 }
 
 /// A variable name or a `A TO B` range in a variable list.

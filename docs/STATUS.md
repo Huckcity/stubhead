@@ -8,6 +8,11 @@ live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pag
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
 
+## Unreleased (main)
+
+* **Subcommand grammar for the ten everyday procedures** (`crates/syntax/src/grammar.rs`: FREQUENCIES, DESCRIPTIVES, CROSSTABS, MEANS, T-TEST, ONEWAY, CORRELATIONS, REGRESSION, EXAMINE, RELIABILITY). These procedures matched subcommands and keywords by exact name, so SPSS's three-letter abbreviations (`/STA=SEM`, `/CRI=CI(.90)`, `/POS=TUK`) and typos (`/STATISITCS=ALL`) ran the defaults silently. An 18 Dec sweep of 91 everyday spellings found 54 such misses. Abbreviations now resolve to the full name before any parser sees them. An unknown subcommand or keyword stops with an error naming the expected words, as in SPSS. A documented feature that isn't implemented yet (for example `/POSTHOC=SNK`, `RELIABILITY /MODEL=PARALLEL`, `MEANS /CELLS=NPCT`, `REGRESSION /REGWGT`, `FREQUENCIES /FORMAT=DFREQ`, `DESCRIPTIVES /SORT`) prints a warning saying it was ignored. Until now those were all dropped silently. PSPP Autotest is unchanged (258/373, identical case by case).
+* **T-TEST confidence level.** `/CRITERIA=CI(.90)` computed a 90% interval but labelled it "95% CI". `CI(90)` and `CIN(90)` printed blank intervals. The header now states the level, and a value above 1 is read as a percentage. The 90% interval matches SciPy.
+
 ## v0.5.1 (16 Dec 2026)
 
 * **`+`/`-` command prefixes run the command.** Batch syntax may start a command with `+` or `-`. `+FREQUENCIES VARIABLES=r.` used to print nothing and exit 0, because the sign was taken as the command name and an empty name was skipped. The sign is now dropped before the name is read, and anything left that is neither data nor a named command (`1 + 2.`) stops with "expecting command name" instead of being skipped. PSPP Autotest is unchanged (258/373, identical case by case).

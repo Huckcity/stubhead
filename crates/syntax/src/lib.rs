@@ -23,6 +23,7 @@ pub mod expr;
 pub mod factor_matrix;
 pub mod format;
 mod fsio;
+pub mod grammar;
 pub mod impls;
 pub mod matrix;
 pub mod matrix_lang;

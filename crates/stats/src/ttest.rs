@@ -25,18 +25,24 @@ fn subset_moments(
     m
 }
 
+/// `/CRITERIA=CI(.90)` as a proportion. `CI(90)` and PSPP's `CIN(90)` are
+/// read as percentages, so neither yields a meaningless interval.
 fn ci_level(subs: &data::Subcommands) -> f64 {
     subs.get("CRITERIA")
-        .and_then(|tokens| {
-            tokens
-                .iter()
-                .find_map(|t| match t.kind {
-                    TokenKind::Number(v) if (0.0..1.0).contains(&v) => Some(v),
-                    _ => None,
-                })
-                .or_else(|| numbers(tokens).into_iter().next())
-        })
+        .and_then(|tokens| numbers(tokens).into_iter().next())
+        .map(|v| if v > 1.0 && v < 100.0 { v / 100.0 } else { v })
+        .filter(|v| *v > 0.0 && *v < 1.0)
         .unwrap_or(0.95)
+}
+
+/// The confidence level for a column header: `95%`, `90%`, `99.9%`.
+fn ci_pct(alpha: f64) -> String {
+    let pct = ((1.0 - alpha) * 1000.0).round() / 10.0;
+    if pct.fract() == 0.0 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct}%")
+    }
 }
 
 pub fn run(session: &mut Session, command: &Command) -> Result<()> {
@@ -110,7 +116,7 @@ fn one_sample(
             "df".into(),
             "Sig. (2-tailed)".into(),
             "Mean Difference".into(),
-            "95% Confidence Interval of the Difference".into(),
+            format!("{} Confidence Interval of the Difference", ci_pct(alpha)),
             "".into(),
         ],
     );
@@ -263,8 +269,8 @@ fn independent(
             "Sig. (2-tailed)".into(),
             "Mean Difference".into(),
             "Std. Error Difference".into(),
-            "95% CI Lower".into(),
-            "95% CI Upper".into(),
+            format!("{} CI Lower", ci_pct(alpha)),
+            format!("{} CI Upper", ci_pct(alpha)),
         ],
     );
 
@@ -496,8 +502,8 @@ fn paired(
             "Mean".into(),
             "Std. Deviation".into(),
             "S.E. Mean".into(),
-            "95% CI Lower".into(),
-            "95% CI Upper".into(),
+            format!("{} CI Lower", ci_pct(alpha)),
+            format!("{} CI Upper", ci_pct(alpha)),
             "t".into(),
             "df".into(),
             "Sig. (2-tailed)".into(),

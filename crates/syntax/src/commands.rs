@@ -1041,6 +1041,17 @@ impl<'a> Runtime<'a> {
         } else {
             cmd
         };
+        let grammar_cmd;
+        let cmd = match crate::grammar::canonicalize(cmd)? {
+            Some((canon, warnings)) => {
+                for w in &warnings {
+                    self.emit_diag(cmd.line, "warning", w);
+                }
+                grammar_cmd = canon;
+                &grammar_cmd
+            }
+            None => cmd,
+        };
         let name = cmd.name.clone();
         if name.starts_with('!') {
             let mut i = 0usize;

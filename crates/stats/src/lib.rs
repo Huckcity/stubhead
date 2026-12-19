@@ -13,7 +13,7 @@ mod coxreg;
 mod crosstabs;
 mod data;
 mod descriptives;
-mod dist;
+pub mod dist;
 mod examine;
 mod factor;
 mod frequencies;

@@ -39,6 +39,9 @@ impl<'t> Cur<'t> {
     pub fn save(&self) -> usize {
         self.pos
     }
+    pub fn tokens(&self) -> &'t [Token] {
+        self.tokens
+    }
     pub fn restore(&mut self, pos: usize) {
         self.pos = pos;
     }
@@ -599,9 +602,14 @@ impl<'a> Runtime<'a> {
             pending_cond.take(),
         )?;
 
+        // Check names in source order: a branch may create a variable that
+        // a later ELSE IF condition reads.
+        let mut cond = cond;
+        self.resolve_expr(&mut cond, &[])?;
         let then_instrs = self.compile_branch(&then_cmds)?;
         let mut elifs = Vec::new();
-        for (c, body) in elifs_cmds {
+        for (mut c, body) in elifs_cmds {
+            self.resolve_expr(&mut c, &[])?;
             elifs.push((c, self.compile_branch(&body)?));
         }
         let els = self.compile_branch(&else_cmds)?;
@@ -636,10 +644,14 @@ impl<'a> Runtime<'a> {
             by_pos = Some(p);
         }
         let to = expr::parse(&rest[to_pos + 1..end_pos])?;
-        let by = match by_pos {
+        let mut by = match by_pos {
             Some(p) => expr::parse(&rest[p + 1..])?,
             None => Expr::Num(1.0),
         };
+        let (mut from, mut to) = (from, to);
+        for e in [&mut from, &mut to, &mut by] {
+            self.resolve_expr(e, &[])?;
+        }
         let end = Self::find_block_end(commands, *i + 1, "LOOP");
         let body = self.compile_branch(&commands[*i + 1..end])?;
         // A `#` loop variable is a scratch variable, handled by the case
@@ -1042,7 +1054,10 @@ impl<'a> Runtime<'a> {
             cmd
         };
         let grammar_cmd;
-        let cmd = match crate::grammar::canonicalize(cmd)? {
+        let dict = &self.data().dict;
+        let is_var = |w: &str| dict.by_name(w).is_some();
+        let canonical = crate::grammar::canonicalize(cmd, &is_var)?;
+        let cmd = match canonical {
             Some((canon, warnings)) => {
                 for w in &warnings {
                     self.emit_diag(cmd.line, "warning", w);

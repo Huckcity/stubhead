@@ -204,6 +204,12 @@ pub enum Instr {
         target: String,
         expr: Expr,
     },
+    /// `COMPUTE v(i) = expr` for a VECTOR `v`: the members and the index.
+    ComputeVector {
+        members: Vec<String>,
+        index: Expr,
+        expr: Expr,
+    },
     If {
         cond: Expr,
         then: Vec<Instr>,
@@ -359,6 +365,8 @@ pub struct Runtime<'a> {
     pub source_name: String,
     pub source_lines: Vec<String>,
     pub pending_warnings: Vec<String>,
+    /// VECTOR declarations: upper-case name → member variables, in order.
+    pub vectors: HashMap<String, Vec<String>>,
     /// Override decimal places for `Sig.` columns set by `OUTPUT MODIFY /TABLECELLS SELECT=[SIGNIFICANCE] FORMAT=...`.
     pub output_sig_decimals: Option<usize>,
 }
@@ -410,6 +418,7 @@ impl<'a> Runtime<'a> {
             source_name: String::new(),
             source_lines: Vec::new(),
             pending_warnings: Vec::new(),
+            vectors: HashMap::new(),
             output_sig_decimals: None,
         }
     }
@@ -461,6 +470,18 @@ impl<'a> Runtime<'a> {
 
     pub fn data(&self) -> &Dataset {
         &self.session.datasets[self.session.active].1
+    }
+
+    /// Check the names in a parsed expression against the active dictionary
+    /// and the declared vectors (see [`expr::resolve`]). `creating` lists
+    /// variables the command itself creates, such as a COMPUTE target.
+    pub fn resolve_expr(&self, e: &mut Expr, creating: &[String]) -> Result<()> {
+        let scope = expr::Scope {
+            data: self.data(),
+            vectors: &self.vectors,
+            creating,
+        };
+        expr::resolve(e, &scope)
     }
 
     pub fn data_mut(&mut self) -> &mut Dataset {
@@ -583,8 +604,9 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let n = self.data().n_cases();
+        // Scratch variables keep their values from one case to the next.
+        let mut scratch = HashMap::new();
         for case in 0..n {
-            let mut scratch = HashMap::new();
             for instr in segment {
                 self.apply_case_instr(instr, case, &mut scratch, lag)?;
             }
@@ -627,7 +649,34 @@ impl<'a> Runtime<'a> {
                     }
                     .eval(expr)
                 };
-                self.assign_case(target, case, value)?;
+                if target.starts_with('#') {
+                    // Scratch variables live outside the dictionary.
+                    scratch.insert(target.to_ascii_lowercase(), value);
+                } else {
+                    self.assign_case(target, case, value)?;
+                }
+                Ok(())
+            }
+            Instr::ComputeVector {
+                members,
+                index,
+                expr,
+            } => {
+                let (i, value) = {
+                    let data: &Dataset = self.data();
+                    let ev = Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: true,
+                    };
+                    (ev.eval(index).as_num(), ev.eval(expr))
+                };
+                // PSPP leaves the case alone when the index is out of range.
+                if !i.is_nan() && i >= 1.0 && i < members.len() as f64 + 1.0 {
+                    self.assign_case(&members[i as usize - 1], case, value)?;
+                }
                 Ok(())
             }
             Instr::If {
@@ -732,7 +781,11 @@ impl<'a> Runtime<'a> {
                 let mut value = start;
                 let mut guard = 0;
                 while (step > 0.0 && value <= end) || (step < 0.0 && value >= end) {
-                    scratch.insert(var.clone(), Val::Num(value));
+                    if var.starts_with('#') {
+                        scratch.insert(var.to_ascii_lowercase(), Val::Num(value));
+                    } else {
+                        self.assign_case(var, case, Val::Num(value))?;
+                    }
                     for nested in body {
                         self.apply_case_instr(nested, case, scratch, lag)?;
                     }

@@ -1612,8 +1612,13 @@ impl<'a> Runtime<'a> {
             Some(w) => w.to_string(),
             None => return Err(Error::semantic("COMPUTE requires a target".to_string())),
         };
+        if let Some(instr) = self.vector_assignment(&target, &mut cur, "COMPUTE")? {
+            self.instrs.push(instr);
+            return Ok(());
+        }
         cur.match_assign();
-        let expr = expr::parse(cur.rest())?;
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, std::slice::from_ref(&target))?;
         if target.starts_with('#') {
             if !self
                 .scratch_vars
@@ -1633,9 +1638,60 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    /// `name(index) = expr` where `name` is a VECTOR: the assignment as an
+    /// instruction, or `None` when `name` is not followed by `(` (an ordinary
+    /// target). An unknown vector is an error rather than a new variable.
+    fn vector_assignment(&self, name: &str, cur: &mut Cur, command: &str) -> Result<Option<Instr>> {
+        if !cur.peek_punct('(') {
+            return Ok(None);
+        }
+        let members = self
+            .vectors
+            .get(&name.to_ascii_uppercase())
+            .filter(|m| m.iter().all(|v| self.data().dict.by_name(v).is_some()))
+            .cloned()
+            .ok_or_else(|| {
+                Error::semantic(format!("{command}: there is no vector named {name}."))
+            })?;
+        cur.match_punct('(');
+        let start = cur.save();
+        let mut depth = 1;
+        let mut end = start;
+        while let Some(tok) = cur.next() {
+            match tok.kind {
+                TokenKind::Punct('(') => depth += 1,
+                TokenKind::Punct(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = cur.save() - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return Err(Error::semantic(format!(
+                "{command}: expecting `)` after the index of vector {name}."
+            )));
+        }
+        let mut index = expr::parse(&cur_tokens(cur.tokens(), start, end))?;
+        self.resolve_expr(&mut index, &[])?;
+        if !cur.match_assign() {
+            return Err(Error::semantic(format!("{command}: expecting `=`.")));
+        }
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, &[])?;
+        Ok(Some(Instr::ComputeVector {
+            members,
+            index,
+            expr,
+        }))
+    }
+
     pub fn if_cmd(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        let cond = if cur.match_punct('(') {
+        let mut cond = if cur.match_punct('(') {
             let start = cur.save();
             let mut depth = 1;
             let mut end = start;
@@ -1657,23 +1713,28 @@ impl<'a> Runtime<'a> {
             let rest = cur.rest().to_vec();
             expr::parse(&rest)?
         };
+        self.resolve_expr(&mut cond, &[])?;
         // Optional target assignment.
         let mut then = Vec::new();
         if !cur.at_end()
             && let Some(target) = cur.word()
-            && cur.match_assign()
         {
-            let expr = expr::parse(cur.rest())?;
-            if self.data().dict.by_name(target).is_none() {
-                let mut var = Variable::new(target, VarType::Numeric);
-                var.print_format = Format::f8_2();
-                var.write_format = var.print_format;
-                add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
+            if let Some(instr) = self.vector_assignment(target, &mut cur, "IF")? {
+                then.push(instr);
+            } else if cur.match_assign() {
+                let mut expr = expr::parse(cur.rest())?;
+                self.resolve_expr(&mut expr, &[target.to_string()])?;
+                if self.data().dict.by_name(target).is_none() && !target.starts_with('#') {
+                    let mut var = Variable::new(target, VarType::Numeric);
+                    var.print_format = Format::f8_2();
+                    var.write_format = var.print_format;
+                    add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
+                }
+                then.push(Instr::Compute {
+                    target: target.to_string(),
+                    expr,
+                });
             }
-            then.push(Instr::Compute {
-                target: target.to_string(),
-                expr,
-            });
         }
         self.instrs.push(Instr::If {
             cond,
@@ -1686,28 +1747,36 @@ impl<'a> Runtime<'a> {
 
     pub fn recode(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
+        // Source variables in dictionary order, as PSPP's parse_variables:
+        // an unknown name used to make RECODE a silent no-op, and `a TO b`
+        // was expanded by name pattern rather than by the dictionary.
         let mut sources: Vec<String> = Vec::new();
         while let Some(w) = cur.peek_word() {
-            if cur.peek_punct('(') {
-                break;
-            }
             let word = w.to_string();
             cur.next();
+            let dict = &self.data().dict;
+            let start = dict.by_name(&word).ok_or_else(|| {
+                Error::semantic(format!("RECODE: {word} is not a variable name."))
+            })?;
             if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
-                if a <= b {
-                    for i in a..=b {
-                        sources.push(format!("{prefix}{i}"));
-                    }
+                let end_w = cur.word().ok_or_else(|| {
+                    Error::semantic("RECODE: expecting a variable name after TO.".to_string())
+                })?;
+                let end = dict.by_name(end_w).ok_or_else(|| {
+                    Error::semantic(format!("RECODE: {end_w} is not a variable name."))
+                })?;
+                if start > end {
+                    return Err(Error::semantic(format!(
+                        "RECODE: {word} TO {end_w} is not valid syntax since {word} is after {end_w} in the dictionary."
+                    )));
+                }
+                for i in start..=end {
+                    sources.push(dict.vars[i].name.clone());
                 }
             } else {
-                sources.push(word);
+                sources.push(dict.vars[start].name.clone());
             }
+            cur.match_punct(',');
         }
         let mut specs: Vec<RecodeSpec> = Vec::new();
         let convert = false;
@@ -2070,7 +2139,8 @@ impl<'a> Runtime<'a> {
     pub fn select_if(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("IF");
-        let expr = expr::parse(cur.rest())?;
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, &[])?;
         self.flush()?;
         let lag = self.data().clone();
         let n = self.data().n_cases();
@@ -2607,24 +2677,45 @@ impl<'a> Runtime<'a> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("CASES");
         cur.match_id("BY");
+        // PSPP's parse_sort_criteria: a direction applies to every variable
+        // listed since the previous direction (`BY a b (D)` sorts both down).
         let mut keys: Vec<(usize, bool)> = Vec::new();
         while !cur.at_end() {
             cur.match_punct('/');
-            let name = match cur.word() {
-                Some(w) => w.to_string(),
-                None => break,
-            };
+            let vars = parse_var_list(self.data(), &mut cur, true)
+                .map_err(|e| Error::semantic(format!("SORT CASES: {e}")))?;
+            if vars.is_empty() {
+                return Err(Error::semantic(
+                    "SORT CASES: expecting a variable name.".to_string(),
+                ));
+            }
             let mut ascend = true;
             if cur.match_punct('(') {
-                if let Some(w) = cur.word() {
-                    ascend = !w.eq_ignore_ascii_case("D");
-                }
-                while !cur.at_end() && !cur.match_punct(')') {
-                    cur.next();
+                let dir = cur.word().map(str::to_ascii_uppercase);
+                ascend = match dir.as_deref() {
+                    Some("A" | "UP") => true,
+                    Some("D" | "DOWN") => false,
+                    _ => {
+                        return Err(Error::semantic(
+                            "SORT CASES: expecting A or D in parentheses.".to_string(),
+                        ));
+                    }
+                };
+                if !cur.match_punct(')') {
+                    return Err(Error::semantic("SORT CASES: expecting `)`.".to_string()));
                 }
             }
-            if let Some(idx) = self.data().dict.by_name(&name) {
-                keys.push((idx, ascend));
+            for idx in vars {
+                if keys.iter().any(|&(k, _)| k == idx) {
+                    let name = self.data().dict.vars[idx].name.clone();
+                    self.emit_diag(
+                        cmd.line,
+                        "warning",
+                        &format!("Variable {name} specified twice in sort criteria."),
+                    );
+                } else {
+                    keys.push((idx, ascend));
+                }
             }
         }
         if keys.is_empty() {
@@ -2716,11 +2807,54 @@ impl<'a> Runtime<'a> {
         let mut cur = Cur::new(&cmd.tokens);
         while !cur.at_end() {
             cur.match_punct('/');
-            let name = match cur.word() {
-                Some(w) => w.to_string(),
-                None => break,
-            };
-            let mut count = 1usize;
+            let mut names: Vec<String> = Vec::new();
+            while let Some(w) = cur.peek_word() {
+                if self.vectors.contains_key(&w.to_ascii_uppercase())
+                    && self
+                        .vectors
+                        .get(&w.to_ascii_uppercase())
+                        .is_some_and(|m| m.iter().all(|v| self.data().dict.by_name(v).is_some()))
+                {
+                    return Err(Error::semantic(format!(
+                        "VECTOR: A vector named {w} already exists."
+                    )));
+                }
+                if names.iter().any(|n| n.eq_ignore_ascii_case(w)) {
+                    return Err(Error::semantic(format!(
+                        "VECTOR: Vector name {w} is given twice."
+                    )));
+                }
+                names.push(w.to_string());
+                cur.next();
+                cur.match_punct(',');
+            }
+            if names.is_empty() {
+                break;
+            }
+            if cur.match_assign() {
+                // Long form: `VECTOR v = a TO d`.
+                if names.len() > 1 {
+                    return Err(Error::semantic(
+                        "VECTOR: Only a single vector name may be specified when a list of variables is given."
+                            .to_string(),
+                    ));
+                }
+                let idxs = parse_var_list(self.data(), &mut cur, true)
+                    .map_err(|e| Error::semantic(format!("VECTOR: {e}")))?;
+                if idxs.is_empty() {
+                    return Err(Error::semantic(
+                        "VECTOR: expecting variable names after `=`.".to_string(),
+                    ));
+                }
+                let members: Vec<String> = idxs
+                    .iter()
+                    .map(|&i| self.data().dict.vars[i].name.clone())
+                    .collect();
+                self.vectors.insert(names[0].to_ascii_uppercase(), members);
+                continue;
+            }
+            // Short form: `VECTOR x(5)` creates x1 … x5.
+            let mut count = 0usize;
             let mut string = false;
             let mut width = 8u32;
             if cur.match_punct('(') {
@@ -2735,20 +2869,50 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 while !cur.at_end() && !cur.match_punct(')') {
+                    if count == 0
+                        && let Some(n) = cur.number()
+                    {
+                        count = n as usize;
+                        continue;
+                    }
                     cur.next();
                 }
+            } else {
+                return Err(Error::semantic(
+                    "VECTOR: expecting `=` or `(` after the vector name.".to_string(),
+                ));
             }
-            for i in 1..=count {
-                let var_name = format!("{name}{i}");
-                if string {
-                    self.ensure_variable(
-                        &var_name,
-                        VarType::String(width),
-                        Some(Format::a(width as u8)),
-                    );
-                } else {
-                    self.ensure_variable(&var_name, VarType::Numeric, Some(Format::f8_2()));
+            if count == 0 {
+                return Err(Error::semantic(
+                    "VECTOR: Vector length is required.".to_string(),
+                ));
+            }
+            for name in &names {
+                for i in 1..=count {
+                    let var_name = format!("{name}{i}");
+                    if self.data().dict.by_name(&var_name).is_some() {
+                        return Err(Error::semantic(format!(
+                            "VECTOR: {var_name} is an existing variable name."
+                        )));
+                    }
                 }
+            }
+            for name in &names {
+                let mut members = Vec::with_capacity(count);
+                for i in 1..=count {
+                    let var_name = format!("{name}{i}");
+                    if string {
+                        self.ensure_variable(
+                            &var_name,
+                            VarType::String(width),
+                            Some(Format::a(width as u8)),
+                        );
+                    } else {
+                        self.ensure_variable(&var_name, VarType::Numeric, Some(Format::f8_2()));
+                    }
+                    members.push(var_name);
+                }
+                self.vectors.insert(name.to_ascii_uppercase(), members);
             }
         }
         Ok(())

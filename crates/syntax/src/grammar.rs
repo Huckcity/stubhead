@@ -28,13 +28,31 @@ pub struct Sub {
     pub keywords: Option<&'static [&'static str]>,
     /// A documented SPSS subcommand the engine doesn't implement yet.
     pub ignored: bool,
+    /// The subcommand takes a variable list: every word outside parentheses
+    /// must be a variable or one of [`VAR_LIST_WORDS`].
+    pub vars: bool,
 }
+
+/// Words a variable list may contain besides variable names.
+const VAR_LIST_WORDS: &[&str] = &["BY", "WITH", "TO", "ALL"];
+/// REGRESSION /METHOD names its method before the variables.
+const METHOD_WORDS: &[&str] = &["ENTER", "REMOVE", "STEPWISE", "FORWARD", "BACKWARD", "TEST"];
 
 const fn open(name: &'static str) -> Sub {
     Sub {
         name,
         keywords: None,
         ignored: false,
+        vars: false,
+    }
+}
+/// A subcommand that takes a variable list.
+const fn vl(name: &'static str) -> Sub {
+    Sub {
+        name,
+        keywords: None,
+        ignored: false,
+        vars: true,
     }
 }
 const fn kw(name: &'static str, keywords: &'static [&'static str]) -> Sub {
@@ -42,6 +60,7 @@ const fn kw(name: &'static str, keywords: &'static [&'static str]) -> Sub {
         name,
         keywords: Some(keywords),
         ignored: false,
+        vars: false,
     }
 }
 const fn ign(name: &'static str) -> Sub {
@@ -49,6 +68,7 @@ const fn ign(name: &'static str) -> Sub {
         name,
         keywords: None,
         ignored: true,
+        vars: false,
     }
 }
 
@@ -80,7 +100,7 @@ const DESC_STATS: &[&str] = &[
 const MISSING_VLI: &[&str] = &["VARIABLE", "LISTWISE", "INCLUDE", "EXCLUDE"];
 
 const DESCRIPTIVES: &[Sub] = &[
-    open("VARIABLES"),
+    vl("VARIABLES"),
     kw("STATISTICS", DESC_STATS),
     kw("MISSING", MISSING_VLI),
     kw(
@@ -92,7 +112,7 @@ const DESCRIPTIVES: &[Sub] = &[
 ];
 
 const FREQUENCIES: &[Sub] = &[
-    open("VARIABLES"),
+    vl("VARIABLES"),
     kw(
         "FORMAT",
         &[
@@ -137,8 +157,8 @@ const FREQUENCIES: &[Sub] = &[
 ];
 
 const CROSSTABS: &[Sub] = &[
-    open("TABLES"),
-    open("VARIABLES"),
+    vl("TABLES"),
+    vl("VARIABLES"),
     kw(
         "CELLS",
         &[
@@ -170,7 +190,7 @@ const CROSSTABS: &[Sub] = &[
 ];
 
 const MEANS: &[Sub] = &[
-    open("TABLES"),
+    vl("TABLES"),
     kw(
         "CELLS",
         &[
@@ -208,17 +228,17 @@ const MEANS: &[Sub] = &[
 const MISSING_ALI: &[&str] = &["ANALYSIS", "LISTWISE", "INCLUDE", "EXCLUDE"];
 
 const T_TEST: &[Sub] = &[
-    open("GROUPS"),
+    vl("GROUPS"),
     open("TESTVAL"),
-    open("VARIABLES"),
-    open("PAIRS"),
+    vl("VARIABLES"),
+    vl("PAIRS"),
     kw("MISSING", MISSING_ALI),
     kw("CRITERIA", &["CI", "CIN"]),
     ign("ES"),
 ];
 
 const ONEWAY: &[Sub] = &[
-    open("VARIABLES"),
+    vl("VARIABLES"),
     kw(
         "STATISTICS",
         &[
@@ -271,7 +291,7 @@ const ONEWAY: &[Sub] = &[
 ];
 
 const CORRELATIONS: &[Sub] = &[
-    open("VARIABLES"),
+    vl("VARIABLES"),
     kw(
         "PRINT",
         &[
@@ -285,9 +305,9 @@ const CORRELATIONS: &[Sub] = &[
 ];
 
 const REGRESSION: &[Sub] = &[
-    open("VARIABLES"),
-    open("DEPENDENT"),
-    open("METHOD"),
+    vl("VARIABLES"),
+    vl("DEPENDENT"),
+    vl("METHOD"),
     kw(
         "STATISTICS",
         &[
@@ -359,11 +379,11 @@ const REGRESSION: &[Sub] = &[
 ];
 
 const EXAMINE: &[Sub] = &[
-    open("VARIABLES"),
+    vl("VARIABLES"),
     kw("COMPARE", &["GROUPS", "VARIABLES"]),
     open("TOTAL"),
     open("NOTOTAL"),
-    open("ID"),
+    vl("ID"),
     kw(
         "PERCENTILES",
         &[
@@ -402,8 +422,8 @@ const EXAMINE: &[Sub] = &[
 ];
 
 const RELIABILITY: &[Sub] = &[
-    open("VARIABLES"),
-    open("SCALE"),
+    vl("VARIABLES"),
+    vl("SCALE"),
     kw(
         "MODEL",
         &["ALPHA", "SPLIT", "~GUTTMAN", "~PARALLEL", "~STRICTPARALLEL"],
@@ -590,10 +610,53 @@ fn canon_keywords(
     Ok(())
 }
 
+/// Refuse a word in a variable list that is not a variable. Before this,
+/// `FREQUENCIES age nosuchvar` ran on `age` alone without a word.
+fn check_var_list(
+    cmd: &str,
+    toks: &[Token],
+    is_var: &dyn Fn(&str) -> bool,
+    method: bool,
+) -> Result<()> {
+    let mut depth = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        match &tok.kind {
+            TokenKind::Punct('(') => depth += 1,
+            TokenKind::Punct(')') => depth = depth.saturating_sub(1),
+            // `word =` starts a subcommand written without its slash
+            // (`MEANS ... /y BY a cells = min`): the variable list ends here.
+            TokenKind::Word(_)
+                if depth == 0
+                    && matches!(
+                        toks.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::Punct('='))
+                    ) =>
+            {
+                return Ok(());
+            }
+            TokenKind::Word(w) if depth == 0 => {
+                let listed = VAR_LIST_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
+                    || (method && METHOD_WORDS.iter().any(|k| keyword_matches(w, k)));
+                if !listed && !is_var(w) {
+                    return Err(Error::semantic(format!(
+                        "{cmd}: {w} is not a variable name."
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite `cmd`'s subcommand and keyword abbreviations to full names, refuse
-/// unknown ones, and return warnings for documented features that are not
-/// implemented. Returns `None` for commands without a grammar.
-pub fn canonicalize(cmd: &Command) -> Result<Option<(Command, Vec<String>)>> {
+/// unknown ones and unknown variables in variable lists, and return warnings
+/// for documented features that are not implemented. Returns `None` for
+/// commands without a grammar.
+pub fn canonicalize(
+    cmd: &Command,
+    is_var: &dyn Fn(&str) -> bool,
+) -> Result<Option<(Command, Vec<String>)>> {
     // The tokenizer splits `T-TEST` into `T`, `-`, `TEST`.
     let split_ttest = cmd.name.eq_ignore_ascii_case("T")
         && matches!(
@@ -636,6 +699,20 @@ pub fn canonicalize(cmd: &Command) -> Result<Option<(Command, Vec<String>)>> {
                     Some(TokenKind::Punct('='))
                 );
             if !is_kw {
+                // The body is a variable list (`FREQUENCIES a b`), possibly
+                // after a subcommand name without `=` (`CROSSTABS TABLES x BY y`).
+                let leading = tokens
+                    .get(start)
+                    .and_then(Token::word)
+                    .filter(|w| !is_var(w))
+                    .and_then(|w| resolve_sub(name, grammar, w).ok());
+                match leading {
+                    Some(sub) if sub.vars => {
+                        check_var_list(name, &tokens[start + 1..end], is_var, false)?
+                    }
+                    Some(_) => {}
+                    None => check_var_list(name, &tokens[start..end], is_var, false)?,
+                }
                 continue;
             }
             start
@@ -666,6 +743,7 @@ pub fn canonicalize(cmd: &Command) -> Result<Option<(Command, Vec<String>)>> {
                         Some(TokenKind::Punct('='))
                     ) =>
             {
+                check_var_list(name, &tokens[name_at..end], is_var, false)?;
                 continue;
             }
             Err(e) => return Err(e),
@@ -681,6 +759,14 @@ pub fn canonicalize(cmd: &Command) -> Result<Option<(Command, Vec<String>)>> {
             continue;
         }
         canon_keywords(name, sub, &mut tokens[name_at + 1..end], &mut warnings)?;
+        if sub.vars {
+            check_var_list(
+                name,
+                &tokens[name_at + 1..end],
+                is_var,
+                sub.name == "METHOD",
+            )?;
+        }
     }
 
     Ok(Some((

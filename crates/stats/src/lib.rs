@@ -30,6 +30,7 @@ mod reliability;
 mod roc;
 mod survival;
 mod ttest;
+pub mod xtab_measures;
 
 pub use crosstabs::CountRule;
 

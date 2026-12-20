@@ -282,8 +282,19 @@ fn cat_index(axis: &Axis, ds: &stubhead_core::Dataset, case: usize) -> Option<us
 struct Options {
     chisq: bool,
     phi: bool,
+    cc: bool,
+    btau: bool,
+    ctau: bool,
+    gamma: bool,
+    corr: bool,
+    lambda: bool,
+    uc: bool,
+    d: bool,
+    eta: bool,
     kappa: bool,
     mcnemar: bool,
+    /// `/CELLS=NONE`: no crosstabulation table, statistics only.
+    cells_none: bool,
     expected: bool,
     row_pct: bool,
     col_pct: bool,
@@ -292,6 +303,10 @@ struct Options {
     sresid: bool,
     asresid: bool,
     count: CountRule,
+    /// `SET FORMAT` decimals, for measures of association.
+    decimals: u8,
+    /// Requested statistics that could not be computed for a table.
+    warnings: std::cell::RefCell<Vec<String>>,
 }
 
 fn parse_options(subs: &data::Subcommands) -> Options {
@@ -302,11 +317,30 @@ fn parse_options(subs: &data::Subcommands) -> Options {
                 "ALL" => {
                     o.chisq = true;
                     o.phi = true;
+                    o.cc = true;
+                    o.btau = true;
+                    o.ctau = true;
+                    o.gamma = true;
+                    o.corr = true;
+                    o.lambda = true;
+                    o.uc = true;
+                    o.d = true;
+                    o.eta = true;
                     o.kappa = true;
                     o.mcnemar = true;
                 }
                 "CHISQ" => o.chisq = true,
-                "PHI" | "CC" => o.phi = true,
+                // PHI is Phi and Cramer's V; CC is the contingency coefficient.
+                "PHI" => o.phi = true,
+                "CC" => o.cc = true,
+                "BTAU" => o.btau = true,
+                "CTAU" => o.ctau = true,
+                "GAMMA" => o.gamma = true,
+                "CORR" => o.corr = true,
+                "LAMBDA" => o.lambda = true,
+                "UC" => o.uc = true,
+                "D" => o.d = true,
+                "ETA" => o.eta = true,
                 "KAPPA" => o.kappa = true,
                 "MCNEMAR" => o.mcnemar = true,
                 _ => {}
@@ -314,7 +348,9 @@ fn parse_options(subs: &data::Subcommands) -> Options {
         }
     }
     if let Some(tokens) = subs.get("CELLS") {
-        for word in words(tokens) {
+        let cell_words = words(tokens);
+        o.cells_none = !cell_words.is_empty() && cell_words.iter().all(|w| w == "NONE");
+        for word in cell_words {
             match word.as_str() {
                 "COUNT" => {}
                 "EXPECTED" => o.expected = true,
@@ -542,10 +578,18 @@ fn kappa_stats(table: &[Vec<f64>], n: f64) -> Option<(f64, f64, f64, f64)> {
 
 pub fn run(session: &mut Session, command: &Command) -> Result<()> {
     let include_missing = include_user_missing(session, command);
-    let tables = {
+    let (tables, warnings) = {
         let data = session.active();
-        build(data, command, include_missing)?
+        build(
+            data,
+            command,
+            include_missing,
+            session.settings.format_decimals,
+        )?
     };
+    for warning in warnings {
+        session.emit(OutputItem::Text(format!("warning: CROSSTABS: {warning}")));
+    }
     for table in tables {
         session.emit(OutputItem::Table(table));
     }
@@ -556,10 +600,12 @@ fn build(
     data: &stubhead_core::Dataset,
     command: &Command,
     include_missing: bool,
-) -> Result<Vec<Table>> {
+    decimals: u8,
+) -> Result<(Vec<Table>, Vec<String>)> {
     let subs = parse_subcommands(&command.tokens);
     let mut opts = parse_options(&subs);
     opts.count = CountRule::from_tokens(&command.tokens);
+    opts.decimals = decimals;
 
     let mut bounds = HashMap::new();
     if let Some(var_toks) = subs.get("VARIABLES").or_else(|| subs.get("VAR")) {
@@ -629,7 +675,7 @@ fn build(
             }
         }
     }
-    Ok(out)
+    Ok((out, opts.warnings.take()))
 }
 
 /// Rounds (or truncates) every cell under `/COUNT CELL`. A row or column whose
@@ -939,7 +985,9 @@ fn crosstab(
         ];
         total_row.extend(vec![Cell::Empty; nc + 1]);
         table.push_row(total_row);
-        out.push(table);
+        if !opts.cells_none {
+            out.push(table);
+        }
         return;
     }
 
@@ -985,7 +1033,9 @@ fn crosstab(
         r.push(pct_cell(100.0));
         table.push_row(r);
     }
-    out.push(table);
+    if !opts.cells_none {
+        out.push(table);
+    }
 
     // Chi-square family.
     let df = if nr > 1 && nc > 1 {
@@ -1032,7 +1082,7 @@ fn crosstab(
         columns.push("Exact Sig. (1-tailed)".into());
     }
     let pad = columns.len().saturating_sub(2);
-    if opts.chisq || opts.phi {
+    if opts.chisq {
         let mut chi = Table::new("Chi-Square Tests", columns);
         let p = if df > 0 {
             dist::chi2_sf(pearson, df as f64)
@@ -1138,91 +1188,32 @@ fn crosstab(
         out.push(chi);
     }
 
-    // Phi / Cramer's V / contingency coefficient.
-    if opts.phi && df > 0 {
-        let mut table = Table::new(
-            "Symmetric Measures",
-            vec![
-                "".into(),
-                "".into(),
-                "Value".into(),
-                "Asymp. Std. Error".into(),
-                "Approx. T".into(),
-                "Approx. Sig.".into(),
-            ],
-        );
-        let min_dim = (nr.min(nc).saturating_sub(1)) as f64;
-        let phi = (pearson / valid_n.max(1e-300)).sqrt();
-        if min_dim > 0.0 {
-            table.push_row(vec![
-                Cell::Text("Nominal by Nominal".into()),
-                Cell::Text("Phi".into()),
-                num_cell(phi, 3),
-                Cell::Empty,
-                Cell::Empty,
-                Cell::Empty,
-            ]);
-            table.push_row(vec![
-                Cell::Empty,
-                Cell::Text("Cramer's V".into()),
-                num_cell((pearson / (valid_n * min_dim).max(1e-300)).sqrt(), 3),
-                Cell::Empty,
-                Cell::Empty,
-                Cell::Empty,
-            ]);
-            table.push_row(vec![
-                Cell::Empty,
-                Cell::Text("Contingency Coefficient".into()),
-                num_cell((pearson / (pearson + valid_n).max(1e-300)).sqrt(), 3),
-                Cell::Empty,
-                Cell::Empty,
-                Cell::Empty,
-            ]);
-        }
-        table.push_row(vec![
-            Cell::Text("N of Valid Cases".into()),
-            Cell::Empty,
-            count_cell(valid_n),
-            Cell::Empty,
-            Cell::Empty,
-            Cell::Empty,
-        ]);
-        out.push(table);
-    }
-
-    // Cohen's kappa.
-    if opts.kappa
-        && let Some((kappa, ase, z, p)) = kappa_stats(&cells, valid_n)
-    {
-        let mut table = Table::new(
-            "Symmetric Measures",
-            vec![
-                "".into(),
-                "".into(),
-                "Value".into(),
-                "Asymp. Std. Error".into(),
-                "Approx. T".into(),
-                "Approx. Sig.".into(),
-            ],
-        );
-        table.push_row(vec![
-            Cell::Text("Measure of Agreement".into()),
-            Cell::Text("Kappa".into()),
-            num_cell(kappa, 3),
-            num_cell(ase, 3),
-            num_cell(z, 3),
-            num_cell(p, 3),
-        ]);
-        table.push_row(vec![
-            Cell::Text("N of Valid Cases".into()),
-            Cell::Empty,
-            count_cell(valid_n),
-            Cell::Empty,
-            Cell::Empty,
-            Cell::Empty,
-        ]);
-        out.push(table);
-    }
+    // Symmetric and directional measures of association.
+    let numeric = ds.dict.vars[row_idx].is_numeric() && ds.dict.vars[col_idx].is_numeric();
+    let scores = |axis: &Axis, n: usize| -> Vec<f64> {
+        (0..n)
+            .map(|k| cat_score(axis, k).unwrap_or(k as f64 + 1.0))
+            .collect()
+    };
+    let xv = scores(&axis_rows, nr);
+    let yv = scores(&axis_cols, nc);
+    measures_tables(
+        out,
+        &MeasureInput {
+            cells: &cells,
+            row_totals: &row_totals,
+            col_totals: &col_totals,
+            n: valid_n,
+            pearson,
+            xv: &xv,
+            yv: &yv,
+            numeric,
+            row_name: &ds.dict.vars[row_idx].name,
+            col_name: &ds.dict.vars[col_idx].name,
+            n_cell: xtab_count_cell(ds, valid_n),
+        },
+        opts,
+    );
 
     // McNemar (2x2 only).
     if opts.mcnemar && is_2x2 {
@@ -1251,6 +1242,376 @@ fn crosstab(
         ]);
         out.push(table);
     }
+}
+
+/// One two-way table's counts and the context its measures need.
+struct MeasureInput<'a> {
+    cells: &'a [Vec<f64>],
+    row_totals: &'a [f64],
+    col_totals: &'a [f64],
+    n: f64,
+    /// Pearson chi-square, already computed for the Chi-Square Tests table.
+    pearson: f64,
+    /// Category scores: the values themselves for numeric variables.
+    xv: &'a [f64],
+    yv: &'a [f64],
+    /// Both variables numeric: CORR and ETA are only defined then.
+    numeric: bool,
+    row_name: &'a str,
+    col_name: &'a str,
+    n_cell: Cell,
+}
+
+/// Builds PSPP's two-way "Symmetric Measures" and "Directional Measures"
+/// tables: one table each, measures in PSPP's order, and value columns no
+/// requested measure fills are left out, as PSPP does.
+fn measures_tables(out: &mut Vec<Table>, m: &MeasureInput, opts: &Options) {
+    // SPSS shows three decimals; PSPP follows SET FORMAT. More decimals when
+    // SET FORMAT asks for them, never fewer than SPSS.
+    let dec = opts.decimals.max(3);
+    use crate::xtab_measures::{calc_directional, calc_ordinal, calc_r};
+    let nr = m.row_totals.len();
+    let nc = m.col_totals.len();
+    let usable = nr >= 2 && nc >= 2 && m.n > 0.0;
+    let opt = |v: Option<f64>| match v {
+        Some(x) if x.is_finite() => num_cell(x, dec),
+        _ => Cell::Empty,
+    };
+    let sig = |v: Option<f64>| match v {
+        Some(x) if x.is_finite() => num_cell(x, 3),
+        _ => Cell::Empty,
+    };
+    let sig_of = |t: f64| Some(2.0 * dist::norm_sf(t.abs()));
+
+    // Symmetric Measures.
+    let mut rows: Vec<[Cell; 6]> = Vec::new();
+    let push = |rows: &mut Vec<[Cell; 6]>,
+                cat: &mut &str,
+                name: &str,
+                v: Option<f64>,
+                ase: Option<f64>,
+                t: Option<f64>,
+                p: Option<f64>| {
+        rows.push([
+            Cell::Text(cat.to_string()),
+            Cell::Text(name.to_string()),
+            opt(v),
+            opt(ase),
+            opt(t),
+            sig(p),
+        ]);
+        *cat = "";
+    };
+    if usable {
+        let q = nr.min(nc) as f64;
+        let mut nominal = "Nominal by Nominal";
+        if opts.phi {
+            let phi = (m.pearson / m.n).sqrt();
+            push(&mut rows, &mut nominal, "Phi", Some(phi), None, None, None);
+            let v = (m.pearson / (m.n * (q - 1.0))).sqrt();
+            push(
+                &mut rows,
+                &mut nominal,
+                "Cramer's V",
+                Some(v),
+                None,
+                None,
+                None,
+            );
+        }
+        if opts.cc {
+            let c = (m.pearson / (m.pearson + m.n)).sqrt();
+            push(
+                &mut rows,
+                &mut nominal,
+                "Contingency Coefficient",
+                Some(c),
+                None,
+                None,
+                None,
+            );
+        }
+        let mut ordinal = "Ordinal by Ordinal";
+        if opts.btau || opts.ctau || opts.gamma {
+            let o = calc_ordinal(m.cells, m.row_totals, m.col_totals, m.n);
+            if opts.btau {
+                push(
+                    &mut rows,
+                    &mut ordinal,
+                    "Kendall's tau-b",
+                    Some(o.btau_v),
+                    Some(o.btau_ase),
+                    Some(o.btau_t),
+                    None,
+                );
+            }
+            if opts.ctau {
+                push(
+                    &mut rows,
+                    &mut ordinal,
+                    "Kendall's tau-c",
+                    Some(o.ctau_v),
+                    Some(o.ctau_ase),
+                    Some(o.ctau_t),
+                    None,
+                );
+            }
+            if opts.gamma {
+                push(
+                    &mut rows,
+                    &mut ordinal,
+                    "Gamma",
+                    Some(o.gamma_v),
+                    Some(o.gamma_ase),
+                    Some(o.gamma_t),
+                    None,
+                );
+            }
+        }
+        if opts.corr && m.numeric {
+            let ranks = |totals: &[f64]| -> Vec<f64> {
+                let mut below = 0.0;
+                totals
+                    .iter()
+                    .map(|&t| {
+                        let r = below + (t + 1.0) / 2.0;
+                        below += t;
+                        r
+                    })
+                    .collect()
+            };
+            let (xr, yr) = (ranks(m.row_totals), ranks(m.col_totals));
+            let s = calc_r(m.cells, m.row_totals, m.col_totals, m.n, &xr, &yr);
+            push(
+                &mut rows,
+                &mut ordinal,
+                "Spearman Correlation",
+                Some(s.0),
+                Some(s.1),
+                Some(s.2),
+                Some(s.3),
+            );
+            let r = calc_r(m.cells, m.row_totals, m.col_totals, m.n, m.xv, m.yv);
+            let mut interval = "Interval by Interval";
+            push(
+                &mut rows,
+                &mut interval,
+                "Pearson's R",
+                Some(r.0),
+                Some(r.1),
+                Some(r.2),
+                Some(r.3),
+            );
+        }
+    }
+    if opts.kappa
+        && let Some((kappa, ase, z, p)) = kappa_stats(m.cells, m.n)
+    {
+        let mut agreement = "Measure of Agreement";
+        push(
+            &mut rows,
+            &mut agreement,
+            "Kappa",
+            Some(kappa),
+            Some(ase),
+            Some(z),
+            Some(p),
+        );
+    }
+    if !rows.is_empty() {
+        let heads = [
+            "",
+            "",
+            "Value",
+            "Asymp. Std. Error",
+            "Approx. T",
+            "Approx. Sig.",
+        ];
+        // Value is always shown; the other columns only when a measure fills them.
+        let keep: Vec<bool> = (0..6)
+            .map(|c| c <= 2 || rows.iter().any(|r| !matches!(r[c], Cell::Empty)))
+            .collect();
+        let pick = |cells: Vec<Cell>| -> Vec<Cell> {
+            cells
+                .into_iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(c, _)| c)
+                .collect()
+        };
+        let mut table = Table::new(
+            "Symmetric Measures",
+            heads
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(h, _)| h.to_string())
+                .collect(),
+        );
+        for r in rows {
+            table.push_row(pick(r.into()));
+        }
+        let mut n_row = vec![
+            Cell::Text("N of Valid Cases".into()),
+            Cell::Empty,
+            m.n_cell.clone(),
+        ];
+        n_row.extend(std::iter::repeat_n(Cell::Empty, 3));
+        table.push_row(pick(n_row));
+        out.push(table);
+    }
+
+    if (opts.corr || opts.eta) && !m.numeric {
+        let which = match (opts.corr, opts.eta) {
+            (true, true) => "CORR and ETA need",
+            (true, false) => "CORR needs",
+            _ => "ETA needs",
+        };
+        opts.warnings.borrow_mut().push(format!(
+            "{which} numeric variables, so they were not computed for {} × {}.",
+            m.row_name, m.col_name
+        ));
+    }
+
+    // Directional Measures.
+    let want_eta = opts.eta && m.numeric;
+    if !usable || !(opts.lambda || opts.uc || opts.d || want_eta) {
+        return;
+    }
+    let r_dep = format!("{} Dependent", m.row_name);
+    let c_dep = format!("{} Dependent", m.col_name);
+    let mut table = Table::new(
+        "Directional Measures",
+        [
+            "",
+            "",
+            "",
+            "Value",
+            "Asymp. Std. Error",
+            "Approx. T",
+            "Approx. Sig.",
+        ]
+        .iter()
+        .map(|h| h.to_string())
+        .collect(),
+    );
+    let mut row = |cat: &mut &str,
+                   stat: &mut &str,
+                   sub: &str,
+                   v: Option<f64>,
+                   ase: Option<f64>,
+                   t: Option<f64>,
+                   p: Option<f64>| {
+        table.push_row(vec![
+            Cell::Text(cat.to_string()),
+            Cell::Text(stat.to_string()),
+            Cell::Text(sub.to_string()),
+            opt(v),
+            opt(ase),
+            opt(t),
+            sig(p),
+        ]);
+        *cat = "";
+        *stat = "";
+    };
+    let dir = calc_directional(m.cells, m.row_totals, m.col_totals, m.n, m.xv, m.yv);
+    let mut nominal = "Nominal by Nominal";
+    if opts.lambda {
+        let mut stat = "Lambda";
+        for (k, sub) in ["Symmetric", r_dep.as_str(), c_dep.as_str()]
+            .iter()
+            .enumerate()
+        {
+            row(
+                &mut nominal,
+                &mut stat,
+                sub,
+                dir.lam_v[k],
+                dir.lam_ase[k],
+                dir.lam_t[k],
+                dir.lam_sig[k],
+            );
+        }
+        let mut stat = "Goodman and Kruskal tau";
+        row(
+            &mut nominal,
+            &mut stat,
+            &r_dep,
+            dir.gk_tau_r,
+            None,
+            None,
+            None,
+        );
+        row(
+            &mut nominal,
+            &mut stat,
+            &c_dep,
+            dir.gk_tau_c,
+            None,
+            None,
+            None,
+        );
+    }
+    if opts.uc {
+        let mut stat = "Uncertainty Coefficient";
+        for (k, sub) in ["Symmetric", r_dep.as_str(), c_dep.as_str()]
+            .iter()
+            .enumerate()
+        {
+            row(
+                &mut nominal,
+                &mut stat,
+                sub,
+                dir.uc_v[k],
+                dir.uc_ase[k],
+                dir.uc_t[k],
+                None,
+            );
+        }
+    }
+    if opts.d {
+        let o = calc_ordinal(m.cells, m.row_totals, m.col_totals, m.n);
+        let mut ordinal = "Ordinal by Ordinal";
+        let mut stat = "Somers' d";
+        for (k, sub) in ["Symmetric", r_dep.as_str(), c_dep.as_str()]
+            .iter()
+            .enumerate()
+        {
+            let ase = (k > 0).then_some(o.somers_ase[k]);
+            row(
+                &mut ordinal,
+                &mut stat,
+                sub,
+                Some(o.somers_v[k]),
+                ase,
+                Some(o.somers_t[k]),
+                sig_of(o.somers_t[k]),
+            );
+        }
+    }
+    if want_eta {
+        let mut interval = "Nominal by Interval";
+        let mut stat = "Eta";
+        row(
+            &mut interval,
+            &mut stat,
+            &r_dep,
+            dir.eta_r,
+            None,
+            None,
+            None,
+        );
+        row(
+            &mut interval,
+            &mut stat,
+            &c_dep,
+            dir.eta_c,
+            None,
+            None,
+            None,
+        );
+    }
+    out.push(table);
 }
 
 fn cat_score(axis: &Axis, index: usize) -> Option<f64> {

@@ -6,7 +6,12 @@ output PSPP produces. This harness extracts those pairs, runs Stubhead with the
 same input in a temporary directory, and compares the output table for table.
 It is an independent oracle: the expected text was produced by PSPP, not by us.
 
-Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring]
+Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring] [--cat-csv]
+
+--cat-csv also scores checks of the form `pspp -o pspp.csv x.sps` followed by
+`cat pspp.csv`: Stubhead's CSV stdout for x.sps is compared with the file PSPP
+wrote. These are not in the published denominator yet (roadmap: adding them is
+a recorded decision), so the default run leaves them out.
 """
 import json
 import os
@@ -164,6 +169,9 @@ def normalize(text):
     return "\n".join(lines)
 
 
+CAT_CSV = False
+
+
 def run_case(case, tmp: Path):
     for name, content in case["files"].items():
         (tmp / name).write_text(content)
@@ -176,9 +184,20 @@ def run_case(case, tmp: Path):
                 break
 
     results = []
+    csv_source = {}
     for command, status, expected in case["checks"]:
         words = command.split()
         sps = next((w for w in words if w.endswith(".sps")), None)
+        cat = re.fullmatch(r"cat\s+(\S+\.csv)", command.strip())
+        if CAT_CSV and cat and status == 0 and cat.group(1) in csv_source:
+            # Re-run the script that wrote this CSV and score its stdout.
+            sps = csv_source[cat.group(1)]
+            command = f"pspp -O format=csv {sps}"
+            words = command.split()
+        elif "pspp" in words and sps:
+            for k, w in enumerate(words[:-1]):
+                if w == "-o" and words[k + 1].endswith(".csv"):
+                    csv_source[words[k + 1]] = sps
         if "pspp" not in words or not sps or sps not in case["files"]:
             continue
         m = re.search(r"-O\s+format=(\w+)", command)
@@ -243,6 +262,9 @@ def main(argv):
             limit = int(argv[i + 1]); i += 2
         elif argv[i] == "--json":
             json_out = argv[i + 1]; i += 2
+        elif argv[i] == "--cat-csv":
+            global CAT_CSV
+            CAT_CSV = True; i += 1
         elif argv[i] == "--filter":
             filt = argv[i + 1]; i += 2
         else:

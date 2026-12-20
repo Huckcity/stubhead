@@ -76,6 +76,9 @@ pub struct Settings {
     pub include_user_missing: bool,
     /// Decimal separator for output.
     pub decimal_char: char,
+    /// Decimal places of `SET FORMAT` (F8.2 by default). PSPP shows
+    /// measures of association with these decimals.
+    pub format_decimals: u8,
 }
 
 pub struct Session {
@@ -98,6 +101,7 @@ impl Session {
             settings: Settings {
                 include_user_missing: false,
                 decimal_char: '.',
+                format_decimals: 2,
             },
             file_access: FileAccess::Allowed,
         }

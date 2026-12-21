@@ -8,8 +8,8 @@ use stubhead_core::{
 };
 
 use crate::commands::{
-    Cur, default_input_width, output_format_from_input, parse_format_word, parse_var_list,
-    spec_string,
+    Cur, default_input_width, keyword_matches, output_format_from_input, parse_format_word,
+    parse_var_list, spec_string,
 };
 use crate::expr::{self, Eval, Expr, Val};
 use crate::format::{format_cell, format_num};
@@ -534,9 +534,10 @@ impl<'a> Runtime<'a> {
                         display: handle.name.clone(),
                     };
                 } else {
+                    // PSPP names a file (not a handle) as `name'.
                     self.source = Source::TextFile {
-                        path: reference.clone(),
-                        display: reference,
+                        display: format!("`{reference}'"),
+                        path: reference,
                     };
                 }
             }
@@ -929,7 +930,7 @@ impl<'a> Runtime<'a> {
     }
 
     /// The path a `FILE HANDLE` name stands for, or the word itself.
-    fn handle_path(&self, word: &str) -> String {
+    pub(crate) fn handle_path(&self, word: &str) -> String {
         self.handles
             .get(&word.to_ascii_uppercase())
             .map(|h| h.path.clone())
@@ -994,60 +995,135 @@ impl<'a> Runtime<'a> {
     // ------------------------------------------------------------------
     // Output commands
 
+    /// LIST, following PSPP's `list.c`: `[/VARIABLES=]vars`, `/CASES=[FROM n]
+    /// [TO n] [BY n]` (applied within each split group, numbering from FROM
+    /// in steps of BY) and `/FORMAT=NUMBERED|UNNUMBERED`. Keywords abbreviate
+    /// to three letters; a later variable list replaces an earlier one, and a
+    /// word that is neither a keyword nor a variable is an error.
     pub fn list(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
         let mut vars: Vec<usize> = Vec::new();
         let mut numbered = false;
-        let mut have_vars = false;
+        let (mut first, mut last, mut step) = (1usize, usize::MAX, 1usize);
+        let positive = |cur: &mut Cur, what: &str, min: usize| -> Result<usize> {
+            match cur.number() {
+                Some(n) if n.fract() == 0.0 && n >= min as f64 => Ok(n as usize),
+                _ => Err(Error::semantic(if min <= 1 {
+                    format!("LIST: Syntax error expecting positive integer for {what}.")
+                } else {
+                    format!("LIST: Syntax error expecting integer {min} or greater for {what}.")
+                })),
+            }
+        };
         while !cur.at_end() {
             cur.match_punct('/');
-            if cur.match_id("VARIABLES") {
+            if cur.at_end() {
+                break;
+            }
+            let word = cur.peek_word().unwrap_or("");
+            let assign_next =
+                matches!(cur.peek_at(1).map(|t| &t.kind), Some(TokenKind::Punct('=')));
+            let is_var = self.data().dict.by_name(word).is_some();
+            let keyword = |k: &str| keyword_matches(word, k) && (assign_next || !is_var);
+            if keyword("VARIABLES") {
+                cur.next();
                 cur.match_assign();
                 vars = parse_var_list(self.data(), &mut cur, true)?;
-                have_vars = true;
-            } else if cur.match_id("FORMAT") {
-                cur.match_assign();
-                if cur.match_id("NUMBERED") {
-                    numbered = true;
-                } else {
-                    cur.match_id("UNNUMBERED");
+                if vars.is_empty() {
+                    return Err(Error::semantic(
+                        "LIST: Syntax error expecting variable name.".to_string(),
+                    ));
                 }
-            } else if cur.match_id("CASES") {
-                cur.match_assign();
-                while !cur.at_end() && !cur.peek_punct('/') {
-                    cur.next();
-                }
-            } else if !have_vars {
-                let group = parse_var_list(self.data(), &mut cur, true)?;
-                if !group.is_empty() {
-                    vars.extend(group);
-                    have_vars = true;
-                } else {
-                    cur.next();
-                }
-            } else {
+            } else if keyword("FORMAT") {
                 cur.next();
+                cur.match_assign();
+                let mut any = false;
+                while let Some(w) = cur.peek_word() {
+                    if keyword_matches(w, "NUMBERED") {
+                        numbered = true;
+                    } else if keyword_matches(w, "UNNUMBERED") {
+                        numbered = false;
+                    } else if keyword_matches(w, "WRAP") || keyword_matches(w, "SINGLE") {
+                        // Line layout only; the table is the same.
+                    } else {
+                        break;
+                    }
+                    cur.next();
+                    any = true;
+                }
+                if !any {
+                    return Err(Error::semantic(
+                        "LIST: Syntax error expecting NUMBERED or UNNUMBERED.".to_string(),
+                    ));
+                }
+            } else if keyword("CASES") {
+                cur.next();
+                cur.match_assign();
+                first = if cur.match_kw("FROM") {
+                    positive(&mut cur, "FROM", 1)?
+                } else {
+                    1
+                };
+                last = if cur.match_id("TO")
+                    || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Number(_)))
+                {
+                    positive(&mut cur, "TO", first)?
+                } else {
+                    usize::MAX
+                };
+                step = if cur.match_id("BY") {
+                    positive(&mut cur, "TO", 1)?
+                } else {
+                    1
+                };
+            } else if cur.peek_word().is_some() {
+                let listed = parse_var_list(self.data(), &mut cur, true).map_err(|_| {
+                    Error::semantic(format!("LIST: {word} is not a variable name."))
+                })?;
+                vars = listed;
+            } else {
+                return Err(Error::semantic(
+                    "LIST: Syntax error expecting variable name.".to_string(),
+                ));
             }
         }
         if vars.is_empty() {
             vars = (0..self.data().dict.vars.len()).collect();
         }
+        let select = |group: &[bool]| -> (Vec<bool>, Vec<usize>) {
+            let mut keep = vec![false; group.len()];
+            let mut numbers = Vec::new();
+            let mut pos = 0usize;
+            for (case, &k) in group.iter().enumerate() {
+                if !k {
+                    continue;
+                }
+                pos += 1;
+                if pos >= first && pos <= last && (pos - first).is_multiple_of(step) {
+                    keep[case] = true;
+                    numbers.push(pos);
+                }
+            }
+            (keep, numbers)
+        };
         let splits: Vec<usize> = self.data().dict.split.clone();
         let filter = self.data().dict.filter;
         let keep = self.case_keep(filter);
         if splits.is_empty() {
-            self.emit_list(&vars, numbered, &keep);
+            let (sel, numbers) = select(&keep);
+            self.emit_list(&vars, numbered, &sel, &numbers);
         } else {
             for group in split_groups(self.data(), &splits, &keep) {
                 self.emit_split_values(&splits, &group);
-                self.emit_list(&vars, numbered, &group);
+                let (sel, numbers) = select(&group);
+                self.emit_list(&vars, numbered, &sel, &numbers);
             }
         }
         Ok(())
     }
 
-    fn case_keep(&self, filter: Option<usize>) -> Vec<bool> {
+    pub(crate) fn case_keep(&self, filter: Option<usize>) -> Vec<bool> {
         let data = self.data();
         (0..data.n_cases())
             .map(|case| match filter {
@@ -1063,7 +1139,7 @@ impl<'a> Runtime<'a> {
             .collect()
     }
 
-    fn emit_list(&mut self, vars: &[usize], numbered: bool, keep: &[bool]) {
+    fn emit_list(&mut self, vars: &[usize], numbered: bool, keep: &[bool], numbers: &[usize]) {
         let data = self.data();
         let mut columns: Vec<String> = Vec::new();
         if numbered {
@@ -1073,12 +1149,13 @@ impl<'a> Runtime<'a> {
             columns.push(data.dict.vars[idx].name.clone());
         }
         let mut table = Table::new("Data List", columns);
-        let mut case_no = 0usize;
+        let mut listed = 0usize;
         for (case, &kept) in keep.iter().take(data.n_cases()).enumerate() {
             if !kept {
                 continue;
             }
-            case_no += 1;
+            let case_no = numbers.get(listed).copied().unwrap_or(listed + 1);
+            listed += 1;
             let mut row: Vec<Cell> = Vec::new();
             if numbered {
                 row.push(Cell::Num(case_no as f64, 0));
@@ -3238,198 +3315,6 @@ impl<'a> Runtime<'a> {
 
     // ------------------------------------------------------------------
     // AGGREGATE
-
-    pub fn aggregate(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let src = self.data().clone();
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut mode_add = false;
-        let mut break_vars: Vec<String> = Vec::new();
-        let mut aggs: Vec<(String, String, Vec<Token>)> = Vec::new();
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("OUTFILE") {
-                cur.match_assign();
-                cur.next();
-                continue;
-            }
-            if cur.match_id("MODE") {
-                cur.match_assign();
-                if cur.match_id("ADDVARIABLES") {
-                    mode_add = true;
-                } else {
-                    cur.match_id("REPLACE");
-                }
-                continue;
-            }
-            if cur.match_id("MISSING") {
-                cur.match_assign();
-                cur.next();
-                continue;
-            }
-            if cur.match_id("BREAK") {
-                cur.match_assign();
-                while let Some(w) = cur.peek_word() {
-                    if cur.peek_punct('/') {
-                        break;
-                    }
-                    break_vars.push(w.to_string());
-                    cur.next();
-                }
-                continue;
-            }
-            let target = match cur.word() {
-                Some(w) => w.to_string(),
-                None => {
-                    cur.next();
-                    continue;
-                }
-            };
-            if !cur.match_assign() {
-                continue;
-            }
-            let func = match cur.word() {
-                Some(w) => w.to_string(),
-                None => continue,
-            };
-            let mut args: Vec<Token> = Vec::new();
-            if cur.match_punct('(') {
-                let mut depth = 1;
-                while let Some(tok) = cur.next() {
-                    match &tok.kind {
-                        TokenKind::Punct('(') => depth += 1,
-                        TokenKind::Punct(')') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    args.push(tok.clone());
-                }
-            }
-            aggs.push((target, func, args));
-        }
-
-        let n = src.n_cases();
-        let break_idx: Vec<usize> = break_vars
-            .iter()
-            .filter_map(|name| src.dict.by_name(name))
-            .collect();
-        let mut groups: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
-        for case in 0..n {
-            let key: Vec<String> = break_idx
-                .iter()
-                .map(|&idx| format_cell(&src, idx, case).trim_end().to_string())
-                .collect();
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, cases)) => cases.push(case),
-                None => groups.push((key, vec![case])),
-            }
-        }
-        groups.sort_by(|a, b| compare_keys(&a.0, &b.0));
-        if groups.is_empty() && break_idx.is_empty() {
-            groups.push((Vec::new(), Vec::new()));
-        }
-
-        let mut out = if mode_add {
-            src.clone()
-        } else {
-            let mut dict = Dictionary::default();
-            let mut columns = Vec::new();
-            for &idx in &break_idx {
-                dict.vars.push(src.dict.vars[idx].clone());
-                columns.push(src.columns[idx].clone());
-            }
-            Dataset {
-                dict,
-                columns,
-                deleted: Vec::new(),
-            }
-        };
-
-        // Create aggregate variables.
-        let mut agg_indices: Vec<usize> = Vec::new();
-        for (target, func, args) in &aggs {
-            let idx = match out.dict.by_name(target) {
-                Some(i) => i,
-                None => {
-                    let source_is_string = args
-                        .iter()
-                        .find_map(|t| t.word())
-                        .and_then(|w| src.dict.by_name(w))
-                        .map(|i| src.dict.vars[i].var_type.is_string())
-                        .unwrap_or(false);
-                    let string_result = source_is_string
-                        && matches!(
-                            func.to_ascii_uppercase().as_str(),
-                            "FIRST" | "LAST" | "MIN" | "MAX" | "SMIN" | "SMAX"
-                        );
-                    if string_result {
-                        let mut var = Variable::new(target.clone(), VarType::String(8));
-                        var.print_format = Format::a(8);
-                        var.write_format = var.print_format;
-                        var.alignment = stubhead_core::Alignment::Left;
-                        var.measure = Measure::Nominal;
-                        add_variable(&mut out, var, None);
-                    } else {
-                        let integer = matches!(
-                            func.to_ascii_uppercase().as_str(),
-                            "N" | "NU" | "NMISS" | "NVALID" | "N_" | "NUMISS"
-                        );
-                        let mut var = Variable::new(target.clone(), VarType::Numeric);
-                        var.print_format = if integer {
-                            Format::new(FormatKind::F, 8, 0)
-                        } else {
-                            Format::f8_2()
-                        };
-                        var.write_format = var.print_format;
-                        add_variable(&mut out, var, Some(crate::expr::Val::Sysmis));
-                    }
-                    let idx = out.dict.by_name(target).unwrap();
-                    out.dict.n_cases = if mode_add { n } else { 0 };
-                    idx
-                }
-            };
-            agg_indices.push(idx);
-        }
-
-        if mode_add {
-            out.dict.n_cases = n;
-            for (gi, (_, cases)) in groups.iter().enumerate() {
-                let _ = gi;
-                for (ai, (target, func, args)) in aggs.iter().enumerate() {
-                    let source_var = args.iter().find_map(|t| t.word());
-                    let value = aggregate_value(&src, source_var, func, args, cases);
-                    let idx = agg_indices[ai];
-                    for &case in cases {
-                        set_case_value(&mut out, idx, case, value.clone());
-                    }
-                    let _ = target;
-                }
-            }
-        } else {
-            for (_, cases) in &groups {
-                let row = out.dict.n_cases;
-                out.dict.n_cases += 1;
-                for (bi, &idx) in break_idx.iter().enumerate() {
-                    let value = cases
-                        .first()
-                        .map(|&case| value_at(&src, idx, case))
-                        .unwrap_or(crate::expr::Val::Sysmis);
-                    set_case_value(&mut out, bi, row, value);
-                }
-                for (ai, (_target, func, args)) in aggs.iter().enumerate() {
-                    let source_var = args.iter().find_map(|t| t.word());
-                    let value = aggregate_value(&src, source_var, func, args, cases);
-                    set_case_value(&mut out, agg_indices[ai], row, value);
-                }
-            }
-        }
-        *self.data_mut() = out;
-        Ok(())
-    }
 
     // ------------------------------------------------------------------
     // FLIP
@@ -7137,7 +7022,7 @@ pub fn trailing_number(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn norm_path(path: &str) -> String {
+pub(crate) fn norm_path(path: &str) -> String {
     std::path::Path::new(path)
         .canonicalize()
         .map(|p| p.to_string_lossy().to_string())
@@ -7389,19 +7274,6 @@ fn split_groups(data: &Dataset, splits: &[usize], keep: &[bool]) -> Vec<Vec<bool
         groups.push(group);
     }
     groups
-}
-
-fn compare_keys(a: &[String], b: &[String]) -> std::cmp::Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let ord = match (x.parse::<f64>(), y.parse::<f64>()) {
-            (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-            _ => x.cmp(y),
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 fn compare_cases(data: &Dataset, idx: usize, a: usize, b: usize) -> std::cmp::Ordering {
@@ -7762,159 +7634,6 @@ fn parse_missing_spec(tokens: &[Token]) -> MissingRules {
         0 => MissingRules::None,
         1 => MissingRules::One(numbers[0]),
         _ => MissingRules::Discrete(numbers),
-    }
-}
-
-fn aggregate_value(
-    data: &Dataset,
-    source_var: Option<&str>,
-    func: &str,
-    args: &[Token],
-    cases: &[usize],
-) -> Val {
-    let func = func.to_ascii_uppercase();
-    let name = match source_var {
-        Some(n) => n,
-        None => return Val::Num(cases.len() as f64),
-    };
-    let idx = match data.dict.by_name(name) {
-        Some(i) => i,
-        None => return Val::Sysmis,
-    };
-    let is_string = data.dict.vars[idx].var_type.is_string();
-    let values: Vec<Val> = cases.iter().map(|&c| value_at(data, idx, c)).collect();
-    if is_string {
-        match func.as_str() {
-            "FIRST" => return values.first().cloned().unwrap_or(Val::Sysmis),
-            "LAST" => return values.last().cloned().unwrap_or(Val::Sysmis),
-            "MIN" | "SMIN" => {
-                return values
-                    .iter()
-                    .filter_map(|v| match v {
-                        Val::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .min()
-                    .map(Val::Str)
-                    .unwrap_or(Val::Sysmis);
-            }
-            "MAX" | "SMAX" => {
-                return values
-                    .iter()
-                    .filter_map(|v| match v {
-                        Val::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .max()
-                    .map(Val::Str)
-                    .unwrap_or(Val::Sysmis);
-            }
-            _ => return Val::Sysmis,
-        }
-    }
-    let mut nums: Vec<f64> = values
-        .iter()
-        .filter_map(|v| match v {
-            Val::Num(x) => Some(*x),
-            _ => None,
-        })
-        .collect();
-    let n = nums.len();
-    match func.as_str() {
-        "N" | "N_" => Val::Num(n as f64),
-        "NU" => Val::Num(cases.len() as f64),
-        "NMISS" => Val::Num((cases.len() - n) as f64),
-        "SUM" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                Val::Num(nums.iter().sum())
-            }
-        }
-        "MEAN" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                Val::Num(nums.iter().sum::<f64>() / n as f64)
-            }
-        }
-        "MIN" => nums
-            .iter()
-            .cloned()
-            .fold(None, |acc: Option<f64>, x| {
-                Some(acc.map(|a| a.min(x)).unwrap_or(x))
-            })
-            .map(Val::Num)
-            .unwrap_or(Val::Sysmis),
-        "MAX" => nums
-            .iter()
-            .cloned()
-            .fold(None, |acc: Option<f64>, x| {
-                Some(acc.map(|a| a.max(x)).unwrap_or(x))
-            })
-            .map(Val::Num)
-            .unwrap_or(Val::Sysmis),
-        "MEDIAN" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let mid = nums.len() / 2;
-                if nums.len().is_multiple_of(2) {
-                    Val::Num((nums[mid - 1] + nums[mid]) / 2.0)
-                } else {
-                    Val::Num(nums[mid])
-                }
-            }
-        }
-        "SD" => {
-            if n < 2 {
-                Val::Sysmis
-            } else {
-                let mean = nums.iter().sum::<f64>() / n as f64;
-                let var = nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0);
-                Val::Num(var.sqrt())
-            }
-        }
-        "FIRST" => values.first().cloned().unwrap_or(Val::Sysmis),
-        "LAST" => values.last().cloned().unwrap_or(Val::Sysmis),
-        "VAR" => {
-            if n < 2 {
-                Val::Sysmis
-            } else {
-                let mean = nums.iter().sum::<f64>() / n as f64;
-                Val::Num(nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0))
-            }
-        }
-        _ => {
-            // Functions with a value argument: FGT(x, v), FIN(x, lo, hi).
-            let mut arg_nums: Vec<f64> =
-                args.iter().filter_map(|t| token_number(Some(t))).collect();
-            if func.starts_with("P") && func.ends_with('T') {
-                // Percentiles: PGT(v), PIN(lo, hi), PLT(v).
-                arg_nums.extend(nums.iter().cloned());
-                let _ = arg_nums;
-                return Val::Sysmis;
-            }
-            if matches!(func.as_str(), "FGT" | "FGE" | "FEQ" | "FLT" | "FLE") {
-                let threshold = arg_nums.first().copied().unwrap_or(0.0);
-                let count = nums
-                    .iter()
-                    .filter(|&&x| match func.as_str() {
-                        "FGT" => x > threshold,
-                        "FGE" => x >= threshold,
-                        "FEQ" => x == threshold,
-                        "FLT" => x < threshold,
-                        _ => x <= threshold,
-                    })
-                    .count() as f64;
-                return Val::Num(count / n.max(1) as f64);
-            }
-            if func.starts_with("F") {
-                return Val::Sysmis;
-            }
-            Val::Sysmis
-        }
     }
 }
 

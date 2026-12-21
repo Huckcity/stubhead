@@ -16,6 +16,7 @@ use stubhead_core::{
     Result, Session, Table, Token, TokenKind, Value, VarType, Variable,
 };
 
+pub mod aggregate;
 pub mod commands;
 pub mod crosstabs_ext;
 pub mod examine_ext;
@@ -571,7 +572,14 @@ impl<'a> Runtime<'a> {
                 let text = String::from_utf8_lossy(&text)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+                // The newline that ends the last record does not start
+                // another one: `split` would read a phantom all-blank case.
+                let body = text.strip_suffix('\n').unwrap_or(&text);
+                let lines: Vec<String> = if body.is_empty() && text.is_empty() {
+                    Vec::new()
+                } else {
+                    body.split('\n').map(|l| l.to_string()).collect()
+                };
                 let reader = self.last_reader.clone().ok_or_else(|| {
                     Error::semantic("DATA LIST has no field specification".to_string())
                 })?;

@@ -62,6 +62,7 @@ pub fn run(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             name.push_str(&next_w.to_ascii_uppercase());
             pos += 2;
         }
+        let name = canonical_subcommand(&name);
         let mut args = Vec::new();
         while pos < rest.len() && !matches!(rest[pos].kind, TokenKind::Punct('/')) {
             args.push(rest[pos].clone());
@@ -262,6 +263,43 @@ fn valid_num(data: &Dataset, idx: usize, case: usize, include_user_missing: bool
         return None;
     }
     Some(v)
+}
+
+/// NPAR TESTS subcommands that abbreviate to three or more letters, as in
+/// SPSS and PSPP (`/CHI`, `/WIL`, `/MED`). Hyphenated names are exact.
+const SUBCOMMANDS: &[&str] = &[
+    "BINOMIAL",
+    "CHISQUARE",
+    "COCHRAN",
+    "FRIEDMAN",
+    "KENDALL",
+    "KOLMOGOROV-SMIRNOV",
+    "KRUSKAL-WALLIS",
+    "MANN-WHITNEY",
+    "MCNEMAR",
+    "MEDIAN",
+    "MISSING",
+    "METHOD",
+    "RUNS",
+    "SIGN",
+    "STATISTICS",
+    "WILCOXON",
+    "JONCKHEERE-TERPSTRA",
+    "EXPECTED",
+];
+
+fn canonical_subcommand(name: &str) -> String {
+    if name.contains('-') || SUBCOMMANDS.contains(&name) {
+        return name.to_string();
+    }
+    let hits: Vec<&&str> = SUBCOMMANDS
+        .iter()
+        .filter(|k| !k.contains('-') && crate::commands::keyword_matches(name, k))
+        .collect();
+    match hits.as_slice() {
+        [one] => one.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 fn case_weight(data: &Dataset, case: usize) -> Option<f64> {

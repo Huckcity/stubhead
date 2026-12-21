@@ -1077,6 +1077,7 @@ impl<'a> Runtime<'a> {
             name.as_str(),
             "LIST"
                 | "PRINT"
+                | "AGGREGATE"
                 | "DESCRIPTIVES"
                 | "FREQUENCIES"
                 | "CROSSTABS"

@@ -606,10 +606,12 @@ impl<'a> Runtime<'a> {
         // a later ELSE IF condition reads.
         let mut cond = cond;
         self.resolve_expr(&mut cond, &[])?;
+        self.check_expr(&cond, &[], expr::Want::Boolean)?;
         let then_instrs = self.compile_branch(&then_cmds)?;
         let mut elifs = Vec::new();
         for (mut c, body) in elifs_cmds {
             self.resolve_expr(&mut c, &[])?;
+            self.check_expr(&c, &[], expr::Want::Boolean)?;
             elifs.push((c, self.compile_branch(&body)?));
         }
         let els = self.compile_branch(&else_cmds)?;
@@ -651,6 +653,7 @@ impl<'a> Runtime<'a> {
         let (mut from, mut to) = (from, to);
         for e in [&mut from, &mut to, &mut by] {
             self.resolve_expr(e, &[])?;
+            self.check_expr(e, &[], expr::Want::Value(expr::Ty::Number))?;
         }
         let end = Self::find_block_end(commands, *i + 1, "LOOP");
         let body = self.compile_branch(&commands[*i + 1..end])?;

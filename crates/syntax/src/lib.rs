@@ -485,6 +485,36 @@ impl<'a> Runtime<'a> {
         expr::resolve(e, &scope)
     }
 
+    /// Check the type of a resolved expression against what the command
+    /// needs (see [`expr::check_type`]).
+    pub fn check_expr(&self, e: &Expr, creating: &[String], want: expr::Want) -> Result<()> {
+        let scope = expr::Scope {
+            data: self.data(),
+            vectors: &self.vectors,
+            creating,
+        };
+        expr::check_type(e, &scope, want)
+    }
+
+    /// What an assignment to `target` needs: a value of the existing
+    /// variable's type, or a number for a variable the command creates.
+    pub fn target_want<'t>(&self, target: &'t str) -> expr::Want<'t> {
+        match self.data().dict.by_name(target) {
+            Some(i) if self.data().dict.vars[i].var_type.is_string() => {
+                expr::Want::Value(expr::Ty::String)
+            }
+            Some(_) => expr::Want::Value(expr::Ty::Number),
+            None if self
+                .scratch_vars
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(target)) =>
+            {
+                expr::Want::Value(expr::Ty::Number)
+            }
+            None => expr::Want::NewVariable(target),
+        }
+    }
+
     pub fn data_mut(&mut self) -> &mut Dataset {
         &mut self.session.datasets[self.session.active].1
     }

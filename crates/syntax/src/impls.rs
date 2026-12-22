@@ -1697,6 +1697,11 @@ impl<'a> Runtime<'a> {
         cur.match_assign();
         let mut expr = expr::parse(cur.rest())?;
         self.resolve_expr(&mut expr, std::slice::from_ref(&target))?;
+        self.check_expr(
+            &expr,
+            std::slice::from_ref(&target),
+            self.target_want(&target),
+        )?;
         if target.starts_with('#') {
             if !self
                 .scratch_vars
@@ -1755,11 +1760,14 @@ impl<'a> Runtime<'a> {
         }
         let mut index = expr::parse(&cur_tokens(cur.tokens(), start, end))?;
         self.resolve_expr(&mut index, &[])?;
+        self.check_expr(&index, &[], expr::Want::Value(expr::Ty::Number))?;
         if !cur.match_assign() {
             return Err(Error::semantic(format!("{command}: expecting `=`.")));
         }
         let mut expr = expr::parse(cur.rest())?;
         self.resolve_expr(&mut expr, &[])?;
+        let member = members.first().map(String::as_str).unwrap_or_default();
+        self.check_expr(&expr, &[], self.target_want(member))?;
         Ok(Some(Instr::ComputeVector {
             members,
             index,
@@ -1769,29 +1777,19 @@ impl<'a> Runtime<'a> {
 
     pub fn if_cmd(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        let mut cond = if cur.match_punct('(') {
-            let start = cur.save();
-            let mut depth = 1;
-            let mut end = start;
-            while let Some(tok) = cur.next() {
-                match tok.kind {
-                    TokenKind::Punct('(') => depth += 1,
-                    TokenKind::Punct(')') => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = cur.save() - 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            expr::parse(&cur_tokens(&cmd.tokens, start, end))?
-        } else {
-            let rest = cur.rest().to_vec();
-            expr::parse(&rest)?
-        };
+        // The condition is the longest expression at the start, so it ends
+        // where the target begins, with or without parentheses, as in PSPP.
+        let (mut cond, used) = expr::parse_prefix(cur.rest())?;
+        for _ in 0..used {
+            cur.next();
+        }
+        if cur.at_end() {
+            return Err(Error::semantic(
+                "IF: expecting a target variable name after the condition.".to_string(),
+            ));
+        }
         self.resolve_expr(&mut cond, &[])?;
+        self.check_expr(&cond, &[], expr::Want::Boolean)?;
         // Optional target assignment.
         let mut then = Vec::new();
         if !cur.at_end()
@@ -1802,6 +1800,7 @@ impl<'a> Runtime<'a> {
             } else if cur.match_assign() {
                 let mut expr = expr::parse(cur.rest())?;
                 self.resolve_expr(&mut expr, &[target.to_string()])?;
+                self.check_expr(&expr, &[target.to_string()], self.target_want(target))?;
                 if self.data().dict.by_name(target).is_none() && !target.starts_with('#') {
                     let mut var = Variable::new(target, VarType::Numeric);
                     var.print_format = Format::f8_2();
@@ -1812,7 +1811,15 @@ impl<'a> Runtime<'a> {
                     target: target.to_string(),
                     expr,
                 });
+            } else {
+                return Err(Error::semantic(format!(
+                    "IF: expecting `=` after the target {target}."
+                )));
             }
+        } else {
+            return Err(Error::semantic(
+                "IF: expecting a target variable name after the condition.".to_string(),
+            ));
         }
         self.instrs.push(Instr::If {
             cond,
@@ -2219,6 +2226,7 @@ impl<'a> Runtime<'a> {
         cur.match_id("IF");
         let mut expr = expr::parse(cur.rest())?;
         self.resolve_expr(&mut expr, &[])?;
+        self.check_expr(&expr, &[], expr::Want::Boolean)?;
         self.flush()?;
         let lag = self.data().clone();
         let n = self.data().n_cases();
@@ -4210,26 +4218,13 @@ impl<'a> Runtime<'a> {
                 }
                 "IF" => {
                     let mut cur = Cur::new(&cmd.tokens);
-                    let cond = if cur.match_punct('(') {
-                        let mut depth = 1;
-                        let mut inner = Vec::new();
-                        while let Some(tok) = cur.next() {
-                            match &tok.kind {
-                                TokenKind::Punct('(') => depth += 1,
-                                TokenKind::Punct(')') => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            inner.push(tok.clone());
-                        }
-                        expr::parse(&inner)?
-                    } else {
-                        return Ok(());
-                    };
+                    // The condition ends where the target begins, with or
+                    // without parentheses. An unparenthesised condition used
+                    // to end the whole input program block in silence.
+                    let (cond, used) = expr::parse_prefix(cur.rest())?;
+                    for _ in 0..used {
+                        cur.next();
+                    }
                     if expr::truthy(&self.eval_prog(&cond))
                         && let Some(target) = cur.word()
                         && cur.match_assign()

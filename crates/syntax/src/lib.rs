@@ -16,12 +16,15 @@ use stubhead_core::{
     Result, Session, Table, Token, TokenKind, Value, VarType, Variable,
 };
 
+pub mod aggregate;
 pub mod commands;
 pub mod crosstabs_ext;
 pub mod examine_ext;
 pub mod expr;
 pub mod factor_matrix;
 pub mod format;
+mod fsio;
+pub mod grammar;
 pub mod impls;
 pub mod matrix;
 pub mod matrix_lang;
@@ -77,57 +80,55 @@ pub(crate) fn csv_escape_diag(raw: &str) -> String {
 
 /// Split a token stream into commands.  A `BEGIN DATA` block is its own
 /// command with an empty name (the token payload carries the block index).
+///
+/// A command may begin with `+` or `-` (batch syntax marks a new command
+/// that way, and SPSS accepts it everywhere); the sign is not part of the
+/// name, so it is dropped before the name is taken.
 pub fn split_commands(tokens: Vec<Token>) -> Vec<Command> {
     let mut out = Vec::new();
     let mut current: Vec<Token> = Vec::new();
     for token in tokens {
         if matches!(token.kind, TokenKind::End) {
-            if let Some(first) = current.first() {
-                if matches!(first.kind, TokenKind::Data(_)) {
-                    out.push(Command {
-                        name: String::new(),
-                        tokens: current.clone(),
-                        line: first.line,
-                    });
-                } else {
-                    let is_word = first.word().is_some();
-                    out.push(Command {
-                        name: first.word().unwrap_or("").to_ascii_uppercase(),
-                        line: first.line,
-                        tokens: if is_word {
-                            current[1..].to_vec()
-                        } else {
-                            current.clone()
-                        },
-                    });
-                }
+            if let Some(cmd) = command_from(&current) {
+                out.push(cmd);
             }
             current.clear();
         } else {
             current.push(token);
         }
     }
-    if let Some(first) = current.first() {
-        if matches!(first.kind, TokenKind::Data(_)) {
-            out.push(Command {
-                name: String::new(),
-                line: first.line,
-                tokens: current.clone(),
-            });
-        } else {
-            let is_word = first.word().is_some();
-            out.push(Command {
-                name: first.word().unwrap_or("").to_ascii_uppercase(),
-                line: first.line,
-                tokens: if is_word {
-                    current[1..].to_vec()
-                } else {
-                    current.clone()
-                },
-            });
-        }
+    if let Some(cmd) = command_from(&current) {
+        out.push(cmd);
     }
     out
+}
+
+fn command_from(current: &[Token]) -> Option<Command> {
+    let first = current.first()?;
+    if matches!(first.kind, TokenKind::Data(_)) {
+        return Some(Command {
+            name: String::new(),
+            line: first.line,
+            tokens: current.to_vec(),
+        });
+    }
+    let current = match (&first.kind, current.get(1)) {
+        (TokenKind::Punct('+' | '-'), Some(next)) if next.word().is_some() => &current[1..],
+        _ => current,
+    };
+    let first = &current[0];
+    Some(match first.word() {
+        Some(word) => Command {
+            name: word.to_ascii_uppercase(),
+            line: first.line,
+            tokens: current[1..].to_vec(),
+        },
+        None => Command {
+            name: String::new(),
+            line: first.line,
+            tokens: current.to_vec(),
+        },
+    })
 }
 
 /// Where the active dataset's cases come from.
@@ -202,6 +203,12 @@ pub enum Reader {
 pub enum Instr {
     Compute {
         target: String,
+        expr: Expr,
+    },
+    /// `COMPUTE v(i) = expr` for a VECTOR `v`: the members and the index.
+    ComputeVector {
+        members: Vec<String>,
+        index: Expr,
         expr: Expr,
     },
     If {
@@ -359,6 +366,8 @@ pub struct Runtime<'a> {
     pub source_name: String,
     pub source_lines: Vec<String>,
     pub pending_warnings: Vec<String>,
+    /// VECTOR declarations: upper-case name → member variables, in order.
+    pub vectors: HashMap<String, Vec<String>>,
     /// Override decimal places for `Sig.` columns set by `OUTPUT MODIFY /TABLECELLS SELECT=[SIGNIFICANCE] FORMAT=...`.
     pub output_sig_decimals: Option<usize>,
 }
@@ -410,6 +419,7 @@ impl<'a> Runtime<'a> {
             source_name: String::new(),
             source_lines: Vec::new(),
             pending_warnings: Vec::new(),
+            vectors: HashMap::new(),
             output_sig_decimals: None,
         }
     }
@@ -461,6 +471,48 @@ impl<'a> Runtime<'a> {
 
     pub fn data(&self) -> &Dataset {
         &self.session.datasets[self.session.active].1
+    }
+
+    /// Check the names in a parsed expression against the active dictionary
+    /// and the declared vectors (see [`expr::resolve`]). `creating` lists
+    /// variables the command itself creates, such as a COMPUTE target.
+    pub fn resolve_expr(&self, e: &mut Expr, creating: &[String]) -> Result<()> {
+        let scope = expr::Scope {
+            data: self.data(),
+            vectors: &self.vectors,
+            creating,
+        };
+        expr::resolve(e, &scope)
+    }
+
+    /// Check the type of a resolved expression against what the command
+    /// needs (see [`expr::check_type`]).
+    pub fn check_expr(&self, e: &Expr, creating: &[String], want: expr::Want) -> Result<()> {
+        let scope = expr::Scope {
+            data: self.data(),
+            vectors: &self.vectors,
+            creating,
+        };
+        expr::check_type(e, &scope, want)
+    }
+
+    /// What an assignment to `target` needs: a value of the existing
+    /// variable's type, or a number for a variable the command creates.
+    pub fn target_want<'t>(&self, target: &'t str) -> expr::Want<'t> {
+        match self.data().dict.by_name(target) {
+            Some(i) if self.data().dict.vars[i].var_type.is_string() => {
+                expr::Want::Value(expr::Ty::String)
+            }
+            Some(_) => expr::Want::Value(expr::Ty::Number),
+            None if self
+                .scratch_vars
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(target)) =>
+            {
+                expr::Want::Value(expr::Ty::Number)
+            }
+            None => expr::Want::NewVariable(target),
+        }
     }
 
     pub fn data_mut(&mut self) -> &mut Dataset {
@@ -546,14 +598,18 @@ impl<'a> Runtime<'a> {
                 }
             }
             Source::TextFile { path, .. } => {
-                let text = std::fs::read(&path).map_err(|e| Error::Io {
-                    context: format!("reading {path}"),
-                    source: e,
-                })?;
+                let text = fsio::read_bytes(self.session, &path)?;
                 let text = String::from_utf8_lossy(&text)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+                // The newline that ends the last record does not start
+                // another one: `split` would read a phantom all-blank case.
+                let body = text.strip_suffix('\n').unwrap_or(&text);
+                let lines: Vec<String> = if body.is_empty() && text.is_empty() {
+                    Vec::new()
+                } else {
+                    body.split('\n').map(|l| l.to_string()).collect()
+                };
                 let reader = self.last_reader.clone().ok_or_else(|| {
                     Error::semantic("DATA LIST has no field specification".to_string())
                 })?;
@@ -586,8 +642,9 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let n = self.data().n_cases();
+        // Scratch variables keep their values from one case to the next.
+        let mut scratch = HashMap::new();
         for case in 0..n {
-            let mut scratch = HashMap::new();
             for instr in segment {
                 self.apply_case_instr(instr, case, &mut scratch, lag)?;
             }
@@ -630,7 +687,34 @@ impl<'a> Runtime<'a> {
                     }
                     .eval(expr)
                 };
-                self.assign_case(target, case, value)?;
+                if target.starts_with('#') {
+                    // Scratch variables live outside the dictionary.
+                    scratch.insert(target.to_ascii_lowercase(), value);
+                } else {
+                    self.assign_case(target, case, value)?;
+                }
+                Ok(())
+            }
+            Instr::ComputeVector {
+                members,
+                index,
+                expr,
+            } => {
+                let (i, value) = {
+                    let data: &Dataset = self.data();
+                    let ev = Eval {
+                        data,
+                        case,
+                        scratch,
+                        lag: Some(lag),
+                        filter_missing: true,
+                    };
+                    (ev.eval(index).as_num(), ev.eval(expr))
+                };
+                // PSPP leaves the case alone when the index is out of range.
+                if !i.is_nan() && i >= 1.0 && i < members.len() as f64 + 1.0 {
+                    self.assign_case(&members[i as usize - 1], case, value)?;
+                }
                 Ok(())
             }
             Instr::If {
@@ -735,7 +819,11 @@ impl<'a> Runtime<'a> {
                 let mut value = start;
                 let mut guard = 0;
                 while (step > 0.0 && value <= end) || (step < 0.0 && value >= end) {
-                    scratch.insert(var.clone(), Val::Num(value));
+                    if var.starts_with('#') {
+                        scratch.insert(var.to_ascii_lowercase(), Val::Num(value));
+                    } else {
+                        self.assign_case(var, case, Val::Num(value))?;
+                    }
                     for nested in body {
                         self.apply_case_instr(nested, case, scratch, lag)?;
                     }

@@ -32,6 +32,33 @@ fn tokenizer_handles_comments_and_continuation() {
 }
 
 #[test]
+fn plus_and_minus_command_prefixes_run_the_command() {
+    let lexed =
+        tokenizer::lex("+FREQUENCIES VARIABLES=r.\n-DESCRIPTIVES r.\nCOMPUTE y = -1.").unwrap();
+    let commands = stubhead_syntax::split_commands(lexed.tokens);
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["FREQUENCIES", "DESCRIPTIVES", "COMPUTE"]);
+    assert!(commands[0].tokens[0].is_word("VARIABLES"));
+
+    let src = "DATA LIST LIST NOTABLE /r.\nBEGIN DATA.\n1\n2\n2\nEND DATA.\n";
+    let signed = execute(&format!("{src}+FREQUENCIES VARIABLES=r.\n-DESCRIPTIVES r."));
+    let plain = execute(&format!("{src}FREQUENCIES VARIABLES=r.\nDESCRIPTIVES r."));
+    assert!(signed.contains("Table: Descriptive Statistics"), "{signed}");
+    assert_eq!(signed, plain);
+}
+
+#[test]
+fn a_command_without_a_name_is_an_error_not_skipped() {
+    let mut session = Session::new(Dataset::default());
+    let err = run(
+        &mut session,
+        "DATA LIST LIST /r.\nBEGIN DATA.\n1\nEND DATA.\n1 + 2.\nLIST.",
+    )
+    .expect_err("a nameless command must not run silently");
+    assert!(err.to_string().contains("expecting command name"), "{err}");
+}
+
+#[test]
 fn compute_builds_new_variables_and_expressions() {
     let csv = execute(
         "DATA LIST LIST NOTABLE /a b.\nBEGIN DATA.\n1 2\n3 4\nEND DATA.\n\

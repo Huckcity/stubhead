@@ -13,7 +13,7 @@ mod coxreg;
 mod crosstabs;
 mod data;
 mod descriptives;
-mod dist;
+pub mod dist;
 mod examine;
 mod factor;
 mod frequencies;
@@ -30,6 +30,9 @@ mod reliability;
 mod roc;
 mod survival;
 mod ttest;
+pub mod xtab_measures;
+
+pub use crosstabs::CountRule;
 
 pub fn dispatch(session: &mut Session, command: &Command) -> Result<bool> {
     match command.name.as_str() {

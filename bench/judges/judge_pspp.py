@@ -6,7 +6,12 @@ output PSPP produces. This harness extracts those pairs, runs Stubhead with the
 same input in a temporary directory, and compares the output table for table.
 It is an independent oracle: the expected text was produced by PSPP, not by us.
 
-Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring]
+Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring] [--cat-csv]
+
+--cat-csv also scores checks of the form `pspp -o pspp.csv x.sps` followed by
+`cat pspp.csv`: Stubhead's CSV stdout for x.sps is compared with the file PSPP
+wrote. These are not in the published denominator yet (roadmap: adding them is
+a recorded decision), so the default run leaves them out.
 """
 import json
 import os
@@ -133,7 +138,15 @@ def at_blocks(path):
                 files[args[0].strip()] = content
         checks = []
         for args in iter_m4_calls(body, "AT_CHECK"):
-            if len(args) >= 2 and args[1].strip().isdigit():
+            if not args:
+                continue
+            if len(args) < 2 or not args[1].strip().isdigit():
+                # `AT_CHECK([pspp save.sps])` (or status `ignore`): not scored,
+                # but Autotest still runs it, and later checks read the files it
+                # writes. Keep it as a run-only step, in order.
+                checks.append((args[0].strip(), None, ""))
+                continue
+            if len(args) >= 2:
                 command = args[0].strip()
                 status = int(args[1].strip())
                 expected = args[2] if len(args) >= 3 else ""
@@ -156,6 +169,9 @@ def normalize(text):
     return "\n".join(lines)
 
 
+CAT_CSV = False
+
+
 def run_case(case, tmp: Path):
     for name, content in case["files"].items():
         (tmp / name).write_text(content)
@@ -168,23 +184,43 @@ def run_case(case, tmp: Path):
                 break
 
     results = []
+    csv_source = {}
     for command, status, expected in case["checks"]:
+        words = command.split()
+        sps = next((w for w in words if w.endswith(".sps")), None)
+        cat = re.fullmatch(r"cat\s+(\S+\.csv)", command.strip())
+        if CAT_CSV and cat and status == 0 and cat.group(1) in csv_source:
+            # Re-run the script that wrote this CSV and score its stdout.
+            sps = csv_source[cat.group(1)]
+            command = f"pspp -O format=csv {sps}"
+            words = command.split()
+        elif "pspp" in words and sps:
+            for k, w in enumerate(words[:-1]):
+                if w == "-o" and words[k + 1].endswith(".csv"):
+                    csv_source[words[k + 1]] = sps
+        if "pspp" not in words or not sps or sps not in case["files"]:
+            continue
         m = re.search(r"-O\s+format=(\w+)", command)
-        if not m or m.group(1).lower() != "csv":
-            # PSPP's default is its box output; `-o file.csv` writes to a file.
-            continue
-        sps = None
-        for word in command.split():
-            if word.endswith(".sps"):
-                sps = word
-                break
-        if not sps or sps not in case["files"]:
-            continue
-        if status != 0:
-            continue  # error-path checks are not scored yet
         marker = normalize(expected).lower()
-        if marker in ("", "ignore", "stdout", "stderr", "expout"):
-            continue  # Autotest placeholders, not literal output
+        scored = (
+            # PSPP's default is its box output; `-o file.csv` writes to a file.
+            m is not None
+            and m.group(1).lower() == "csv"
+            # Error-path checks are not scored yet.
+            and status == 0
+            # Autotest placeholders, not literal output.
+            and marker not in ("", "ignore", "stdout", "stderr", "expout")
+        )
+        if not scored:
+            # Run it anyway, unscored, as Autotest does: a later check may read
+            # the file this step saves (SAVE, EXPORT, MSAVE, ...).
+            try:
+                subprocess.run(
+                    [BIN, "run", sps], cwd=tmp, capture_output=True, text=True, timeout=60
+                )
+            except subprocess.TimeoutExpired:
+                pass
+            continue
         proc = subprocess.run(
             [BIN, "run", sps],
             cwd=tmp,
@@ -226,6 +262,9 @@ def main(argv):
             limit = int(argv[i + 1]); i += 2
         elif argv[i] == "--json":
             json_out = argv[i + 1]; i += 2
+        elif argv[i] == "--cat-csv":
+            global CAT_CSV
+            CAT_CSV = True; i += 1
         elif argv[i] == "--filter":
             filt = argv[i + 1]; i += 2
         else:

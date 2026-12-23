@@ -39,6 +39,9 @@ impl<'t> Cur<'t> {
     pub fn save(&self) -> usize {
         self.pos
     }
+    pub fn tokens(&self) -> &'t [Token] {
+        self.tokens
+    }
     pub fn restore(&mut self, pos: usize) {
         self.pos = pos;
     }
@@ -69,6 +72,21 @@ impl<'t> Cur<'t> {
             ..
         }) = self.peek()
             && w.eq_ignore_ascii_case(word)
+        {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+    /// Matches `keyword` or an abbreviation of it of at least three letters,
+    /// as PSPP's `lex_match_id` and SPSS do (`DESCEND`, `DESC` for
+    /// `DESCENDING`).
+    pub fn match_kw(&mut self, keyword: &str) -> bool {
+        if let Some(Token {
+            kind: TokenKind::Word(w),
+            ..
+        }) = self.peek()
+            && keyword_matches(w, keyword)
         {
             self.pos += 1;
             return true;
@@ -161,6 +179,18 @@ impl<'t> Cur<'t> {
     pub fn rest(&self) -> &'t [Token] {
         &self.tokens[self.pos.min(self.tokens.len())..]
     }
+}
+
+/// True if `word` is `keyword` or an abbreviation of it with at least three
+/// letters, ignoring case.
+pub fn keyword_matches(word: &str, keyword: &str) -> bool {
+    if word.eq_ignore_ascii_case(keyword) {
+        return true;
+    }
+    word.len() >= 3
+        && word.len() < keyword.len()
+        && keyword.is_char_boundary(word.len())
+        && keyword[..word.len()].eq_ignore_ascii_case(word)
 }
 
 /// A variable name or a `A TO B` range in a variable list.
@@ -401,6 +431,16 @@ impl<'a> Runtime<'a> {
             }
             match name.as_str() {
                 "" => {
+                    let cmd = &commands[*i];
+                    if !cmd
+                        .tokens
+                        .iter()
+                        .any(|t| matches!(t.kind, TokenKind::Data(_)))
+                    {
+                        // Anything that is neither data nor a named command
+                        // (`1 + 2.`, `+.`) used to be skipped without a word.
+                        return Err(Error::syntax(cmd.line, 1, "expecting command name"));
+                    }
                     for tok in &commands[*i].tokens {
                         if let TokenKind::Data(lines) = &tok.kind
                             && let Some(first) = lines.first()
@@ -562,9 +602,16 @@ impl<'a> Runtime<'a> {
             pending_cond.take(),
         )?;
 
+        // Check names in source order: a branch may create a variable that
+        // a later ELSE IF condition reads.
+        let mut cond = cond;
+        self.resolve_expr(&mut cond, &[])?;
+        self.check_expr(&cond, &[], expr::Want::Boolean)?;
         let then_instrs = self.compile_branch(&then_cmds)?;
         let mut elifs = Vec::new();
-        for (c, body) in elifs_cmds {
+        for (mut c, body) in elifs_cmds {
+            self.resolve_expr(&mut c, &[])?;
+            self.check_expr(&c, &[], expr::Want::Boolean)?;
             elifs.push((c, self.compile_branch(&body)?));
         }
         let els = self.compile_branch(&else_cmds)?;
@@ -599,10 +646,15 @@ impl<'a> Runtime<'a> {
             by_pos = Some(p);
         }
         let to = expr::parse(&rest[to_pos + 1..end_pos])?;
-        let by = match by_pos {
+        let mut by = match by_pos {
             Some(p) => expr::parse(&rest[p + 1..])?,
             None => Expr::Num(1.0),
         };
+        let (mut from, mut to) = (from, to);
+        for e in [&mut from, &mut to, &mut by] {
+            self.resolve_expr(e, &[])?;
+            self.check_expr(e, &[], expr::Want::Value(expr::Ty::Number))?;
+        }
         let end = Self::find_block_end(commands, *i + 1, "LOOP");
         let body = self.compile_branch(&commands[*i + 1..end])?;
         // A `#` loop variable is a scratch variable, handled by the case
@@ -1004,6 +1056,20 @@ impl<'a> Runtime<'a> {
         } else {
             cmd
         };
+        let grammar_cmd;
+        let dict = &self.data().dict;
+        let is_var = |w: &str| dict.by_name(w).is_some();
+        let canonical = crate::grammar::canonicalize(cmd, &is_var)?;
+        let cmd = match canonical {
+            Some((canon, warnings)) => {
+                for w in &warnings {
+                    self.emit_diag(cmd.line, "warning", w);
+                }
+                grammar_cmd = canon;
+                &grammar_cmd
+            }
+            None => cmd,
+        };
         let name = cmd.name.clone();
         if name.starts_with('!') {
             let mut i = 0usize;
@@ -1014,6 +1080,7 @@ impl<'a> Runtime<'a> {
             name.as_str(),
             "LIST"
                 | "PRINT"
+                | "AGGREGATE"
                 | "DESCRIPTIVES"
                 | "FREQUENCIES"
                 | "CROSSTABS"

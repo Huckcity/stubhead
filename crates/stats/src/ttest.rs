@@ -4,7 +4,7 @@ use stubhead_core::{Cell, Command, Error, OutputItem, Result, Session, Table, To
 
 use crate::data::{
     self, WMoments, case_usable, case_weight, count_cell, include_user_missing, moments_for,
-    num_cell, numbers, numeric_label, parse_subcommands, words_as_vars,
+    num_cell, numbers, numeric_label, numeric_vars, parse_subcommands,
 };
 use crate::dist;
 
@@ -25,23 +25,30 @@ fn subset_moments(
     m
 }
 
+/// `/CRITERIA=CI(.90)` as a proportion. `CI(90)` and PSPP's `CIN(90)` are
+/// read as percentages, so neither yields a meaningless interval.
 fn ci_level(subs: &data::Subcommands) -> f64 {
     subs.get("CRITERIA")
-        .and_then(|tokens| {
-            tokens
-                .iter()
-                .find_map(|t| match t.kind {
-                    TokenKind::Number(v) if (0.0..1.0).contains(&v) => Some(v),
-                    _ => None,
-                })
-                .or_else(|| numbers(tokens).into_iter().next())
-        })
+        .and_then(|tokens| numbers(tokens).into_iter().next())
+        .map(|v| if v > 1.0 && v < 100.0 { v / 100.0 } else { v })
+        .filter(|v| *v > 0.0 && *v < 1.0)
         .unwrap_or(0.95)
+}
+
+/// The confidence level for a column header: `95%`, `90%`, `99.9%`.
+fn ci_pct(alpha: f64) -> String {
+    let pct = ((1.0 - alpha) * 1000.0).round() / 10.0;
+    if pct.fract() == 0.0 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct}%")
+    }
 }
 
 pub fn run(session: &mut Session, command: &Command) -> Result<()> {
     let include_missing = include_user_missing(session, command);
-    let subs = parse_subcommands(&command.tokens);
+    let mut subs = parse_subcommands(&command.tokens);
+    subs.promote_leading(&["GROUPS", "PAIRS", "TESTVAL"]);
     let listwise = subs
         .get("MISSING")
         .is_some_and(|t| t.iter().any(|x| x.is_word("LISTWISE")));
@@ -58,7 +65,7 @@ pub fn run(session: &mut Session, command: &Command) -> Result<()> {
             let mut vars = Vec::new();
             for key in ["VAR", "VARIABLES"] {
                 if let Some(t) = subs.get(key) {
-                    for idx in words_as_vars(ds, t) {
+                    for idx in numeric_vars(ds, t) {
                         if !vars.contains(&idx) {
                             vars.push(idx);
                         }
@@ -66,7 +73,7 @@ pub fn run(session: &mut Session, command: &Command) -> Result<()> {
                 }
             }
             if vars.is_empty() {
-                vars = words_as_vars(ds, &subs.body);
+                vars = numeric_vars(ds, &subs.body);
             }
             if vars.is_empty() {
                 return Err(Error::semantic("T-TEST: no variables named"));
@@ -109,7 +116,7 @@ fn one_sample(
             "df".into(),
             "Sig. (2-tailed)".into(),
             "Mean Difference".into(),
-            "95% Confidence Interval of the Difference".into(),
+            format!("{} Confidence Interval of the Difference", ci_pct(alpha)),
             "".into(),
         ],
     );
@@ -215,7 +222,7 @@ fn independent(
     let mut vars = Vec::new();
     for key in ["VAR", "VARIABLES"] {
         if let Some(t) = subs.get(key) {
-            for idx in words_as_vars(ds, t) {
+            for idx in numeric_vars(ds, t) {
                 if idx != group_idx && !vars.contains(&idx) {
                     vars.push(idx);
                 }
@@ -223,7 +230,7 @@ fn independent(
         }
     }
     if vars.is_empty() {
-        for idx in words_as_vars(ds, &subs.body) {
+        for idx in numeric_vars(ds, &subs.body) {
             if idx != group_idx && !vars.contains(&idx) {
                 vars.push(idx);
             }
@@ -262,8 +269,8 @@ fn independent(
             "Sig. (2-tailed)".into(),
             "Mean Difference".into(),
             "Std. Error Difference".into(),
-            "95% CI Lower".into(),
-            "95% CI Upper".into(),
+            format!("{} CI Lower", ci_pct(alpha)),
+            format!("{} CI Upper", ci_pct(alpha)),
         ],
     );
 
@@ -435,8 +442,8 @@ fn paired(
             left_tokens.push(token.clone());
         }
     }
-    let left = words_as_vars(ds, &left_tokens);
-    let right = words_as_vars(ds, &right_tokens);
+    let left = numeric_vars(ds, &left_tokens);
+    let right = numeric_vars(ds, &right_tokens);
     let pairs: Vec<(usize, usize)> = if right.is_empty() {
         // `PAIRS=a b c d` pairs consecutive variables.
         if !left.len().is_multiple_of(2) {
@@ -495,8 +502,8 @@ fn paired(
             "Mean".into(),
             "Std. Deviation".into(),
             "S.E. Mean".into(),
-            "95% CI Lower".into(),
-            "95% CI Upper".into(),
+            format!("{} CI Lower", ci_pct(alpha)),
+            format!("{} CI Upper", ci_pct(alpha)),
             "t".into(),
             "df".into(),
             "Sig. (2-tailed)".into(),

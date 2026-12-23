@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Release binaries (release.yml) are built with this: syntax that opens files,
+# and `--data`, need a valid SBH1 key. Development, hosted and judge builds
+# leave it off; the hosted workbench gates server-side.
+licence-gate = []
+
 [[bin]]
 name = "stubhead"
 path = "src/main.rs"

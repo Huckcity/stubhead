@@ -17,5 +17,5 @@ pub use model::{
     MrSet, MrSetKind, Role, Value, ValueLabelSet, VarType, Variable,
 };
 pub use output::{Cell, Chart, ChartKind, ChartSeries, OutputItem, OutputSink, Table, VecSink};
-pub use session::{Session, Settings};
+pub use session::{FileAccess, FileOp, Session, Settings};
 pub use syntax::{Command, Token, TokenKind};

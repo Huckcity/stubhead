@@ -33,6 +33,25 @@ impl Subcommands {
     pub fn has(&self, name: &str) -> bool {
         self.subs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
     }
+
+    /// SPSS lets the first subcommand drop its slash (`T-TEST GROUPS=g(1 2)
+    /// /VARIABLES=x`). When the body opens with one of `keys`, move it into
+    /// the subcommand list so `get` finds it either way.
+    pub fn promote_leading(&mut self, keys: &[&str]) {
+        let Some(TokenKind::Word(first)) = self.body.first().map(|t| &t.kind) else {
+            return;
+        };
+        let Some(key) = keys.iter().find(|k| k.eq_ignore_ascii_case(first)) else {
+            return;
+        };
+        let key = key.to_ascii_uppercase();
+        if self.has(&key) {
+            return;
+        }
+        let mut tokens = std::mem::take(&mut self.body);
+        tokens.remove(0);
+        self.subs.insert(0, (key, tokens));
+    }
 }
 
 pub fn parse_subcommands(tokens: &[Token]) -> Subcommands {
@@ -65,18 +84,20 @@ pub fn parse_subcommands(tokens: &[Token]) -> Subcommands {
     Subcommands { body, subs }
 }
 
-/// Words in a token run that name variables in the active dataset.
+/// Variables named in a token run, in order, without repeats. Words that are
+/// not variables (subcommand keywords, `=`) are skipped; `a TO b` and `ALL`
+/// expand as in SPSS (see [`expand_var_list`]).
 pub fn words_as_vars(ds: &Dataset, tokens: &[Token]) -> Vec<usize> {
-    let mut out = Vec::new();
-    for token in tokens {
-        if let TokenKind::Word(word) = &token.kind
-            && let Some(idx) = ds.dict.by_name(word)
-            && !out.contains(&idx)
-        {
-            out.push(idx);
-        }
-    }
-    out
+    expand_var_list(ds, tokens)
+}
+
+/// [`words_as_vars`] keeping numeric variables only, for procedures that
+/// cannot use strings (`ALL` or a `TO` range may sweep strings in).
+pub fn numeric_vars(ds: &Dataset, tokens: &[Token]) -> Vec<usize> {
+    expand_var_list(ds, tokens)
+        .into_iter()
+        .filter(|&i| ds.dict.vars[i].is_numeric())
+        .collect()
 }
 
 /// Expand a variable list supporting `v1 TO v2` ranges and `ALL`.

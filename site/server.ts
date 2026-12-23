@@ -914,14 +914,16 @@ async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
   }
 }
 
-const HOSTED_FORBIDDEN_VERBS = new Set(["HOST", "INCLUDE", "INSERT", "FILE", "HANDLE", "GET", "SAVE", "XSAVE", "ERASE"]);
+// Every hosted run goes through `stubhead run --data`. The CLI refuses file and shell
+// commands by name (it reads the script with the engine's own tokenizer, so `SPLIT FILE`
+// or a label that says "file" are not mistaken for them), and the engine denies syntax
+// every file except the supplied dataset (crates/syntax/src/fsio.rs). The server keeps
+// no word list of its own: a second copy matched words anywhere in the script.
 
-function detectForbiddenHostedVerb(source: string): string | null {
-  const upper = source.toUpperCase();
-  for (const word of upper.split(/[^A-Z0-9_@]+/)) {
-    if (word && HOSTED_FORBIDDEN_VERBS.has(word)) return word;
-  }
-  return null;
+// The CLI words its refusals for its own command line ("when a dataset is supplied
+// with --data"); in the browser the dataset is attached for the user.
+function hostedMessage(stderr: string): string {
+  return stderr.replaceAll("when a dataset is supplied with --data", "in the hosted workbench");
 }
 
 // ── Dataset Inspection ───────────────────────────────────────────────────────
@@ -1353,32 +1355,23 @@ async function executeSyntaxOnDataset(
   userSyntax: string,
   format: OutputFormat,
 ): Promise<{ csv: string; html: string | null; exitCode: number | null; stderr: string }> {
-  const forbidden = detectForbiddenHostedVerb(userSyntax);
-  if (forbidden) {
-    return {
-      csv: "",
-      html: null,
-      exitCode: 1,
-      stderr: `stubhead: ${forbidden} is not available when a dataset is supplied with --data\n`,
-    };
-  }
   const scriptPath = join(directory, `script-${randomUUID()}.sps`);
   await Bun.write(scriptPath, userSyntax);
   try {
     if (format === "html") {
       const res = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
-      return { csv: "", html: res.stdout, exitCode: res.exitCode, stderr: res.stderr };
+      return { csv: "", html: res.stdout, exitCode: res.exitCode, stderr: hostedMessage(res.stderr) };
     }
     const csvRes = await runStubhead(["run", scriptPath, "--data", datasetPath], directory);
     if (format === "csv" || csvRes.exitCode !== 0) {
-      return { csv: csvRes.stdout, html: null, exitCode: csvRes.exitCode, stderr: csvRes.stderr };
+      return { csv: csvRes.stdout, html: null, exitCode: csvRes.exitCode, stderr: hostedMessage(csvRes.stderr) };
     }
     const htmlRes = await runStubhead(["run", scriptPath, "--data", datasetPath, "--html"], directory);
     return {
       csv: csvRes.stdout,
       html: htmlRes.exitCode === 0 ? htmlRes.stdout : null,
       exitCode: csvRes.exitCode,
-      stderr: csvRes.stderr || htmlRes.stderr,
+      stderr: hostedMessage(csvRes.stderr || htmlRes.stderr),
     };
   } finally {
     await rm(scriptPath, { force: true }).catch(() => {});
@@ -1465,10 +1458,6 @@ async function exportRun(request: Request): Promise<Response> {
     const auth = await authenticateRequest(request, 402);
     if (!auth.ok) return json({ error: auth.error, code: auth.code }, auth.status);
   }
-  const forbidden = detectForbiddenHostedVerb(userSyntax);
-  if (forbidden) {
-    return json({ error: `${forbidden} is not available in hosted mode.` }, 400);
-  }
 
   const runId = randomUUID();
   const scriptPath = join(record.directory, `export-${runId}.sps`);
@@ -1479,7 +1468,7 @@ async function exportRun(request: Request): Promise<Response> {
     if (format === "csv" || format === "html") {
       const args = ["run", scriptPath, "--data", datasetPath, ...(format === "html" ? ["--html"] : [])];
       const res = await runStubhead(args, record.directory);
-      if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+      if (res.exitCode !== 0) return json({ error: hostedMessage(res.stderr).trim() || "Export failed." }, 422);
       const mime = format === "html" ? "text/html; charset=utf-8" : "text/csv; charset=utf-8";
       return new Response(res.stdout, {
         headers: {
@@ -1492,7 +1481,7 @@ async function exportRun(request: Request): Promise<Response> {
     }
     const flag = format === "xlsx" ? "--xlsx" : format === "spv" ? "--spv" : "--pdf";
     const res = await runStubhead(["run", scriptPath, "--data", datasetPath, flag, outPath], record.directory);
-    if (res.exitCode !== 0) return json({ error: res.stderr.trim() || "Export failed." }, 422);
+    if (res.exitCode !== 0) return json({ error: hostedMessage(res.stderr).trim() || "Export failed." }, 422);
     const bytes = await Bun.file(outPath).arrayBuffer();
     const mime =
       format === "xlsx"
@@ -3211,7 +3200,7 @@ function privacyPage(): Response {
   return legalPage("Privacy Policy", "LEGAL / PRIVACY", [
     `Controller: ALGD LTD, 121 Glencam Road, Omagh, Tyrone, BT79 7HB, United Kingdom (company number NI744090). Data-protection contact: <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.`,
     "We hold account details, the operational records the customer's team enters (including uploaded survey files, saved syntax projects, and batch outputs while active), and billing identifiers from Stripe — never card data. The customer is the controller of the records it enters; we are the processor.",
-    `Data lives on servers provided by Fly.io (UK London) with the database and uploaded files on an encrypted-at-rest volume; payments are handled by Stripe, Inc. One session cookie; no analytics cookies, no advertising trackers. Visits to the public pages are counted with Cloudflare Web Analytics, a cookieless page counter run by Cloudflare, Inc.: it receives the page address, referrer, browser type and load timings, never your files, syntax or results, and it is the only third-party script on the site. Records are kept while the account is open and deleted within 30 days of cancellation on request; backups age out within 7 days. Export, correction and deletion requests go to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>. Last updated 2026-12-06.`,
+    `Data lives on servers provided by Fly.io (UK London) with the database and uploaded files on an encrypted-at-rest volume; payments are handled by Stripe, Inc. One session cookie; no analytics cookies, no advertising trackers. Visits to the public pages are counted with Cloudflare Web Analytics, a cookieless page counter run by Cloudflare, Inc.: it receives the page address, referrer, browser type and load timings, never your files, syntax or results, and it is the only third-party script on the site. Records are kept while the account is open and deleted within 30 days of cancellation on request; backups age out within 7 days. Export, correction and deletion requests go to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>. Last updated 2026-12-23.`,
   ]);
 }
 
@@ -3335,6 +3324,9 @@ async function handle(request: Request, ip: string): Promise<Response> {
   if (pathname === "/resend" && request.method === "GET") return resend(request, ip);
   if ((pathname === "/open-sav-file" || pathname === "/open-sav-file/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("open-sav-file.html");
+  }
+  if ((pathname === "/run-spss-syntax-online" || pathname === "/run-spss-syntax-online/") && (request.method === "GET" || request.method === "HEAD")) {
+    return serveStaticHtml("run-spss-syntax-online.html");
   }
   if ((pathname === "/compare" || pathname === "/compare/") && (request.method === "GET" || request.method === "HEAD")) {
     return serveStaticHtml("compare.html");

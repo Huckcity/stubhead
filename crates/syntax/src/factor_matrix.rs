@@ -325,7 +325,7 @@ pub fn run(rt: &mut Runtime, cmd: &Command) -> Result<()> {
 
     let loaded_ds;
     let ds: &Dataset = if let Some(ref path) = matrix_file {
-        loaded_ds = stubhead_sav::read_path(path)?;
+        loaded_ds = crate::fsio::read_sav(rt.session, path)?;
         &loaded_ds
     } else {
         rt.data()

@@ -103,8 +103,9 @@ fn write_or_install(rt: &mut Runtime, outfile: &str, dataset: Dataset) -> Result
     if outfile == "*" {
         crate::impls::install_matrix_dataset(rt, dataset);
     } else {
+        crate::fsio::check(rt.session, stubhead_core::FileOp::Write, outfile)?;
         rt.saved.insert(outfile.to_string(), dataset.clone());
-        let _ = stubhead_sav::write_path(outfile, &dataset);
+        let _ = crate::fsio::write_sav(rt.session, outfile, &dataset);
     }
     Ok(())
 }
@@ -523,7 +524,7 @@ fn exec_mget(rt: &mut Runtime, state: &mut MatrixState, cmd: &Command) -> Result
         if let Some(saved) = rt.saved.get(path) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(path)?
+            crate::fsio::read_sav(rt.session, path)?
         }
     } else {
         rt.data().clone()

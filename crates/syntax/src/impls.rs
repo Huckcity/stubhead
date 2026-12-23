@@ -8,8 +8,8 @@ use stubhead_core::{
 };
 
 use crate::commands::{
-    Cur, default_input_width, output_format_from_input, parse_format_word, parse_var_list,
-    spec_string,
+    Cur, default_input_width, keyword_matches, output_format_from_input, parse_format_word,
+    parse_var_list, spec_string,
 };
 use crate::expr::{self, Eval, Expr, Val};
 use crate::format::{format_cell, format_num};
@@ -534,9 +534,10 @@ impl<'a> Runtime<'a> {
                         display: handle.name.clone(),
                     };
                 } else {
+                    // PSPP names a file (not a handle) as `name'.
                     self.source = Source::TextFile {
-                        path: reference.clone(),
-                        display: reference,
+                        display: format!("`{reference}'"),
+                        path: reference,
                     };
                 }
             }
@@ -566,7 +567,7 @@ impl<'a> Runtime<'a> {
             } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
                 saved.clone()
             } else {
-                stubhead_sav::read_path(&path)?
+                crate::fsio::read_sav(self.session, &path)?
             };
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, dataset);
@@ -750,7 +751,8 @@ impl<'a> Runtime<'a> {
                 cell_range,
                 readnames,
             };
-            let (ds, warnings) = crate::spreadsheet::read_ods(&opts)?;
+            let bytes = crate::fsio::read_bytes(self.session, &opts.path)?;
+            let (ds, warnings) = crate::spreadsheet::read_ods(&opts, &bytes)?;
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, ds);
             self.source = Source::Loaded;
@@ -813,26 +815,37 @@ impl<'a> Runtime<'a> {
         }
         if let Some(p) = path {
             let ds = self.data().clone();
-            stubhead_sav::write_por_path(&p, &ds)?;
+            crate::fsio::write_por(self.session, &p, &ds)?;
             self.saved.insert(p.clone(), ds.clone());
             self.saved.insert(norm_path(&p), ds);
         }
         Ok(())
     }
 
+    /// `SAVE` / `XSAVE`: write the active dataset to an SPSS system file.
+    ///
+    /// `/RENAME`, `/KEEP`, `/DROP` and `/UNSELECTED=DELETE` shape only the file
+    /// being written; the active dataset is left as it was, as in SPSS.
+    /// Subcommands apply in the order given, so a `/KEEP` after `/RENAME` uses
+    /// the new names. The write goes through [`crate::fsio`], so the session's
+    /// file policy (hosted runs, unlicensed release builds) refuses it before a
+    /// byte is written. A later `GET` in the same run sees the saved copy.
     pub fn save(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
+        let mut to_save = self.data().clone();
         let mut path: Option<String> = None;
-        let mut rename: Vec<(usize, String)> = Vec::new();
         let mut version: u32 = 3;
+        let mut compression: Option<crate::fsio::Compression> = None;
+        let mut delete_unselected = false;
         while !cur.at_end() {
             cur.match_punct('/');
             if cur.match_id("OUTFILE") || cur.match_id("FILE") {
                 cur.match_assign();
-                if let Some(s) = cur.string() {
-                    path = Some(s.to_string());
-                }
+                path = match cur.string() {
+                    Some(s) => Some(s.to_string()),
+                    None => cur.word().map(|w| self.handle_path(w)),
+                };
             } else if cur.match_id("VERSION") {
                 cur.match_assign();
                 if let Some(n) = cur.number() {
@@ -840,83 +853,88 @@ impl<'a> Runtime<'a> {
                 }
             } else if cur.match_id("RENAME") {
                 cur.match_assign();
-                if cur.match_punct('(') {
-                    let old = parse_var_list(self.data(), &mut cur, false)?;
-                    cur.match_assign();
-                    let mut new_names: Vec<String> = Vec::new();
-                    while !cur.at_end() && !cur.peek_punct(')') {
-                        if let Some(w) = cur.peek_word() {
-                            if w.eq_ignore_ascii_case("TO") {
-                                cur.next();
-                                continue;
-                            }
-                            let start = w.to_string();
-                            cur.next();
-                            if cur.match_id("TO") {
-                                if let Some(end) = cur.word() {
-                                    let a = trailing_number(&start).unwrap_or(1);
-                                    let b = trailing_number(end).unwrap_or(a);
-                                    let prefix: String = start
-                                        .trim_end_matches(|c: char| c.is_ascii_digit())
-                                        .to_string();
-                                    for i in a..=b {
-                                        new_names.push(format!("{prefix}{i}"));
-                                    }
-                                }
-                            } else {
-                                new_names.push(start);
-                            }
-                            continue;
-                        }
-                        cur.next();
-                    }
-                    cur.match_punct(')');
-                    for (i, idx) in old.iter().enumerate() {
-                        if let Some(name) = new_names.get(i) {
-                            rename.push((*idx, name.clone()));
-                        }
-                    }
+                let pairs = parse_rename_pairs(&to_save, &mut cur)?;
+                rename_variables(&mut to_save, &pairs)?;
+            } else if cur.match_id("KEEP") {
+                cur.match_assign();
+                let listed = parse_var_list(&to_save, &mut cur, false)?;
+                keep_variables(&mut to_save, &listed);
+            } else if cur.match_id("DROP") {
+                cur.match_assign();
+                let listed = parse_var_list(&to_save, &mut cur, false)?;
+                if listed.len() == to_save.dict.vars.len() {
+                    return Err(Error::semantic(format!(
+                        "{} /DROP would remove every variable; the file was not written",
+                        cmd.name
+                    )));
                 }
+                remove_variables(&mut to_save, &listed);
+                prune_mrsets(&mut to_save);
+            } else if cur.match_id("UNSELECTED") {
+                cur.match_assign();
+                if cur.match_id("DELETE") {
+                    delete_unselected = true;
+                } else if cur.match_id("RETAIN") {
+                    delete_unselected = false;
+                }
+            } else if cur.match_id("COMPRESSED") {
+                compression = Some(crate::fsio::Compression::Bytecode);
+            } else if cur.match_id("UNCOMPRESSED") {
+                compression = Some(crate::fsio::Compression::None);
+            } else if cur.match_id("ZCOMPRESSED") {
+                compression = Some(crate::fsio::Compression::Zlib);
+            } else if cur.match_id("PASSWORD") {
+                return Err(Error::semantic(format!(
+                    "{} /PASSWORD (encrypted system files) is not supported; the file was not written",
+                    cmd.name
+                )));
             } else {
                 cur.next();
             }
         }
-        for (idx, name) in rename {
-            if idx < self.data().dict.vars.len() {
-                self.data_mut().dict.vars[idx].name = name;
-            }
+        let path = path
+            .ok_or_else(|| Error::semantic(format!("{} requires OUTFILE='file.sav'", cmd.name)))?;
+        if delete_unselected && self.data().dict.filter.is_some() {
+            let keep = self.case_keep(self.data().dict.filter);
+            retain_cases(&mut to_save, &keep);
         }
-        if let Some(path) = path {
-            let mut to_save = self.data().clone();
-            if version == 2 {
-                // SPSS v2 format truncates variable names to 8-byte short names (lowercase
-                // with `_a`, `_b`, ... deduplication suffixes).
-                let mut used: Vec<String> = Vec::new();
-                for var in &mut to_save.dict.vars {
-                    let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
-                    let short = if !used.contains(&base) {
-                        base
-                    } else {
-                        let prefix: String =
-                            var.name.to_ascii_lowercase().chars().take(6).collect();
-                        let mut chosen = base;
-                        for ch in b'a'..=b'z' {
-                            let cand = format!("{prefix}_{}", ch as char);
-                            if !used.contains(&cand) {
-                                chosen = cand;
-                                break;
-                            }
+        if version == 2 {
+            // SPSS v2 format truncates variable names to 8-byte short names (lowercase
+            // with `_a`, `_b`, ... deduplication suffixes).
+            let mut used: Vec<String> = Vec::new();
+            for var in &mut to_save.dict.vars {
+                let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
+                let short = if !used.contains(&base) {
+                    base
+                } else {
+                    let prefix: String = var.name.to_ascii_lowercase().chars().take(6).collect();
+                    let mut chosen = base;
+                    for ch in b'a'..=b'z' {
+                        let cand = format!("{prefix}_{}", ch as char);
+                        if !used.contains(&cand) {
+                            chosen = cand;
+                            break;
                         }
-                        chosen
-                    };
-                    used.push(short.clone());
-                    var.name = short;
-                }
+                    }
+                    chosen
+                };
+                used.push(short.clone());
+                var.name = short;
             }
-            self.saved.insert(path.clone(), to_save.clone());
-            self.saved.insert(norm_path(&path), to_save);
         }
+        let compression = compression.unwrap_or_else(|| crate::fsio::default_compression(&path));
+        crate::fsio::write_system_file(self.session, &path, &to_save, compression)?;
+        self.saved.insert(path.clone(), to_save.clone());
+        self.saved.insert(norm_path(&path), to_save);
         Ok(())
+    }
+
+    /// The path a `FILE HANDLE` name stands for, or the word itself.
+    pub(crate) fn handle_path(&self, word: &str) -> String {
+        self.handles
+            .get(&word.to_ascii_uppercase())
+            .map(|h| h.path.clone())
+            .unwrap_or_else(|| word.to_string())
     }
 
     pub fn file_handle(&mut self, cmd: &Command) -> Result<()> {
@@ -977,60 +995,135 @@ impl<'a> Runtime<'a> {
     // ------------------------------------------------------------------
     // Output commands
 
+    /// LIST, following PSPP's `list.c`: `[/VARIABLES=]vars`, `/CASES=[FROM n]
+    /// [TO n] [BY n]` (applied within each split group, numbering from FROM
+    /// in steps of BY) and `/FORMAT=NUMBERED|UNNUMBERED`. Keywords abbreviate
+    /// to three letters; a later variable list replaces an earlier one, and a
+    /// word that is neither a keyword nor a variable is an error.
     pub fn list(&mut self, cmd: &Command) -> Result<()> {
         self.flush()?;
         let mut cur = Cur::new(&cmd.tokens);
         let mut vars: Vec<usize> = Vec::new();
         let mut numbered = false;
-        let mut have_vars = false;
+        let (mut first, mut last, mut step) = (1usize, usize::MAX, 1usize);
+        let positive = |cur: &mut Cur, what: &str, min: usize| -> Result<usize> {
+            match cur.number() {
+                Some(n) if n.fract() == 0.0 && n >= min as f64 => Ok(n as usize),
+                _ => Err(Error::semantic(if min <= 1 {
+                    format!("LIST: Syntax error expecting positive integer for {what}.")
+                } else {
+                    format!("LIST: Syntax error expecting integer {min} or greater for {what}.")
+                })),
+            }
+        };
         while !cur.at_end() {
             cur.match_punct('/');
-            if cur.match_id("VARIABLES") {
+            if cur.at_end() {
+                break;
+            }
+            let word = cur.peek_word().unwrap_or("");
+            let assign_next =
+                matches!(cur.peek_at(1).map(|t| &t.kind), Some(TokenKind::Punct('=')));
+            let is_var = self.data().dict.by_name(word).is_some();
+            let keyword = |k: &str| keyword_matches(word, k) && (assign_next || !is_var);
+            if keyword("VARIABLES") {
+                cur.next();
                 cur.match_assign();
                 vars = parse_var_list(self.data(), &mut cur, true)?;
-                have_vars = true;
-            } else if cur.match_id("FORMAT") {
-                cur.match_assign();
-                if cur.match_id("NUMBERED") {
-                    numbered = true;
-                } else {
-                    cur.match_id("UNNUMBERED");
+                if vars.is_empty() {
+                    return Err(Error::semantic(
+                        "LIST: Syntax error expecting variable name.".to_string(),
+                    ));
                 }
-            } else if cur.match_id("CASES") {
-                cur.match_assign();
-                while !cur.at_end() && !cur.peek_punct('/') {
-                    cur.next();
-                }
-            } else if !have_vars {
-                let group = parse_var_list(self.data(), &mut cur, true)?;
-                if !group.is_empty() {
-                    vars.extend(group);
-                    have_vars = true;
-                } else {
-                    cur.next();
-                }
-            } else {
+            } else if keyword("FORMAT") {
                 cur.next();
+                cur.match_assign();
+                let mut any = false;
+                while let Some(w) = cur.peek_word() {
+                    if keyword_matches(w, "NUMBERED") {
+                        numbered = true;
+                    } else if keyword_matches(w, "UNNUMBERED") {
+                        numbered = false;
+                    } else if keyword_matches(w, "WRAP") || keyword_matches(w, "SINGLE") {
+                        // Line layout only; the table is the same.
+                    } else {
+                        break;
+                    }
+                    cur.next();
+                    any = true;
+                }
+                if !any {
+                    return Err(Error::semantic(
+                        "LIST: Syntax error expecting NUMBERED or UNNUMBERED.".to_string(),
+                    ));
+                }
+            } else if keyword("CASES") {
+                cur.next();
+                cur.match_assign();
+                first = if cur.match_kw("FROM") {
+                    positive(&mut cur, "FROM", 1)?
+                } else {
+                    1
+                };
+                last = if cur.match_id("TO")
+                    || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Number(_)))
+                {
+                    positive(&mut cur, "TO", first)?
+                } else {
+                    usize::MAX
+                };
+                step = if cur.match_id("BY") {
+                    positive(&mut cur, "TO", 1)?
+                } else {
+                    1
+                };
+            } else if cur.peek_word().is_some() {
+                let listed = parse_var_list(self.data(), &mut cur, true).map_err(|_| {
+                    Error::semantic(format!("LIST: {word} is not a variable name."))
+                })?;
+                vars = listed;
+            } else {
+                return Err(Error::semantic(
+                    "LIST: Syntax error expecting variable name.".to_string(),
+                ));
             }
         }
         if vars.is_empty() {
             vars = (0..self.data().dict.vars.len()).collect();
         }
+        let select = |group: &[bool]| -> (Vec<bool>, Vec<usize>) {
+            let mut keep = vec![false; group.len()];
+            let mut numbers = Vec::new();
+            let mut pos = 0usize;
+            for (case, &k) in group.iter().enumerate() {
+                if !k {
+                    continue;
+                }
+                pos += 1;
+                if pos >= first && pos <= last && (pos - first).is_multiple_of(step) {
+                    keep[case] = true;
+                    numbers.push(pos);
+                }
+            }
+            (keep, numbers)
+        };
         let splits: Vec<usize> = self.data().dict.split.clone();
         let filter = self.data().dict.filter;
         let keep = self.case_keep(filter);
         if splits.is_empty() {
-            self.emit_list(&vars, numbered, &keep);
+            let (sel, numbers) = select(&keep);
+            self.emit_list(&vars, numbered, &sel, &numbers);
         } else {
             for group in split_groups(self.data(), &splits, &keep) {
                 self.emit_split_values(&splits, &group);
-                self.emit_list(&vars, numbered, &group);
+                let (sel, numbers) = select(&group);
+                self.emit_list(&vars, numbered, &sel, &numbers);
             }
         }
         Ok(())
     }
 
-    fn case_keep(&self, filter: Option<usize>) -> Vec<bool> {
+    pub(crate) fn case_keep(&self, filter: Option<usize>) -> Vec<bool> {
         let data = self.data();
         (0..data.n_cases())
             .map(|case| match filter {
@@ -1046,7 +1139,7 @@ impl<'a> Runtime<'a> {
             .collect()
     }
 
-    fn emit_list(&mut self, vars: &[usize], numbered: bool, keep: &[bool]) {
+    fn emit_list(&mut self, vars: &[usize], numbered: bool, keep: &[bool], numbers: &[usize]) {
         let data = self.data();
         let mut columns: Vec<String> = Vec::new();
         if numbered {
@@ -1056,12 +1149,13 @@ impl<'a> Runtime<'a> {
             columns.push(data.dict.vars[idx].name.clone());
         }
         let mut table = Table::new("Data List", columns);
-        let mut case_no = 0usize;
+        let mut listed = 0usize;
         for (case, &kept) in keep.iter().take(data.n_cases()).enumerate() {
             if !kept {
                 continue;
             }
-            case_no += 1;
+            let case_no = numbers.get(listed).copied().unwrap_or(listed + 1);
+            listed += 1;
             let mut row: Vec<Cell> = Vec::new();
             if numbered {
                 row.push(Cell::Num(case_no as f64, 0));
@@ -1092,7 +1186,7 @@ impl<'a> Runtime<'a> {
         for &idx in splits {
             table.push_row(vec![
                 Cell::Text(data.dict.vars[idx].name.clone()),
-                Cell::Text(format_cell(data, idx, case)),
+                Cell::Text(split_value_text(data, idx, &format_cell(data, idx, case))),
             ]);
         }
         self.session.emit(OutputItem::Table(table));
@@ -1311,6 +1405,7 @@ impl<'a> Runtime<'a> {
                     && let Ok(f) = parse_format_word(w)
                 {
                     self.default_format = f;
+                    self.session.settings.format_decimals = f.decimals;
                 }
             } else if cur.match_id("LEADZERO") {
                 cur.match_assign();
@@ -1595,8 +1690,18 @@ impl<'a> Runtime<'a> {
             Some(w) => w.to_string(),
             None => return Err(Error::semantic("COMPUTE requires a target".to_string())),
         };
+        if let Some(instr) = self.vector_assignment(&target, &mut cur, "COMPUTE")? {
+            self.instrs.push(instr);
+            return Ok(());
+        }
         cur.match_assign();
-        let expr = expr::parse(cur.rest())?;
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, std::slice::from_ref(&target))?;
+        self.check_expr(
+            &expr,
+            std::slice::from_ref(&target),
+            self.target_want(&target),
+        )?;
         if target.starts_with('#') {
             if !self
                 .scratch_vars
@@ -1616,47 +1721,105 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    /// `name(index) = expr` where `name` is a VECTOR: the assignment as an
+    /// instruction, or `None` when `name` is not followed by `(` (an ordinary
+    /// target). An unknown vector is an error rather than a new variable.
+    fn vector_assignment(&self, name: &str, cur: &mut Cur, command: &str) -> Result<Option<Instr>> {
+        if !cur.peek_punct('(') {
+            return Ok(None);
+        }
+        let members = self
+            .vectors
+            .get(&name.to_ascii_uppercase())
+            .filter(|m| m.iter().all(|v| self.data().dict.by_name(v).is_some()))
+            .cloned()
+            .ok_or_else(|| {
+                Error::semantic(format!("{command}: there is no vector named {name}."))
+            })?;
+        cur.match_punct('(');
+        let start = cur.save();
+        let mut depth = 1;
+        let mut end = start;
+        while let Some(tok) = cur.next() {
+            match tok.kind {
+                TokenKind::Punct('(') => depth += 1,
+                TokenKind::Punct(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = cur.save() - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return Err(Error::semantic(format!(
+                "{command}: expecting `)` after the index of vector {name}."
+            )));
+        }
+        let mut index = expr::parse(&cur_tokens(cur.tokens(), start, end))?;
+        self.resolve_expr(&mut index, &[])?;
+        self.check_expr(&index, &[], expr::Want::Value(expr::Ty::Number))?;
+        if !cur.match_assign() {
+            return Err(Error::semantic(format!("{command}: expecting `=`.")));
+        }
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, &[])?;
+        let member = members.first().map(String::as_str).unwrap_or_default();
+        self.check_expr(&expr, &[], self.target_want(member))?;
+        Ok(Some(Instr::ComputeVector {
+            members,
+            index,
+            expr,
+        }))
+    }
+
     pub fn if_cmd(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
-        let cond = if cur.match_punct('(') {
-            let start = cur.save();
-            let mut depth = 1;
-            let mut end = start;
-            while let Some(tok) = cur.next() {
-                match tok.kind {
-                    TokenKind::Punct('(') => depth += 1,
-                    TokenKind::Punct(')') => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = cur.save() - 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            expr::parse(&cur_tokens(&cmd.tokens, start, end))?
-        } else {
-            let rest = cur.rest().to_vec();
-            expr::parse(&rest)?
-        };
+        // The condition is the longest expression at the start, so it ends
+        // where the target begins, with or without parentheses, as in PSPP.
+        let (mut cond, used) = expr::parse_prefix(cur.rest())?;
+        for _ in 0..used {
+            cur.next();
+        }
+        if cur.at_end() {
+            return Err(Error::semantic(
+                "IF: expecting a target variable name after the condition.".to_string(),
+            ));
+        }
+        self.resolve_expr(&mut cond, &[])?;
+        self.check_expr(&cond, &[], expr::Want::Boolean)?;
         // Optional target assignment.
         let mut then = Vec::new();
         if !cur.at_end()
             && let Some(target) = cur.word()
-            && cur.match_assign()
         {
-            let expr = expr::parse(cur.rest())?;
-            if self.data().dict.by_name(target).is_none() {
-                let mut var = Variable::new(target, VarType::Numeric);
-                var.print_format = Format::f8_2();
-                var.write_format = var.print_format;
-                add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
+            if let Some(instr) = self.vector_assignment(target, &mut cur, "IF")? {
+                then.push(instr);
+            } else if cur.match_assign() {
+                let mut expr = expr::parse(cur.rest())?;
+                self.resolve_expr(&mut expr, &[target.to_string()])?;
+                self.check_expr(&expr, &[target.to_string()], self.target_want(target))?;
+                if self.data().dict.by_name(target).is_none() && !target.starts_with('#') {
+                    let mut var = Variable::new(target, VarType::Numeric);
+                    var.print_format = Format::f8_2();
+                    var.write_format = var.print_format;
+                    add_variable(self.data_mut(), var, Some(Val::Num(0.0)));
+                }
+                then.push(Instr::Compute {
+                    target: target.to_string(),
+                    expr,
+                });
+            } else {
+                return Err(Error::semantic(format!(
+                    "IF: expecting `=` after the target {target}."
+                )));
             }
-            then.push(Instr::Compute {
-                target: target.to_string(),
-                expr,
-            });
+        } else {
+            return Err(Error::semantic(
+                "IF: expecting a target variable name after the condition.".to_string(),
+            ));
         }
         self.instrs.push(Instr::If {
             cond,
@@ -1669,28 +1832,36 @@ impl<'a> Runtime<'a> {
 
     pub fn recode(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
+        // Source variables in dictionary order, as PSPP's parse_variables:
+        // an unknown name used to make RECODE a silent no-op, and `a TO b`
+        // was expanded by name pattern rather than by the dictionary.
         let mut sources: Vec<String> = Vec::new();
         while let Some(w) = cur.peek_word() {
-            if cur.peek_punct('(') {
-                break;
-            }
             let word = w.to_string();
             cur.next();
+            let dict = &self.data().dict;
+            let start = dict.by_name(&word).ok_or_else(|| {
+                Error::semantic(format!("RECODE: {word} is not a variable name."))
+            })?;
             if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
-                if a <= b {
-                    for i in a..=b {
-                        sources.push(format!("{prefix}{i}"));
-                    }
+                let end_w = cur.word().ok_or_else(|| {
+                    Error::semantic("RECODE: expecting a variable name after TO.".to_string())
+                })?;
+                let end = dict.by_name(end_w).ok_or_else(|| {
+                    Error::semantic(format!("RECODE: {end_w} is not a variable name."))
+                })?;
+                if start > end {
+                    return Err(Error::semantic(format!(
+                        "RECODE: {word} TO {end_w} is not valid syntax since {word} is after {end_w} in the dictionary."
+                    )));
+                }
+                for i in start..=end {
+                    sources.push(dict.vars[i].name.clone());
                 }
             } else {
-                sources.push(word);
+                sources.push(dict.vars[start].name.clone());
             }
+            cur.match_punct(',');
         }
         let mut specs: Vec<RecodeSpec> = Vec::new();
         let convert = false;
@@ -1889,74 +2060,151 @@ impl<'a> Runtime<'a> {
             }
             self.temporary = None;
         }
-        let mut cur = Cur::new(&cmd.tokens);
+        // Bring the dictionary up to date so the source list resolves against
+        // variables created earlier in the script (STRING, COMPUTE, …).
+        self.flush()?;
+        let toks = &cmd.tokens;
+        let mut cur = Cur::new(toks);
         cur.match_id("VARIABLES");
-        let mut vars: Vec<String> = Vec::new();
-        while let Some(w) = cur.peek_word() {
-            if w.eq_ignore_ascii_case("INTO") {
-                break;
-            }
-            if cur.peek_punct('/') {
-                break;
-            }
-            let word = w.to_string();
-            cur.next();
-            if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
-                for i in a..=b {
-                    vars.push(format!("{prefix}{i}"));
-                }
-            } else {
-                vars.push(word);
-            }
+        cur.match_assign();
+
+        // The source list runs up to INTO (optionally preceded by `/`).
+        let src_start = cur.save();
+        let into_at = toks[src_start..]
+            .iter()
+            .position(|t| matches!(&t.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("INTO")))
+            .map(|i| src_start + i)
+            .ok_or_else(|| Error::semantic("AUTORECODE: expecting INTO".to_string()))?;
+        let mut src_end = into_at;
+        if src_end > src_start && matches!(&toks[src_end - 1].kind, TokenKind::Punct('/')) {
+            src_end -= 1;
         }
-        cur.match_punct('/');
-        cur.match_id("INTO");
+        let mut src_cur = Cur::new(&toks[src_start..src_end]);
+        let src_idx = parse_var_list(self.data(), &mut src_cur, true)?;
+        if !src_cur.at_end() {
+            return Err(Error::semantic(
+                "AUTORECODE: syntax error in the source variable list".to_string(),
+            ));
+        }
+        if src_idx.is_empty() {
+            return Err(Error::semantic(
+                "AUTORECODE: expecting a variable name before INTO".to_string(),
+            ));
+        }
+        let mut vars: Vec<String> = Vec::new();
+        for &i in &src_idx {
+            let name = self.data().dict.vars[i].name.clone();
+            if vars.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: variable {name} appears twice in variable list."
+                )));
+            }
+            if name.starts_with('#') {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: scratch variable {name} not allowed here."
+                )));
+            }
+            vars.push(name);
+        }
+
+        cur.restore(into_at + 1);
+        cur.match_assign();
+        // Targets are new names; `A1 TO A3` names a numbered sequence, as on
+        // DATA LIST.
         let mut targets: Vec<String> = Vec::new();
         while let Some(w) = cur.peek_word() {
-            if cur.peek_punct('/') {
-                break;
-            }
             let word = w.to_string();
             cur.next();
             if cur.match_id("TO") {
-                let end = cur.word().unwrap_or("");
-                let a = trailing_number(&word).unwrap_or(1);
-                let b = trailing_number(end).unwrap_or(a);
-                let prefix: String = word
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .to_string();
+                let end = cur.word().ok_or_else(|| {
+                    Error::semantic("AUTORECODE: variable name expected after TO".to_string())
+                })?;
+                let prefix = word.trim_end_matches(|c: char| c.is_ascii_digit());
+                let end_prefix = end.trim_end_matches(|c: char| c.is_ascii_digit());
+                let (Some(a), Some(b)) = (trailing_number(&word), trailing_number(end)) else {
+                    return Err(Error::semantic(format!(
+                        "AUTORECODE: {word} TO {end} needs names ending in numbers."
+                    )));
+                };
+                if !prefix.eq_ignore_ascii_case(end_prefix) || a > b {
+                    return Err(Error::semantic(format!(
+                        "AUTORECODE: {word} TO {end} is not a numbered range."
+                    )));
+                }
+                let width = word.len() - prefix.len();
                 for i in a..=b {
-                    targets.push(format!("{prefix}{i}"));
+                    targets.push(format!("{prefix}{i:0width$}"));
                 }
             } else {
                 targets.push(word);
             }
         }
+        if targets.len() != vars.len() {
+            return Err(Error::semantic(format!(
+                "AUTORECODE: Source variable count ({}) does not match target variable count ({}).",
+                vars.len(),
+                targets.len()
+            )));
+        }
+        for (i, name) in targets.iter().enumerate() {
+            if self.data().dict.by_name(name).is_some()
+                || targets[..i].iter().any(|t| t.eq_ignore_ascii_case(name))
+            {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: Target variable {name} duplicates existing variable {name}."
+                )));
+            }
+        }
+
         let mut descend = false;
         let mut print = false;
         let mut group = false;
         let mut blank_missing = false;
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("DESCEND") {
+        while cur.match_punct('/') {
+            if cur.match_kw("DESCENDING") {
                 descend = true;
-            } else if cur.match_id("PRINT") {
+            } else if cur.match_kw("ASCENDING") {
+                descend = false;
+            } else if cur.match_kw("PRINT") {
                 print = true;
-            } else if cur.match_id("GROUP") {
+            } else if cur.match_kw("GROUP") {
                 group = true;
-            } else if cur.match_id("BLANK") {
+            } else if cur.match_kw("BLANK") {
                 cur.match_assign();
-                if cur.match_id("MISSING") {
+                if cur.match_kw("MISSING") {
                     blank_missing = true;
+                } else if cur.match_kw("VALID") {
+                    blank_missing = false;
+                } else {
+                    return Err(Error::semantic(
+                        "AUTORECODE: /BLANK needs VALID or MISSING".to_string(),
+                    ));
                 }
             } else {
-                cur.next();
+                let found = cur.peek_word().unwrap_or("").to_string();
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: unknown subcommand {found}; expecting DESCENDING, PRINT, GROUP or BLANK"
+                )));
+            }
+        }
+        if !cur.at_end() {
+            return Err(Error::semantic(
+                "AUTORECODE: syntax error expecting end of command".to_string(),
+            ));
+        }
+        if group {
+            let first_str = matches!(
+                self.data().dict.vars[src_idx[0]].var_type,
+                VarType::String(_)
+            );
+            if let Some(&bad) = src_idx.iter().find(|&&i| {
+                matches!(self.data().dict.vars[i].var_type, VarType::String(_)) != first_str
+            }) {
+                return Err(Error::semantic(format!(
+                    "AUTORECODE: /GROUP needs all string or all numeric variables; {} differs from {}.",
+                    self.data().dict.vars[bad].name,
+                    self.data().dict.vars[src_idx[0]].name
+                )));
             }
         }
         self.instrs.push(Instr::AutoCode(AutoCodeCmd {
@@ -1976,7 +2224,9 @@ impl<'a> Runtime<'a> {
     pub fn select_if(&mut self, cmd: &Command) -> Result<()> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("IF");
-        let expr = expr::parse(cur.rest())?;
+        let mut expr = expr::parse(cur.rest())?;
+        self.resolve_expr(&mut expr, &[])?;
+        self.check_expr(&expr, &[], expr::Want::Boolean)?;
         self.flush()?;
         let lag = self.data().clone();
         let n = self.data().n_cases();
@@ -2140,7 +2390,7 @@ impl<'a> Runtime<'a> {
         } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(&path)?
+            crate::fsio::read_sav(self.session, &path)?
         };
         for sv in &src.dict.vars {
             if let Some(idx) = self.data().dict.by_name(&sv.name) {
@@ -2194,7 +2444,7 @@ impl<'a> Runtime<'a> {
         } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
             saved.clone()
         } else {
-            stubhead_sav::read_path(&path)?
+            crate::fsio::read_sav(self.session, &path)?
         };
         let mut info = Table::new("File Information", vec!["File".into(), path]);
         info.push_row(vec![
@@ -2236,12 +2486,19 @@ impl<'a> Runtime<'a> {
                 tokens: cmd.tokens[1..].to_vec(),
                 line: cmd.line,
             };
-            return self.value_labels(&sub);
+            return self.set_value_labels(&sub, false);
         }
         Ok(())
     }
 
+    /// VALUE LABELS: each listed variable's labels are replaced by the new set.
     pub fn value_labels(&mut self, cmd: &Command) -> Result<()> {
+        self.set_value_labels(cmd, true)
+    }
+
+    /// VALUE LABELS (`replace`) or ADD VALUE LABELS (keep the other labels).
+    /// Either way a value that already has a label gets the new one.
+    fn set_value_labels(&mut self, cmd: &Command, replace: bool) -> Result<()> {
         let mut rest = cmd.tokens.clone();
         if rest.first().and_then(|t| t.word()).is_some_and(|w| {
             matches!(
@@ -2315,11 +2572,14 @@ impl<'a> Runtime<'a> {
                             | FormatKind::DateTime
                             | FormatKind::YmdHms
                     );
-                    let existing = self.data().dict.vars[idx]
-                        .value_labels
-                        .clone()
-                        .unwrap_or_default();
-                    let mut all = existing;
+                    let mut all = if replace {
+                        Default::default()
+                    } else {
+                        self.data().dict.vars[idx]
+                            .value_labels
+                            .clone()
+                            .unwrap_or_default()
+                    };
                     for (val, lbl) in &labels {
                         let converted = if is_date
                             && let Value::Str(s) = val
@@ -2329,7 +2589,7 @@ impl<'a> Runtime<'a> {
                         } else {
                             val.clone()
                         };
-                        all.labels.push((converted, lbl.clone()));
+                        all.set(converted, lbl.clone());
                     }
                     self.data_mut().dict.vars[idx].value_labels = Some(all);
                 }
@@ -2503,24 +2763,45 @@ impl<'a> Runtime<'a> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("CASES");
         cur.match_id("BY");
+        // PSPP's parse_sort_criteria: a direction applies to every variable
+        // listed since the previous direction (`BY a b (D)` sorts both down).
         let mut keys: Vec<(usize, bool)> = Vec::new();
         while !cur.at_end() {
             cur.match_punct('/');
-            let name = match cur.word() {
-                Some(w) => w.to_string(),
-                None => break,
-            };
+            let vars = parse_var_list(self.data(), &mut cur, true)
+                .map_err(|e| Error::semantic(format!("SORT CASES: {e}")))?;
+            if vars.is_empty() {
+                return Err(Error::semantic(
+                    "SORT CASES: expecting a variable name.".to_string(),
+                ));
+            }
             let mut ascend = true;
             if cur.match_punct('(') {
-                if let Some(w) = cur.word() {
-                    ascend = !w.eq_ignore_ascii_case("D");
-                }
-                while !cur.at_end() && !cur.match_punct(')') {
-                    cur.next();
+                let dir = cur.word().map(str::to_ascii_uppercase);
+                ascend = match dir.as_deref() {
+                    Some("A" | "UP") => true,
+                    Some("D" | "DOWN") => false,
+                    _ => {
+                        return Err(Error::semantic(
+                            "SORT CASES: expecting A or D in parentheses.".to_string(),
+                        ));
+                    }
+                };
+                if !cur.match_punct(')') {
+                    return Err(Error::semantic("SORT CASES: expecting `)`.".to_string()));
                 }
             }
-            if let Some(idx) = self.data().dict.by_name(&name) {
-                keys.push((idx, ascend));
+            for idx in vars {
+                if keys.iter().any(|&(k, _)| k == idx) {
+                    let name = self.data().dict.vars[idx].name.clone();
+                    self.emit_diag(
+                        cmd.line,
+                        "warning",
+                        &format!("Variable {name} specified twice in sort criteria."),
+                    );
+                } else {
+                    keys.push((idx, ascend));
+                }
             }
         }
         if keys.is_empty() {
@@ -2612,11 +2893,54 @@ impl<'a> Runtime<'a> {
         let mut cur = Cur::new(&cmd.tokens);
         while !cur.at_end() {
             cur.match_punct('/');
-            let name = match cur.word() {
-                Some(w) => w.to_string(),
-                None => break,
-            };
-            let mut count = 1usize;
+            let mut names: Vec<String> = Vec::new();
+            while let Some(w) = cur.peek_word() {
+                if self.vectors.contains_key(&w.to_ascii_uppercase())
+                    && self
+                        .vectors
+                        .get(&w.to_ascii_uppercase())
+                        .is_some_and(|m| m.iter().all(|v| self.data().dict.by_name(v).is_some()))
+                {
+                    return Err(Error::semantic(format!(
+                        "VECTOR: A vector named {w} already exists."
+                    )));
+                }
+                if names.iter().any(|n| n.eq_ignore_ascii_case(w)) {
+                    return Err(Error::semantic(format!(
+                        "VECTOR: Vector name {w} is given twice."
+                    )));
+                }
+                names.push(w.to_string());
+                cur.next();
+                cur.match_punct(',');
+            }
+            if names.is_empty() {
+                break;
+            }
+            if cur.match_assign() {
+                // Long form: `VECTOR v = a TO d`.
+                if names.len() > 1 {
+                    return Err(Error::semantic(
+                        "VECTOR: Only a single vector name may be specified when a list of variables is given."
+                            .to_string(),
+                    ));
+                }
+                let idxs = parse_var_list(self.data(), &mut cur, true)
+                    .map_err(|e| Error::semantic(format!("VECTOR: {e}")))?;
+                if idxs.is_empty() {
+                    return Err(Error::semantic(
+                        "VECTOR: expecting variable names after `=`.".to_string(),
+                    ));
+                }
+                let members: Vec<String> = idxs
+                    .iter()
+                    .map(|&i| self.data().dict.vars[i].name.clone())
+                    .collect();
+                self.vectors.insert(names[0].to_ascii_uppercase(), members);
+                continue;
+            }
+            // Short form: `VECTOR x(5)` creates x1 … x5.
+            let mut count = 0usize;
             let mut string = false;
             let mut width = 8u32;
             if cur.match_punct('(') {
@@ -2631,20 +2955,50 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 while !cur.at_end() && !cur.match_punct(')') {
+                    if count == 0
+                        && let Some(n) = cur.number()
+                    {
+                        count = n as usize;
+                        continue;
+                    }
                     cur.next();
                 }
+            } else {
+                return Err(Error::semantic(
+                    "VECTOR: expecting `=` or `(` after the vector name.".to_string(),
+                ));
             }
-            for i in 1..=count {
-                let var_name = format!("{name}{i}");
-                if string {
-                    self.ensure_variable(
-                        &var_name,
-                        VarType::String(width),
-                        Some(Format::a(width as u8)),
-                    );
-                } else {
-                    self.ensure_variable(&var_name, VarType::Numeric, Some(Format::f8_2()));
+            if count == 0 {
+                return Err(Error::semantic(
+                    "VECTOR: Vector length is required.".to_string(),
+                ));
+            }
+            for name in &names {
+                for i in 1..=count {
+                    let var_name = format!("{name}{i}");
+                    if self.data().dict.by_name(&var_name).is_some() {
+                        return Err(Error::semantic(format!(
+                            "VECTOR: {var_name} is an existing variable name."
+                        )));
+                    }
                 }
+            }
+            for name in &names {
+                let mut members = Vec::with_capacity(count);
+                for i in 1..=count {
+                    let var_name = format!("{name}{i}");
+                    if string {
+                        self.ensure_variable(
+                            &var_name,
+                            VarType::String(width),
+                            Some(Format::a(width as u8)),
+                        );
+                    } else {
+                        self.ensure_variable(&var_name, VarType::Numeric, Some(Format::f8_2()));
+                    }
+                    members.push(var_name);
+                }
+                self.vectors.insert(name.to_ascii_uppercase(), members);
             }
         }
         Ok(())
@@ -2750,14 +3104,14 @@ impl<'a> Runtime<'a> {
                     } else if let Some(saved) = self.saved.get(&norm_path(s)) {
                         saved.clone()
                     } else {
-                        stubhead_sav::read_path(s)?
+                        crate::fsio::read_sav(self.session, s)?
                     };
                     files.push(ds);
                 } else if let Some(w) = cur.word() {
                     let ds = if let Some(saved) = self.saved.get(w) {
                         saved.clone()
                     } else {
-                        stubhead_sav::read_path(w)?
+                        crate::fsio::read_sav(self.session, w)?
                     };
                     files.push(ds);
                 }
@@ -2969,198 +3323,6 @@ impl<'a> Runtime<'a> {
 
     // ------------------------------------------------------------------
     // AGGREGATE
-
-    pub fn aggregate(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let src = self.data().clone();
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut mode_add = false;
-        let mut break_vars: Vec<String> = Vec::new();
-        let mut aggs: Vec<(String, String, Vec<Token>)> = Vec::new();
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("OUTFILE") {
-                cur.match_assign();
-                cur.next();
-                continue;
-            }
-            if cur.match_id("MODE") {
-                cur.match_assign();
-                if cur.match_id("ADDVARIABLES") {
-                    mode_add = true;
-                } else {
-                    cur.match_id("REPLACE");
-                }
-                continue;
-            }
-            if cur.match_id("MISSING") {
-                cur.match_assign();
-                cur.next();
-                continue;
-            }
-            if cur.match_id("BREAK") {
-                cur.match_assign();
-                while let Some(w) = cur.peek_word() {
-                    if cur.peek_punct('/') {
-                        break;
-                    }
-                    break_vars.push(w.to_string());
-                    cur.next();
-                }
-                continue;
-            }
-            let target = match cur.word() {
-                Some(w) => w.to_string(),
-                None => {
-                    cur.next();
-                    continue;
-                }
-            };
-            if !cur.match_assign() {
-                continue;
-            }
-            let func = match cur.word() {
-                Some(w) => w.to_string(),
-                None => continue,
-            };
-            let mut args: Vec<Token> = Vec::new();
-            if cur.match_punct('(') {
-                let mut depth = 1;
-                while let Some(tok) = cur.next() {
-                    match &tok.kind {
-                        TokenKind::Punct('(') => depth += 1,
-                        TokenKind::Punct(')') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    args.push(tok.clone());
-                }
-            }
-            aggs.push((target, func, args));
-        }
-
-        let n = src.n_cases();
-        let break_idx: Vec<usize> = break_vars
-            .iter()
-            .filter_map(|name| src.dict.by_name(name))
-            .collect();
-        let mut groups: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
-        for case in 0..n {
-            let key: Vec<String> = break_idx
-                .iter()
-                .map(|&idx| format_cell(&src, idx, case).trim_end().to_string())
-                .collect();
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, cases)) => cases.push(case),
-                None => groups.push((key, vec![case])),
-            }
-        }
-        groups.sort_by(|a, b| compare_keys(&a.0, &b.0));
-        if groups.is_empty() && break_idx.is_empty() {
-            groups.push((Vec::new(), Vec::new()));
-        }
-
-        let mut out = if mode_add {
-            src.clone()
-        } else {
-            let mut dict = Dictionary::default();
-            let mut columns = Vec::new();
-            for &idx in &break_idx {
-                dict.vars.push(src.dict.vars[idx].clone());
-                columns.push(src.columns[idx].clone());
-            }
-            Dataset {
-                dict,
-                columns,
-                deleted: Vec::new(),
-            }
-        };
-
-        // Create aggregate variables.
-        let mut agg_indices: Vec<usize> = Vec::new();
-        for (target, func, args) in &aggs {
-            let idx = match out.dict.by_name(target) {
-                Some(i) => i,
-                None => {
-                    let source_is_string = args
-                        .iter()
-                        .find_map(|t| t.word())
-                        .and_then(|w| src.dict.by_name(w))
-                        .map(|i| src.dict.vars[i].var_type.is_string())
-                        .unwrap_or(false);
-                    let string_result = source_is_string
-                        && matches!(
-                            func.to_ascii_uppercase().as_str(),
-                            "FIRST" | "LAST" | "MIN" | "MAX" | "SMIN" | "SMAX"
-                        );
-                    if string_result {
-                        let mut var = Variable::new(target.clone(), VarType::String(8));
-                        var.print_format = Format::a(8);
-                        var.write_format = var.print_format;
-                        var.alignment = stubhead_core::Alignment::Left;
-                        var.measure = Measure::Nominal;
-                        add_variable(&mut out, var, None);
-                    } else {
-                        let integer = matches!(
-                            func.to_ascii_uppercase().as_str(),
-                            "N" | "NU" | "NMISS" | "NVALID" | "N_" | "NUMISS"
-                        );
-                        let mut var = Variable::new(target.clone(), VarType::Numeric);
-                        var.print_format = if integer {
-                            Format::new(FormatKind::F, 8, 0)
-                        } else {
-                            Format::f8_2()
-                        };
-                        var.write_format = var.print_format;
-                        add_variable(&mut out, var, Some(crate::expr::Val::Sysmis));
-                    }
-                    let idx = out.dict.by_name(target).unwrap();
-                    out.dict.n_cases = if mode_add { n } else { 0 };
-                    idx
-                }
-            };
-            agg_indices.push(idx);
-        }
-
-        if mode_add {
-            out.dict.n_cases = n;
-            for (gi, (_, cases)) in groups.iter().enumerate() {
-                let _ = gi;
-                for (ai, (target, func, args)) in aggs.iter().enumerate() {
-                    let source_var = args.iter().find_map(|t| t.word());
-                    let value = aggregate_value(&src, source_var, func, args, cases);
-                    let idx = agg_indices[ai];
-                    for &case in cases {
-                        set_case_value(&mut out, idx, case, value.clone());
-                    }
-                    let _ = target;
-                }
-            }
-        } else {
-            for (_, cases) in &groups {
-                let row = out.dict.n_cases;
-                out.dict.n_cases += 1;
-                for (bi, &idx) in break_idx.iter().enumerate() {
-                    let value = cases
-                        .first()
-                        .map(|&case| value_at(&src, idx, case))
-                        .unwrap_or(crate::expr::Val::Sysmis);
-                    set_case_value(&mut out, bi, row, value);
-                }
-                for (ai, (_target, func, args)) in aggs.iter().enumerate() {
-                    let source_var = args.iter().find_map(|t| t.word());
-                    let value = aggregate_value(&src, source_var, func, args, cases);
-                    set_case_value(&mut out, agg_indices[ai], row, value);
-                }
-            }
-        }
-        *self.data_mut() = out;
-        Ok(())
-    }
 
     // ------------------------------------------------------------------
     // FLIP
@@ -3565,8 +3727,7 @@ impl<'a> Runtime<'a> {
 
         // Open file stream once and advance one record per call.
         if !prog.streams.contains_key(&path) {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| Error::semantic(format!("reading {path}: {e}")))?;
+            let text = crate::fsio::read_text(self.session, &path)?;
             let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
             prog.streams.insert(path.clone(), (lines, skip));
         }
@@ -4057,26 +4218,13 @@ impl<'a> Runtime<'a> {
                 }
                 "IF" => {
                     let mut cur = Cur::new(&cmd.tokens);
-                    let cond = if cur.match_punct('(') {
-                        let mut depth = 1;
-                        let mut inner = Vec::new();
-                        while let Some(tok) = cur.next() {
-                            match &tok.kind {
-                                TokenKind::Punct('(') => depth += 1,
-                                TokenKind::Punct(')') => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            inner.push(tok.clone());
-                        }
-                        expr::parse(&inner)?
-                    } else {
-                        return Ok(());
-                    };
+                    // The condition ends where the target begins, with or
+                    // without parentheses. An unparenthesised condition used
+                    // to end the whole input program block in silence.
+                    let (cond, used) = expr::parse_prefix(cur.rest())?;
+                    for _ in 0..used {
+                        cur.next();
+                    }
                     if expr::truthy(&self.eval_prog(&cond))
                         && let Some(target) = cur.word()
                         && cur.match_assign()
@@ -4225,7 +4373,10 @@ impl<'a> Runtime<'a> {
             let handled = stubhead_stats::dispatch(self.session, cmd);
             let produced: Vec<OutputItem> = self.session.output.drain(out_before..).collect();
             match handled {
-                Ok(true) => per_run.push((keys, combine_statistics_tables(produced))),
+                Ok(true) => per_run.push((
+                    split_key_labels(&full, &splits, &keys),
+                    combine_statistics_tables(produced),
+                )),
                 Ok(false) => {
                     *self.data_mut() = full;
                     return Ok(false);
@@ -5078,260 +5229,8 @@ impl<'a> Runtime<'a> {
         if crate::crosstabs_ext::try_run_3way(self, cmd)? {
             return Ok(());
         }
-        // Detect integer-mode CROSSTABS: `VARIABLES var1 (lo, hi) var2 (lo, hi) /TABLES ...`.
-        if self.try_crosstabs_integer_mode(cmd)? {
-            return Ok(());
-        }
         self.dispatch_stats(cmd)?;
         Ok(())
-    }
-
-    fn try_crosstabs_integer_mode(&mut self, cmd: &Command) -> Result<bool> {
-        let has_vars_sub = cmd.tokens.iter().any(|t| {
-            t.word()
-                .is_some_and(|w| w.eq_ignore_ascii_case("VARIABLES"))
-        });
-        let has_lparen = cmd
-            .tokens
-            .iter()
-            .any(|t| matches!(t.kind, TokenKind::Punct('(')));
-        if !has_vars_sub || !has_lparen {
-            return Ok(false);
-        }
-
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut ranges: HashMap<usize, (i64, i64)> = HashMap::new();
-        let mut table_pair: Option<(usize, usize)> = None;
-
-        while !cur.at_end() {
-            cur.match_punct('/');
-            let Some(w) = cur.word() else {
-                cur.next();
-                continue;
-            };
-            match w.to_ascii_uppercase().as_str() {
-                "VARIABLES" | "VAR" => {
-                    cur.match_assign();
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        let mut vgroup: Vec<usize> = Vec::new();
-                        while !cur.at_end() && !cur.peek_punct('/') && !cur.peek_punct('(') {
-                            if let Some(vn) = cur.word()
-                                && let Some(vi) = self.data().dict.by_name(vn)
-                            {
-                                vgroup.push(vi);
-                            } else {
-                                break;
-                            }
-                        }
-                        if cur.match_punct('(') {
-                            let lo = cur.number().unwrap_or(0.0).round() as i64;
-                            cur.match_punct(',');
-                            let hi = cur.number().unwrap_or(lo as f64).round() as i64;
-                            cur.match_punct(')');
-                            for vi in vgroup {
-                                ranges.insert(vi, (lo, hi));
-                            }
-                        } else if vgroup.is_empty() {
-                            cur.next();
-                        }
-                    }
-                }
-                "TABLES" => {
-                    cur.match_assign();
-                    if let Some(rname) = cur.word()
-                        && let Some(ri) = self.data().dict.by_name(rname)
-                        && cur.match_id("BY")
-                        && let Some(cname) = cur.word()
-                        && let Some(ci) = self.data().dict.by_name(cname)
-                    {
-                        table_pair = Some((ri, ci));
-                    }
-                }
-                _ => {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                }
-            }
-        }
-
-        let (Some((ri, ci)), true) = (table_pair, !ranges.is_empty()) else {
-            return Ok(false);
-        };
-        let (Some(&(r_lo, r_hi)), Some(&(c_lo, c_hi))) = (ranges.get(&ri), ranges.get(&ci)) else {
-            return Ok(false);
-        };
-        if r_hi < r_lo || c_hi < c_lo || (r_hi - r_lo) > 500 || (c_hi - c_lo) > 500 {
-            return Ok(false);
-        }
-
-        let ds = self.data();
-        let rvar = &ds.dict.vars[ri];
-        let cvar = &ds.dict.vars[ci];
-        let r_len = (r_hi - r_lo + 1) as usize;
-        let c_len = (c_hi - c_lo + 1) as usize;
-        let mut grid = vec![vec![0.0f64; c_len]; r_len];
-        let mut valid = 0.0f64;
-        let mut missing = 0.0f64;
-
-        for case in 0..ds.n_cases() {
-            let rv = match ds.value(ri, case) {
-                Some(Value::Num(v)) if v.is_finite() && !rvar.missing.is_missing_num(v) => {
-                    let iv = v.trunc() as i64;
-                    if iv >= r_lo && iv <= r_hi {
-                        Some((iv - r_lo) as usize)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            let cv = match ds.value(ci, case) {
-                Some(Value::Num(v)) if v.is_finite() && !cvar.missing.is_missing_num(v) => {
-                    let iv = v.trunc() as i64;
-                    if iv >= c_lo && iv <= c_hi {
-                        Some((iv - c_lo) as usize)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let (Some(r), Some(c)) = (rv, cv) {
-                grid[r][c] += 1.0;
-                valid += 1.0;
-            } else {
-                missing += 1.0;
-            }
-        }
-
-        let total = valid + missing;
-        let vpct = if total > 0.0 {
-            100.0 * valid / total
-        } else {
-            0.0
-        };
-        let mpct = if total > 0.0 {
-            100.0 * missing / total
-        } else {
-            0.0
-        };
-        let title = format!("{} × {}", rvar.name, cvar.name);
-
-        let mut summary = Table::new(
-            "Summary",
-            vec![
-                String::new(),
-                "Cases".to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ],
-        );
-        summary.rows.push(vec![
-            Cell::Text(String::new()),
-            Cell::Text("Valid".to_string()),
-            Cell::Text(String::new()),
-            Cell::Text("Missing".to_string()),
-            Cell::Text(String::new()),
-            Cell::Text("Total".to_string()),
-            Cell::Text(String::new()),
-        ]);
-        summary.rows.push(vec![
-            Cell::Text(String::new()),
-            Cell::Text("N".to_string()),
-            Cell::Text("Percent".to_string()),
-            Cell::Text("N".to_string()),
-            Cell::Text("Percent".to_string()),
-            Cell::Text("N".to_string()),
-            Cell::Text("Percent".to_string()),
-        ]);
-        summary.rows.push(vec![
-            Cell::Text(title.clone()),
-            Cell::Text(format!("{}", valid.round() as i64)),
-            Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(vpct, 1))),
-            Cell::Text(format!("{}", missing.round() as i64)),
-            Cell::Text(format!("{}%", crate::factor_matrix::fmt_f(mpct, 1))),
-            Cell::Text(format!("{}", total.round() as i64)),
-            Cell::Text("100.0%".to_string()),
-        ]);
-
-        let mut cols = vec![
-            String::new(),
-            String::new(),
-            String::new(),
-            cvar.name.clone(),
-        ];
-        for _ in 1..c_len {
-            cols.push(String::new());
-        }
-        cols.push("Total".to_string());
-
-        let mut xt = Table::new(title, cols);
-        let mut sub_hdr = vec![
-            Cell::Text(String::new()),
-            Cell::Text(String::new()),
-            Cell::Text(String::new()),
-        ];
-        for cv in c_lo..=c_hi {
-            sub_hdr.push(Cell::Text(
-                format_num(cvar.print_format, cv as f64).trim().to_string(),
-            ));
-        }
-        sub_hdr.push(Cell::Text(String::new()));
-        xt.rows.push(sub_hdr);
-
-        for (r_idx, rv) in (r_lo..=r_hi).enumerate() {
-            let mut row = vec![
-                Cell::Text(if r_idx == 0 {
-                    rvar.name.clone()
-                } else {
-                    String::new()
-                }),
-                Cell::Text(format_num(rvar.print_format, rv as f64).trim().to_string()),
-                Cell::Text("Count".to_string()),
-            ];
-            let rsum: f64 = grid[r_idx].iter().sum();
-            for &cnt in &grid[r_idx] {
-                row.push(Cell::Text(if valid == 0.0 {
-                    String::new()
-                } else {
-                    format!("{}", cnt.round() as i64)
-                }));
-            }
-            row.push(Cell::Text(if valid == 0.0 {
-                String::new()
-            } else {
-                format!("{}", rsum.round() as i64)
-            }));
-            xt.rows.push(row);
-        }
-
-        let mut tot_row = vec![
-            Cell::Text("Total".to_string()),
-            Cell::Text(String::new()),
-            Cell::Text("Count".to_string()),
-        ];
-        for c_idx in 0..c_len {
-            let csum: f64 = (0..r_len).map(|r| grid[r][c_idx]).sum();
-            tot_row.push(Cell::Text(if valid == 0.0 {
-                String::new()
-            } else {
-                format!("{}", csum.round() as i64)
-            }));
-        }
-        tot_row.push(Cell::Text(if valid == 0.0 {
-            String::new()
-        } else {
-            format!("{}", valid.round() as i64)
-        }));
-        xt.rows.push(tot_row);
-
-        self.session.emit(OutputItem::Table(summary));
-        self.session.emit(OutputItem::Table(xt));
-        Ok(true)
     }
 
     pub fn descriptives_cmd(&mut self, cmd: &Command) -> Result<()> {
@@ -6624,12 +6523,40 @@ fn slice_dataset(data: &Dataset, indices: &[usize]) -> Dataset {
     sub
 }
 
+/// A split group's value as SPSS shows it: the value label when one exists,
+/// the formatted value otherwise. `key` is the formatted value.
+fn split_value_text(data: &Dataset, idx: usize, key: &str) -> String {
+    let var = &data.dict.vars[idx];
+    let Some(set) = &var.value_labels else {
+        return key.to_string();
+    };
+    let key = key.trim();
+    set.labels
+        .iter()
+        .find_map(|(value, label)| {
+            let shown = match value {
+                Value::Num(n) => format_num(var.print_format, *n),
+                Value::Str(s) => s.clone(),
+            };
+            (shown.trim() == key).then(|| label.clone())
+        })
+        .unwrap_or_else(|| key.to_string())
+}
+
+fn split_key_labels(data: &Dataset, splits: &[usize], keys: &[String]) -> Vec<String> {
+    splits
+        .iter()
+        .zip(keys)
+        .map(|(&idx, key)| split_value_text(data, idx, key))
+        .collect()
+}
+
 fn make_split_values_table(data: &Dataset, splits: &[usize], keys: &[String]) -> Table {
     let mut table = Table::new("Split Values", vec!["Variable".into(), "Value".into()]);
     for (&idx, val) in splits.iter().zip(keys.iter()) {
         table.push_row(vec![
             Cell::Text(data.dict.vars[idx].name.clone()),
-            Cell::Text(val.clone()),
+            Cell::Text(split_value_text(data, idx, val)),
         ]);
     }
     table
@@ -6764,8 +6691,16 @@ fn merge_layered_output(
         return vec![OutputItem::Table(table)];
     }
 
+    // Tables that can't be layered into one print group by group, each after a
+    // Split Values table as SEPARATE does; without it nothing says which group
+    // a table belongs to.
     let mut out = Vec::new();
-    for (_, items) in per_run {
+    for (keys, items) in per_run {
+        let mut split_table = Table::new("Split Values", vec!["Variable".into(), "Value".into()]);
+        for (name, key) in split_names.iter().zip(keys.iter()) {
+            split_table.push_row(vec![Cell::Text(name.clone()), Cell::Text(key.clone())]);
+        }
+        out.push(OutputItem::Table(split_table));
         out.extend(items);
     }
     out
@@ -7082,11 +7017,132 @@ pub fn trailing_number(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn norm_path(path: &str) -> String {
+pub(crate) fn norm_path(path: &str) -> String {
     std::path::Path::new(path)
         .canonicalize()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string())
+}
+
+/// `/RENAME` on `SAVE`: `(old=new)(a b=c d)` groups, or a single `old=new`.
+/// New-name lists accept `TO` (`v1 TO v3`). Old names are looked up in `data`.
+fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, String)>> {
+    let mut pairs = Vec::new();
+    loop {
+        let paren = cur.match_punct('(');
+        if !paren && (cur.at_end() || cur.peek_punct('/') || !pairs.is_empty()) {
+            break;
+        }
+        let old = parse_var_list(data, cur, false)?;
+        if !cur.match_assign() {
+            return Err(Error::semantic(
+                "RENAME: `=` expected between old and new names",
+            ));
+        }
+        let mut new_names: Vec<String> = Vec::new();
+        while !cur.at_end() && !cur.peek_punct(')') && !cur.peek_punct('/') {
+            let Some(start) = cur.word().map(str::to_string) else {
+                cur.next();
+                continue;
+            };
+            if cur.match_id("TO") {
+                let end = cur
+                    .word()
+                    .ok_or_else(|| Error::semantic("RENAME: name expected after TO"))?;
+                let a = trailing_number(&start).unwrap_or(1);
+                let b = trailing_number(end).unwrap_or(a);
+                let prefix = start.trim_end_matches(|c: char| c.is_ascii_digit());
+                for i in a..=b {
+                    new_names.push(format!("{prefix}{i}"));
+                }
+            } else {
+                new_names.push(start);
+            }
+        }
+        if paren && !cur.match_punct(')') {
+            return Err(Error::semantic("RENAME: `)` expected"));
+        }
+        if old.len() != new_names.len() {
+            return Err(Error::semantic(format!(
+                "RENAME: {} old names but {} new names",
+                old.len(),
+                new_names.len()
+            )));
+        }
+        pairs.extend(old.into_iter().zip(new_names));
+        if !paren {
+            break;
+        }
+    }
+    Ok(pairs)
+}
+
+/// Rename variables in `data` (and in its multiple response sets). Fails if two
+/// variables would end up with the same name.
+fn rename_variables(data: &mut Dataset, pairs: &[(usize, String)]) -> Result<()> {
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for (idx, name) in pairs {
+        if let Some(var) = data.dict.vars.get_mut(*idx) {
+            renamed.push((var.name.to_ascii_lowercase(), name.clone()));
+            var.name = name.clone();
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for var in &data.dict.vars {
+        let lower = var.name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(Error::semantic(format!(
+                "RENAME would give two variables the name {}",
+                var.name
+            )));
+        }
+        seen.push(lower);
+    }
+    for set in &mut data.dict.mrsets {
+        for member in &mut set.variables {
+            let lower = member.to_ascii_lowercase();
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == lower) {
+                *member = new.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep only the listed variables, in the listed order (`SAVE /KEEP`).
+fn keep_variables(data: &mut Dataset, order: &[usize]) {
+    ensure_columns(data);
+    let order: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| i < data.dict.vars.len() && i < data.columns.len())
+        .collect();
+    let remap = |old: usize| order.iter().position(|&i| i == old);
+    let vars = order.iter().map(|&i| data.dict.vars[i].clone()).collect();
+    let cols = order.iter().map(|&i| data.columns[i].clone()).collect();
+    data.dict.weight = data.dict.weight.and_then(remap);
+    data.dict.filter = data.dict.filter.and_then(remap);
+    data.dict.split = data.dict.split.iter().filter_map(|&i| remap(i)).collect();
+    data.dict.vars = vars;
+    data.columns = cols;
+    prune_mrsets(data);
+}
+
+/// Drop removed variables from multiple response sets; a set left with fewer
+/// than two members is no longer a set and is dropped.
+fn prune_mrsets(data: &mut Dataset) {
+    let present: Vec<String> = data
+        .dict
+        .vars
+        .iter()
+        .map(|v| v.name.to_ascii_lowercase())
+        .collect();
+    data.dict.mrsets.retain_mut(|set| {
+        let before = set.variables.len();
+        set.variables
+            .retain(|n| present.contains(&n.to_ascii_lowercase()));
+        set.variables.len() == before || set.variables.len() >= 2
+    });
 }
 
 fn measure_name(measure: Measure) -> String {
@@ -7213,19 +7269,6 @@ fn split_groups(data: &Dataset, splits: &[usize], keep: &[bool]) -> Vec<Vec<bool
         groups.push(group);
     }
     groups
-}
-
-fn compare_keys(a: &[String], b: &[String]) -> std::cmp::Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let ord = match (x.parse::<f64>(), y.parse::<f64>()) {
-            (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-            _ => x.cmp(y),
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 fn compare_cases(data: &Dataset, idx: usize, a: usize, b: usize) -> std::cmp::Ordering {
@@ -7586,159 +7629,6 @@ fn parse_missing_spec(tokens: &[Token]) -> MissingRules {
         0 => MissingRules::None,
         1 => MissingRules::One(numbers[0]),
         _ => MissingRules::Discrete(numbers),
-    }
-}
-
-fn aggregate_value(
-    data: &Dataset,
-    source_var: Option<&str>,
-    func: &str,
-    args: &[Token],
-    cases: &[usize],
-) -> Val {
-    let func = func.to_ascii_uppercase();
-    let name = match source_var {
-        Some(n) => n,
-        None => return Val::Num(cases.len() as f64),
-    };
-    let idx = match data.dict.by_name(name) {
-        Some(i) => i,
-        None => return Val::Sysmis,
-    };
-    let is_string = data.dict.vars[idx].var_type.is_string();
-    let values: Vec<Val> = cases.iter().map(|&c| value_at(data, idx, c)).collect();
-    if is_string {
-        match func.as_str() {
-            "FIRST" => return values.first().cloned().unwrap_or(Val::Sysmis),
-            "LAST" => return values.last().cloned().unwrap_or(Val::Sysmis),
-            "MIN" | "SMIN" => {
-                return values
-                    .iter()
-                    .filter_map(|v| match v {
-                        Val::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .min()
-                    .map(Val::Str)
-                    .unwrap_or(Val::Sysmis);
-            }
-            "MAX" | "SMAX" => {
-                return values
-                    .iter()
-                    .filter_map(|v| match v {
-                        Val::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .max()
-                    .map(Val::Str)
-                    .unwrap_or(Val::Sysmis);
-            }
-            _ => return Val::Sysmis,
-        }
-    }
-    let mut nums: Vec<f64> = values
-        .iter()
-        .filter_map(|v| match v {
-            Val::Num(x) => Some(*x),
-            _ => None,
-        })
-        .collect();
-    let n = nums.len();
-    match func.as_str() {
-        "N" | "N_" => Val::Num(n as f64),
-        "NU" => Val::Num(cases.len() as f64),
-        "NMISS" => Val::Num((cases.len() - n) as f64),
-        "SUM" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                Val::Num(nums.iter().sum())
-            }
-        }
-        "MEAN" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                Val::Num(nums.iter().sum::<f64>() / n as f64)
-            }
-        }
-        "MIN" => nums
-            .iter()
-            .cloned()
-            .fold(None, |acc: Option<f64>, x| {
-                Some(acc.map(|a| a.min(x)).unwrap_or(x))
-            })
-            .map(Val::Num)
-            .unwrap_or(Val::Sysmis),
-        "MAX" => nums
-            .iter()
-            .cloned()
-            .fold(None, |acc: Option<f64>, x| {
-                Some(acc.map(|a| a.max(x)).unwrap_or(x))
-            })
-            .map(Val::Num)
-            .unwrap_or(Val::Sysmis),
-        "MEDIAN" => {
-            if nums.is_empty() {
-                Val::Sysmis
-            } else {
-                nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let mid = nums.len() / 2;
-                if nums.len().is_multiple_of(2) {
-                    Val::Num((nums[mid - 1] + nums[mid]) / 2.0)
-                } else {
-                    Val::Num(nums[mid])
-                }
-            }
-        }
-        "SD" => {
-            if n < 2 {
-                Val::Sysmis
-            } else {
-                let mean = nums.iter().sum::<f64>() / n as f64;
-                let var = nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0);
-                Val::Num(var.sqrt())
-            }
-        }
-        "FIRST" => values.first().cloned().unwrap_or(Val::Sysmis),
-        "LAST" => values.last().cloned().unwrap_or(Val::Sysmis),
-        "VAR" => {
-            if n < 2 {
-                Val::Sysmis
-            } else {
-                let mean = nums.iter().sum::<f64>() / n as f64;
-                Val::Num(nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0))
-            }
-        }
-        _ => {
-            // Functions with a value argument: FGT(x, v), FIN(x, lo, hi).
-            let mut arg_nums: Vec<f64> =
-                args.iter().filter_map(|t| token_number(Some(t))).collect();
-            if func.starts_with("P") && func.ends_with('T') {
-                // Percentiles: PGT(v), PIN(lo, hi), PLT(v).
-                arg_nums.extend(nums.iter().cloned());
-                let _ = arg_nums;
-                return Val::Sysmis;
-            }
-            if matches!(func.as_str(), "FGT" | "FGE" | "FEQ" | "FLT" | "FLE") {
-                let threshold = arg_nums.first().copied().unwrap_or(0.0);
-                let count = nums
-                    .iter()
-                    .filter(|&&x| match func.as_str() {
-                        "FGT" => x > threshold,
-                        "FGE" => x >= threshold,
-                        "FEQ" => x == threshold,
-                        "FLT" => x < threshold,
-                        _ => x <= threshold,
-                    })
-                    .count() as f64;
-                return Val::Num(count / n.max(1) as f64);
-            }
-            if func.starts_with("F") {
-                return Val::Sysmis;
-            }
-            Val::Sysmis
-        }
     }
 }
 

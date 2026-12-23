@@ -8,8 +8,8 @@ use stubhead_core::{
 };
 
 use crate::data::{
-    self, case_usable, case_weight, count_cell, include_user_missing, num_cell, parse_subcommands,
-    var_decimals, words_as_vars,
+    self, case_usable, case_weight, count_cell, include_user_missing, num_cell, numeric_vars,
+    parse_subcommands, var_decimals,
 };
 use crate::dist;
 
@@ -344,9 +344,9 @@ fn build(
 ) -> Result<(Vec<Table>, Vec<SavedCols>)> {
     let subs = parse_subcommands(&command.tokens);
 
-    let mut listed = words_as_vars(ds, &subs.body);
+    let mut listed = numeric_vars(ds, &subs.body);
     if let Some(tokens) = subs.get("VARIABLES") {
-        for idx in words_as_vars(ds, tokens) {
+        for idx in numeric_vars(ds, tokens) {
             if !listed.contains(&idx) {
                 listed.push(idx);
             }
@@ -357,13 +357,13 @@ fn build(
         .or_else(|| subs.get("DEP"))
         .map(|t| t.to_vec())
         .unwrap_or_default();
-    let mut deps = words_as_vars(ds, &dependent_tokens);
+    let mut deps = numeric_vars(ds, &dependent_tokens);
     if deps.is_empty() {
         return Err(Error::semantic("REGRESSION: /DEPENDENT variable required"));
     }
     let mut predictors = subs
         .get("METHOD")
-        .map(|t| words_as_vars(ds, t))
+        .map(|t| numeric_vars(ds, t))
         .unwrap_or_default();
     predictors.retain(|p| !deps.contains(p));
     if predictors.is_empty() {

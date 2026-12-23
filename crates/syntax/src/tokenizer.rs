@@ -112,13 +112,37 @@ fn lex_text(cleaned: &str, blocks: &[DataBlock]) -> Result<Vec<Token>> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Command-leading comment: ends at a period or the end of the line.
+        // Command-leading comment, as PSPP segments it (`segment.c`): only a
+        // period that is the last non-blank character on a line ends it, so
+        // `* See http://example.com/x.` or `* e.g. this` stay comments. A
+        // comment line without that period continues onto an indented next
+        // line; a blank line, or a next line starting in column 1 or with
+        // `+`, `-` or `.`, starts a new command (batch mode).
         if c == '*' && at_command_start {
-            while i < bytes.len() && bytes[i] != '.' && bytes[i] != '\n' {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == '.' {
-                i += 1;
+            loop {
+                let mut last = None;
+                while i < bytes.len() && bytes[i] != '\n' {
+                    if !bytes[i].is_whitespace() {
+                        last = Some(bytes[i]);
+                    }
+                    i += 1;
+                }
+                if last == Some('.') || i >= bytes.len() {
+                    break;
+                }
+                // `i` is at the newline; look at the next line.
+                let next = i + 1;
+                let mut j = next;
+                while j < bytes.len() && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r') {
+                    j += 1;
+                }
+                let blank = j >= bytes.len() || bytes[j] == '\n';
+                let new_command = blank || j == next || matches!(bytes[j], '+' | '-' | '.');
+                if new_command {
+                    break;
+                }
+                line += 1;
+                i = next;
             }
             continue;
         }

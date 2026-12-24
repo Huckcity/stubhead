@@ -1393,7 +1393,13 @@ def build_cases(df: pd.DataFrame, sav_path: Path, sav_wt_path: Path):
                 if i == j:
                     continue
                 if age_vals[i].mean() > age_vals[j].mean():
-                    _, pval = st.ttest_ind(age_vals[i], age_vals[j], equal_var=False)
+                    # SPSS default MEANSVARIANCE=ALLCATS: variance pooled over all categories
+                    w_df = sum(len(v) - 1 for v in age_vals)
+                    s2 = sum((len(v) - 1) * v.var(ddof=1) for v in age_vals) / w_df
+                    t_ij = (age_vals[i].mean() - age_vals[j].mean()) / math.sqrt(
+                        s2 * (1.0 / len(age_vals[i]) + 1.0 / len(age_vals[j]))
+                    )
+                    pval = 2.0 * float(st.t.sf(abs(t_ij), w_df))
                     if float(pval) < 0.05 / 3.0:
                         expected_beaten.append(letters[j])
             got_cell = row[ci_age[i]]
@@ -1594,6 +1600,155 @@ def build_cases(df: pd.DataFrame, sav_path: Path, sav_wt_path: Path):
             assert approx_eq(r_t2b[ci_p], 100.0 * float(sub_t2b["wt"].sum()) / float(sub["wt"].sum()), 0.15)
 
     add("44_weighted_pcompute_t2b_unweighted_weighted_banner", c44)
+
+    # 45-49. COMPARETEST against "Column Means / Column Proportions Tests" and "Multiple Comparison
+    # Adjustments" in IBM SPSS Statistics Algorithms (CTABLES), recomputed here from the formulas.
+    # SHOWSIG=YES prints the adjusted p-values, so the numbers are compared, not only the letters.
+    def ibm_adjust(pvals, how):
+        m = len(pvals)
+        if how == "NONE":
+            return dict(pvals)
+        if how == "BONFERRONI":
+            return {k: min(1.0, m * p) for k, p in pvals.items()}
+        keys = sorted(pvals, key=pvals.get)
+        adj = st.false_discovery_control([pvals[k] for k in keys], method="bh") if keys else []
+        return dict(zip(keys, map(float, adj)))
+
+    def expected_cells(values, pvals, excluded, how, alphas):
+        """values: {column: mean or proportion}; returns {column: cell text}."""
+        adj = ibm_adjust(pvals, how)
+        cells = {}
+        for i in values:
+            marks = []
+            for j in values:
+                p = adj.get((min(i, j), max(i, j)))
+                if i == j or p is None or values[i] <= values[j]:
+                    continue
+                key = "ABCDEFGH"[j]
+                if p < alphas[0]:
+                    marks.append((key, p))
+                elif len(alphas) > 1 and p < alphas[1]:
+                    marks.append((key.lower(), p))
+            cells[i] = marks
+        return {i: ("." if i in excluded else cells.get(i, [])) for i in set(values) | set(excluded)}
+
+    def check_cells(got_row, first, want, where):
+        for i, w in want.items():
+            got = got_row[first + i].strip()
+            if w == ".":
+                assert got == ".", f"{where} col {i}: got {got!r}, expected '.'"
+                continue
+            marks = re.findall(r"([A-Za-z]) \(([\d.]+)\)", got)
+            assert [k for k, _ in marks] == [k for k, _ in w], f"{where} col {i}: got {got!r} exp {w}"
+            for (_, g), (_, p) in zip(marks, w):
+                assert abs(float(g) - p) <= 0.00051, f"{where} col {i}: p {g} exp {p:.5f}"
+
+    def rnd_survey(seed):
+        rng = np.random.default_rng(seed)
+        n = 420
+        seg = rng.choice([1.0, 2.0, 3.0, 4.0, 5.0], n, p=[0.3, 0.3, 0.2, 0.195, 0.005])
+        seg[:1] = 5.0  # a very small base
+        base = np.array([0.1, 0.3, 0.42, 0.18])
+        ans = np.array([
+            rng.choice([1.0, 2.0, 3.0, 4.0], p=np.roll(base, int(s) % 2) if s != 2 else [0.0, 0.5, 0.3, 0.2])
+            for s in seg
+        ])  # answer 1 never occurs in segment 2: a zero proportion
+        d = pd.DataFrame({"ans": ans, "seg": seg, "wt": np.round(rng.uniform(0.4, 1.9, n), 2)})
+        d["score"] = np.round(rng.normal(50 + 4 * seg, 6 + 3 * seg), 1)
+        for k in range(3):
+            d[f"m{k + 1}"] = (rng.random(n) < 0.35 + 0.1 * k).astype(float)
+        return d
+
+    def compare_case(how, alphas, weighted, kind, tested="ALLCATS"):
+        def run(tmp):
+            checked = 0
+            for seed in range(6):
+                d = rnd_survey(1000 + seed)
+                write_sav(d, tmp / "c.sav")
+                w = d["wt"] if weighted else pd.Series(1.0, index=d.index)
+                body = "ans [COLPCT.COUNT F8.1]" if kind == "PROP" else "score [MEAN F8.2]"
+                tables, _ = run_sps(
+                    "GET FILE='c.sav'.\nVARIABLE LEVEL score (SCALE) /ans seg (NOMINAL).\n"
+                    + ("WEIGHT BY wt.\n" if weighted else "")
+                    + f"CTABLES /TABLE {body} BY seg\n  /COMPARETEST TYPE={kind} "
+                    f"ALPHA={','.join(map(str, alphas))} ADJUST={how} MEANSVARIANCE={tested} SHOWSIG=YES.\n",
+                    tmp,
+                )
+                comp = tables[1]
+                segs = sorted(d["seg"].unique())
+                first = len(comp["header"]) - len(segs)
+                if kind == "PROP":
+                    bases = [float(w[d["seg"] == s].sum()) for s in segs]
+                    for ri, a in enumerate(sorted(d["ans"].unique())):
+                        props = [float(w[(d["seg"] == s) & (d["ans"] == a)].sum()) / b for s, b in zip(segs, bases)]
+                        ok = {i: p for i, p in enumerate(props) if 1e-9 < p < 1 - 1e-9 and bases[i] >= 2}
+                        pv = {}
+                        for i in ok:
+                            for j in ok:
+                                if i < j:
+                                    ni, nj = math.floor(bases[i] + 0.5), math.floor(bases[j] + 0.5)
+                                    pp = (ok[i] * ni + ok[j] * nj) / (ni + nj)
+                                    z = (ok[i] - ok[j]) / math.sqrt(pp * (1 - pp) * (1 / ni + 1 / nj))
+                                    pv[i, j] = 2.0 * float(st.norm.sf(abs(z)))
+                        out = {i for i in range(len(segs)) if i not in ok}
+                        checked += len(out)
+                        check_cells(comp["rows"][ri], first, expected_cells(ok, pv, out, how, alphas), f"seed {seed} ans {a}")
+                else:
+                    g = [(d.loc[d["seg"] == s, "score"].to_numpy(), w[d["seg"] == s].to_numpy()) for s in segs]
+                    mean = [float((x * k).sum() / k.sum()) for x, k in g]
+                    ss = [float((k * (x - m) ** 2).sum()) for (x, k), m in zip(g, mean)]
+                    ws = [float(k.sum()) for _, k in g]
+                    pv = {}
+                    for i in range(len(segs)):
+                        for j in range(i + 1, len(segs)):
+                            use = [i, j] if tested == "TESTEDCATS" else range(len(segs))
+                            use = [u for u in use if len(g[u][0]) >= 2]
+                            dof = sum(ws[u] - 1 for u in use)
+                            s2 = sum(ss[u] for u in use) / dof
+                            t_ij = (mean[i] - mean[j]) / math.sqrt(s2 * (1 / ws[i] + 1 / ws[j]))
+                            pv[i, j] = 2.0 * float(st.t.sf(abs(t_ij), dof))
+                    if all(len(x) >= 2 for x, _ in g):
+                        checked += 1
+                        check_cells(comp["rows"][0], first, expected_cells(dict(enumerate(mean)), pv, set(), how, alphas), f"seed {seed}")
+            assert checked > 0, "nothing was exercised"
+        return run
+
+    add("45_compare_prop_zero_cells_bonferroni", compare_case("BONFERRONI", [0.05], False, "PROP"))
+    add("46_compare_prop_weighted_bh", compare_case("BH", [0.05], True, "PROP"))
+    add("47_compare_prop_two_alphas", compare_case("NONE", [0.05, 0.2], True, "PROP"))
+    add("48_compare_mean_allcats_bonferroni", compare_case("BONFERRONI", [0.05, 0.1], False, "MEAN"))
+    add("49_compare_mean_testedcats_weighted_bh", compare_case("BH", [0.05], True, "MEAN", "TESTEDCATS"))
+
+    # 50. Multiple response columns share respondents: IBM's overlap term.
+    def c50(tmp):
+        for seed in range(6):
+            d = rnd_survey(2000 + seed)
+            write_sav(d, tmp / "c.sav")
+            tables, _ = run_sps(
+                "GET FILE='c.sav'.\nVARIABLE LEVEL score (SCALE) /ans (NOMINAL).\nWEIGHT BY wt.\n"
+                "CTABLES /MDGROUP NAME=$m LABEL='M' VARIABLES=m1 m2 m3 VALUE=1\n"
+                "  /TABLE ans [COLPCT.COUNT F8.1] BY $m\n"
+                "  /COMPARETEST TYPE=PROP ALPHA=.3 ADJUST=NONE SHOWSIG=YES.\n",
+                tmp,
+            )
+            comp = tables[1]
+            w = d["wt"]
+            sel = [d[f"m{k}"] == 1.0 for k in (1, 2, 3)]
+            base = [float(w[s].sum()) for s in sel]
+            for ri, a in enumerate([1.0, 2.0, 3.0, 4.0]):
+                p = {i: float(w[s & (d["ans"] == a)].sum()) / base[i] for i, s in enumerate(sel)}
+                pv = {}
+                for i in p:
+                    for j in p:
+                        if i < j:
+                            ni, nj = math.floor(base[i] + 0.5), math.floor(base[j] + 0.5)
+                            nij = math.floor(float(w[sel[i] & sel[j]].sum()) + 0.5)
+                            pp = (p[i] * ni + p[j] * nj) / (ni + nj)
+                            z = (p[i] - p[j]) / math.sqrt(pp * (1 - pp) * (1 / ni + 1 / nj - 2 * nij / (ni * nj)))
+                            pv[i, j] = 2.0 * float(st.norm.sf(abs(z)))
+                check_cells(comp["rows"][ri], len(comp["header"]) - 3, expected_cells(p, pv, set(), "NONE", [0.3]), f"seed {seed} ans {a}")
+
+    add("50_compare_prop_mrset_columns_overlap", c50)
 
     return cases
 

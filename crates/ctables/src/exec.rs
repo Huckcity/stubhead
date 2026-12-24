@@ -1,6 +1,6 @@
 //! Table execution, cell evaluation, formatting, and banner significance tests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use stubhead_core::{Cell, ColumnValues, Dataset, Format, FormatKind, Result, Session, Table};
 
@@ -10,8 +10,8 @@ use crate::planner::{
     PlannedTable, case_matches_dichotomy_var, case_mc_var_key, resolve_ptarget_keys,
 };
 use crate::stats::{
-    WeightedStats, case_weight, column_letter, is_sysmiss, is_valid_case, spss_round,
-    two_mean_ttest, two_prop_ztest,
+    WeightedStats, adjust_pvalues, case_weight, column_letter, is_sysmiss, is_valid_case,
+    spss_round, two_mean_ttest, two_prop_ztest,
 };
 
 pub fn execute_table(session: &mut Session, spec: &CtablesSpec, plan: &PlannedTable) -> Result<()> {
@@ -1498,6 +1498,10 @@ struct CompareResult {
     col_letters: HashMap<usize, String>,
     /// `(layer_idx, row_idx, col_idx) -> "A C"` (space-separated beaten letters).
     beaten: HashMap<(usize, usize, usize), String>,
+    /// Proportions left out of every comparison: exactly 0 or 1.
+    degenerate: HashSet<(usize, usize, usize)>,
+    /// Categories left out of every comparison: base under 2.
+    small_base: HashSet<(usize, usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1557,124 +1561,234 @@ fn run_compare_test(
         }
     }
 
-    let mut beaten = HashMap::new();
+    let mut res = CompareResult {
+        groups,
+        col_letters,
+        beaten: HashMap::new(),
+        degenerate: HashSet::new(),
+        small_base: HashSet::new(),
+    };
+    let is_mr = |leaf: &AxisLeaf| leaf.segments.iter().any(|s| matches!(s, DimSegment::Mr(_)));
 
     for (li, layer) in layers.iter().enumerate() {
         for (ri, row) in rows.iter().enumerate() {
-            if row.has_computed() || leaf_has_total(row) {
+            if row.has_computed()
+                || leaf_has_total(row)
+                || (!ct.include_mrsets && is_mr(row))
+                || (ct.kind == CompareTestType::Prop) == row.scale_var().is_some()
+            {
                 continue;
             }
-
-            for grp in &groups {
-                let k = grp.len();
-                let n_pairs = (k * (k - 1)) / 2;
-                let alpha_eff = match ct.adjust {
-                    CompareAdjust::Bonferroni => ct.alpha / (n_pairs.max(1) as f64),
-                    CompareAdjust::None => ct.alpha,
+            for grp in res.groups.clone() {
+                let mr_cols = grp.iter().any(|&ci| is_mr(&cols[ci]));
+                if !ct.include_mrsets && mr_cols {
+                    continue;
+                }
+                let (larger, pvals) = match ct.kind {
+                    CompareTestType::Prop => compare_props(
+                        ctx,
+                        ct,
+                        (li, layer),
+                        (ri, row),
+                        cols,
+                        &grp,
+                        mr_cols,
+                        &mut res,
+                    ),
+                    CompareTestType::Mean => compare_means(
+                        ctx,
+                        ct,
+                        (li, layer),
+                        (ri, row),
+                        cols,
+                        &grp,
+                        mr_cols,
+                        &mut res,
+                    ),
                 };
-
-                match ct.kind {
-                    CompareTestType::Prop => {
-                        if row.scale_var().is_some() {
-                            continue;
-                        }
-                        let mut counts = Vec::with_capacity(k);
-                        let mut bases = Vec::with_capacity(k);
-                        for &ci in grp {
-                            let c = weighted_count_exact(ctx, layer, row, Some(&cols[ci]));
-                            let n = weighted_count_universe(
-                                ctx,
-                                layer,
-                                row,
-                                Some(&cols[ci]),
-                                true,
-                                false,
-                            );
-                            counts.push(c);
-                            bases.push(n);
-                        }
-                        for i in 0..k {
-                            let mut letters = Vec::new();
-                            for j in 0..k {
-                                if i == j {
-                                    continue;
-                                }
-                                let (c1, n1) = (counts[i], bases[i]);
-                                let (c2, n2) = (counts[j], bases[j]);
-                                if n1 <= 0.0 || n2 <= 0.0 || n1 < ct.min_base || n2 < ct.min_base {
-                                    continue;
-                                }
-                                if (c1 / n1) > (c2 / n2)
-                                    && let Some((_z, pval)) = two_prop_ztest(c1, n1, c2, n2)
-                                    && pval < alpha_eff
-                                {
-                                    letters.push(col_letters[&grp[j]].clone());
-                                }
-                            }
-                            if !letters.is_empty() {
-                                beaten.insert((li, ri, grp[i]), letters.join(" "));
-                            }
-                        }
+                let adjusted = adjust_pvalues(&pvals, ct.adjust);
+                let mut letters: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+                for (&(big, small), &p) in larger.iter().zip(&adjusted) {
+                    let key = &res.col_letters[&grp[small]];
+                    let mut mark = if p < ct.alpha {
+                        key.clone()
+                    } else if ct.alpha_lower_case.is_some_and(|a| p < a) {
+                        key.to_ascii_lowercase()
+                    } else {
+                        continue;
+                    };
+                    if ct.show_sig {
+                        mark.push_str(format!(" ({p:.3})").replace("(0.", "(.").as_str());
                     }
-                    CompareTestType::Mean => {
-                        let Some((svar_idx, s_inc)) = row.scale_var() else {
-                            continue;
-                        };
-                        let mut stats_vec = Vec::with_capacity(k);
-                        for &ci in grp {
-                            stats_vec.push(accumulate_scale(
-                                ctx,
-                                layer,
-                                row,
-                                Some(&cols[ci]),
-                                svar_idx,
-                                s_inc,
-                            ));
-                        }
-                        for i in 0..k {
-                            let mut letters = Vec::new();
-                            for j in 0..k {
-                                if i == j {
-                                    continue;
-                                }
-                                let m1 = stats_vec[i].mean();
-                                let m2 = stats_vec[j].mean();
-                                if stats_vec[i].valid_n() < ct.min_base
-                                    || stats_vec[j].valid_n() < ct.min_base
-                                {
-                                    continue;
-                                }
-                                if m1.is_finite()
-                                    && m2.is_finite()
-                                    && m1 > m2
-                                    && let Some((_t, pval)) = two_mean_ttest(
-                                        m1,
-                                        stats_vec[i].variance(),
-                                        stats_vec[i].valid_n(),
-                                        m2,
-                                        stats_vec[j].variance(),
-                                        stats_vec[j].valid_n(),
-                                    )
-                                    && pval < alpha_eff
-                                {
-                                    letters.push(col_letters[&grp[j]].clone());
-                                }
-                            }
-                            if !letters.is_empty() {
-                                beaten.insert((li, ri, grp[i]), letters.join(" "));
-                            }
-                        }
-                    }
+                    letters.entry(big).or_default().push((small, mark));
+                }
+                for (big, mut marks) in letters {
+                    marks.sort_by_key(|m| m.0);
+                    let marks: Vec<String> = marks.into_iter().map(|m| m.1).collect();
+                    res.beaten.insert((li, ri, grp[big]), marks.join(" "));
                 }
             }
         }
     }
+    res
+}
 
-    CompareResult {
-        groups,
-        col_letters,
-        beaten,
+/// `(category with the larger value, the other one)` for each comparison made,
+/// with its unadjusted p-value.
+type Comparisons = (Vec<(usize, usize)>, Vec<f64>);
+
+/// Column proportions z-tests for one table row, after "Column Proportions
+/// Tests (No Effective Base Weighting)" in *IBM SPSS Statistics Algorithms*,
+/// CTABLES. A proportion of exactly 0 or 1, or a base under 2, takes no part,
+/// and does not count towards the number of comparisons.
+#[allow(clippy::too_many_arguments)]
+fn compare_props(
+    ctx: &EvalCtx<'_>,
+    ct: &CompareTestSpec,
+    (li, layer): (usize, &AxisLeaf),
+    (ri, row): (usize, &AxisLeaf),
+    cols: &[AxisLeaf],
+    grp: &[usize],
+    mr_cols: bool,
+    res: &mut CompareResult,
+) -> Comparisons {
+    let mut kept: Vec<(usize, f64, f64)> = Vec::new();
+    for (pos, &ci) in grp.iter().enumerate() {
+        let base = weighted_count_universe(ctx, layer, row, Some(&cols[ci]), true, false);
+        if base < 2.0 {
+            res.small_base.insert((li, ri, ci));
+            continue;
+        }
+        let count = weighted_count_exact(ctx, layer, row, Some(&cols[ci]));
+        let prop = count / base;
+        if prop <= 1e-12 || prop >= 1.0 - 1e-12 {
+            res.degenerate.insert((li, ri, ci));
+        } else if base >= ct.min_base {
+            // Proportions come from the unrounded counts, bases are rounded.
+            kept.push((pos, prop, base.round()));
+        }
     }
+    let mut out: Comparisons = Default::default();
+    for (a, &(i, p1, n1)) in kept.iter().enumerate() {
+        for &(j, p2, n2) in &kept[a + 1..] {
+            let overlap = if mr_cols {
+                weighted_overlap(ctx, layer, row, &cols[grp[i]], &cols[grp[j]], None).round()
+            } else {
+                0.0
+            };
+            if let Some((z, p)) = two_prop_ztest(p1 * n1, n1, p2 * n2, n2, overlap) {
+                out.0.push(if z >= 0.0 { (i, j) } else { (j, i) });
+                out.1.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Column means t-tests for one table row, after "Column Means Tests (No
+/// Effective Base Weighting)" in the same chapter. The variance is pooled over
+/// all categories unless MEANSVARIANCE=TESTEDCATS or the columns are a
+/// multiple response set.
+#[allow(clippy::too_many_arguments)]
+fn compare_means(
+    ctx: &EvalCtx<'_>,
+    ct: &CompareTestSpec,
+    (li, layer): (usize, &AxisLeaf),
+    (ri, row): (usize, &AxisLeaf),
+    cols: &[AxisLeaf],
+    grp: &[usize],
+    mr_cols: bool,
+    res: &mut CompareResult,
+) -> Comparisons {
+    let mut out: Comparisons = Default::default();
+    let Some((svar_idx, s_inc)) = row.scale_var() else {
+        return out;
+    };
+    let mut kept: Vec<(usize, WeightedStats)> = Vec::new();
+    for (pos, &ci) in grp.iter().enumerate() {
+        let s = accumulate_scale(ctx, layer, row, Some(&cols[ci]), svar_idx, s_inc);
+        if s.unweighted_valid_n() < 1.0 {
+            res.small_base.insert((li, ri, ci));
+        } else if s.valid_n() >= ct.min_base {
+            kept.push((pos, s));
+        }
+    }
+    let ss_df = |s: &WeightedStats| {
+        if s.unweighted_valid_n() < 2.0 || s.valid_n() <= 1.0 {
+            (0.0, s.valid_n() - 1.0)
+        } else {
+            ((s.valid_n() - 1.0) * s.variance(), s.valid_n() - 1.0)
+        }
+    };
+    let pooled_all = kept.iter().fold((0.0, 0.0), |acc, (_, s)| {
+        let (ss, df) = ss_df(s);
+        (acc.0 + ss, acc.1 + df)
+    });
+    for (a, (i, s1)) in kept.iter().enumerate() {
+        for (j, s2) in &kept[a + 1..] {
+            // at least one of the two needs two valid cases
+            if s1.unweighted_valid_n() < 2.0 && s2.unweighted_valid_n() < 2.0 {
+                continue;
+            }
+            let overlap = if mr_cols {
+                let (c1, c2) = (&cols[grp[*i]], &cols[grp[*j]]);
+                weighted_overlap(ctx, layer, row, c1, c2, Some((svar_idx, s_inc)))
+            } else {
+                0.0
+            };
+            let (ss, df) = if ct.tested_cats_variance || mr_cols {
+                let ((ss1, df1), (ss2, df2)) = (ss_df(s1), ss_df(s2));
+                (ss1 + ss2, df1 + df2)
+            } else {
+                pooled_all
+            };
+            let (n1, n2) = (s1.valid_n(), s2.valid_n());
+            if let Some((t, p)) =
+                two_mean_ttest(s1.mean(), n1, s2.mean(), n2, ss / df, df - overlap, overlap)
+            {
+                out.0.push(if t >= 0.0 { (*i, *j) } else { (*j, *i) });
+                out.1.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Sum of weights of the cases that belong to both columns: multiple response
+/// columns share respondents, so their samples are not independent.
+fn weighted_overlap(
+    ctx: &EvalCtx<'_>,
+    layer: &AxisLeaf,
+    row: &AxisLeaf,
+    c1: &AxisLeaf,
+    c2: &AxisLeaf,
+    scale: Option<(usize, bool)>,
+) -> f64 {
+    let valid = |case: usize| {
+        let Some((idx, include_missing)) = scale else {
+            return true;
+        };
+        match &ctx.ds.columns[idx].values {
+            ColumnValues::Num(v) => {
+                !is_sysmiss(v[case])
+                    && (include_missing || !ctx.ds.dict.vars[idx].missing.is_missing_num(v[case]))
+            }
+            _ => false,
+        }
+    };
+    ctx.weights
+        .iter()
+        .enumerate()
+        .filter(|&(case, &w)| {
+            w > 0.0
+                && case_matches_leaf(ctx.ds, layer, case, false)
+                && case_matches_leaf(ctx.ds, row, case, scale.is_none())
+                && case_matches_leaf(ctx.ds, c1, case, false)
+                && case_matches_leaf(ctx.ds, c2, case, false)
+                && valid(case)
+        })
+        .map(|(_, &w)| w)
+        .sum()
 }
 
 fn render_compare_table(
@@ -1736,6 +1850,11 @@ fn render_compare_table(
         for &ci in &tested_cols {
             match cres.beaten.get(&(li, ri, ci)) {
                 Some(s) => cells.push(Cell::Text(s.clone())),
+                None if cres.degenerate.contains(&(li, ri, ci))
+                    || cres.small_base.contains(&(li, ri, ci)) =>
+                {
+                    cells.push(Cell::Text(".".into()));
+                }
                 None => cells.push(Cell::Empty),
             }
         }
@@ -1756,14 +1875,39 @@ fn add_compare_footnotes(
         CompareTestType::Prop => "column proportion",
         CompareTestType::Mean => "column mean",
     };
+    let pct = |a: f64| format!("{a:.3}").trim_end_matches('0').to_string();
+    let level = match ct.alpha_lower_case {
+        Some(b) => format!(
+            "levels {} (capital letters) and {} (lower-case letters)",
+            pct(ct.alpha),
+            pct(b)
+        ),
+        None if (ct.alpha * 100.0).fract().abs() < 1e-9 => format!("level {:.2}", ct.alpha),
+        None => format!("level {}", pct(ct.alpha)),
+    };
     table.footnotes.push(format!(
-        "Results are based on two-sided tests with significance level {:.2}. For each significant pair, the key of the smaller category appears under the category with larger {metric}.",
-        ct.alpha
+        "Results are based on two-sided tests with significance {level}. For each significant pair, the key of the smaller category appears under the category with larger {metric}."
     ));
-    if ct.adjust == CompareAdjust::Bonferroni {
+    let method = match ct.adjust {
+        CompareAdjust::Bonferroni => Some("Bonferroni correction"),
+        CompareAdjust::Bh => Some("Benjamini-Hochberg false discovery rate method"),
+        CompareAdjust::None => None,
+    };
+    if let Some(method) = method {
+        table.footnotes.push(format!(
+            "Tests are adjusted for all pairwise comparisons within a row of each innermost subtable using the {method}."
+        ));
+    }
+    if !cres.degenerate.is_empty() {
         table.footnotes.push(
-            "Tests are adjusted for all pairwise comparisons within a row of each innermost subtable using the Bonferroni correction.".to_string(),
+            "A category whose column proportion is equal to zero or one is not used in comparisons."
+                .to_string(),
         );
+    }
+    if !cres.small_base.is_empty() {
+        table
+            .footnotes
+            .push("A category with too few valid cases is not used in comparisons.".to_string());
     }
     if cres.groups.len() > 1 {
         let mut group_descs = Vec::with_capacity(cres.groups.len());

@@ -2578,7 +2578,9 @@ impl<'a> Runtime<'a> {
             if cur.at_end() {
                 return Ok(());
             }
-            if !cur.match_punct('/') {
+            // PSPP wants the slash; `STRING a (A1) b (A4)` is unambiguous
+            // and has always been accepted here.
+            if !cur.match_punct('/') && cur.peek_word().is_none() {
                 return fail("Syntax error expecting end of command.".to_string());
             }
         }

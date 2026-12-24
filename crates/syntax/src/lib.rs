@@ -34,6 +34,7 @@ pub mod quick_cluster;
 pub mod regression_ext;
 pub mod spreadsheet;
 pub mod tokenizer;
+pub mod transforms;
 
 use expr::{Eval, Expr, Val};
 use format::format_cell;
@@ -227,8 +228,8 @@ pub enum Instr {
     Recode(RecodeCmd),
     Count {
         target: String,
-        vars: Vec<String>,
-        patterns: Vec<CountPat>,
+        /// Variables and the values counted in them, one entry per group.
+        groups: Vec<(Vec<String>, Vec<CountPat>)>,
     },
     AutoCode(AutoCodeCmd),
     Print {
@@ -258,7 +259,8 @@ pub struct RecodeCmd {
     /// One group of specifications per source variable (they are usually
     /// identical; SOURCE-target mapping is by position).
     pub specs: Vec<RecodeSpec>,
-    pub convert: bool,
+    /// The mappings produce strings.
+    pub string_out: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -273,8 +275,6 @@ pub enum RecodeFrom {
     /// `(CONVERT)`: a string value that parses as a number (or is blank).
     Convert,
     Range(f64, f64),
-    Lowest(f64),
-    Highest(f64),
     Sysmis,
     Missing,
     Else,
@@ -346,7 +346,10 @@ pub struct Runtime<'a> {
     pub has_data_source: bool,
     pub macro_bodies: HashMap<String, Vec<Token>>,
     pub prog_scratch: HashMap<String, Val>,
-    pub scratch_vars: Vec<String>,
+    pub scratch_vars: Vec<transforms::ScratchVar>,
+    /// Scratch values per case left by the last pass, so a transformation
+    /// after SELECT IF still sees what was computed before it.
+    pub scratch_rows: Vec<HashMap<String, Val>>,
     pub settings: HashMap<String, String>,
     pub settings_stack: Vec<HashMap<String, String>>,
     pub handles: HashMap<String, FileHandle>,
@@ -387,6 +390,7 @@ impl<'a> Runtime<'a> {
             macro_bodies: HashMap::new(),
             prog_scratch: HashMap::new(),
             scratch_vars: Vec::new(),
+            scratch_rows: Vec::new(),
             settings: {
                 let mut m = HashMap::new();
                 m.insert("MEXPAND".to_string(), "ON".to_string());
@@ -480,6 +484,7 @@ impl<'a> Runtime<'a> {
         let scope = expr::Scope {
             data: self.data(),
             vectors: &self.vectors,
+            scratch: &self.scratch_vars,
             creating,
         };
         expr::resolve(e, &scope)
@@ -491,6 +496,7 @@ impl<'a> Runtime<'a> {
         let scope = expr::Scope {
             data: self.data(),
             vectors: &self.vectors,
+            scratch: &self.scratch_vars,
             creating,
         };
         expr::check_type(e, &scope, want)
@@ -499,18 +505,9 @@ impl<'a> Runtime<'a> {
     /// What an assignment to `target` needs: a value of the existing
     /// variable's type, or a number for a variable the command creates.
     pub fn target_want<'t>(&self, target: &'t str) -> expr::Want<'t> {
-        match self.data().dict.by_name(target) {
-            Some(i) if self.data().dict.vars[i].var_type.is_string() => {
-                expr::Want::Value(expr::Ty::String)
-            }
+        match self.var_type_of(target) {
+            Some(t) if t.is_string() => expr::Want::Value(expr::Ty::String),
             Some(_) => expr::Want::Value(expr::Ty::Number),
-            None if self
-                .scratch_vars
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(target)) =>
-            {
-                expr::Want::Value(expr::Ty::Number)
-            }
             None => expr::Want::NewVariable(target),
         }
     }
@@ -531,6 +528,14 @@ impl<'a> Runtime<'a> {
 
     /// Apply all queued transformations, reading data first if needed.
     pub fn flush(&mut self) -> Result<()> {
+        let done = self.flush_keeping_scratch();
+        self.scratch_rows.clear();
+        done
+    }
+
+    /// [`Self::flush`] for a transformation that needs the data now (SELECT
+    /// IF): scratch values stay available to it and to what follows.
+    pub fn flush_keeping_scratch(&mut self) -> Result<()> {
         if !self.pending_warnings.is_empty() {
             let drained = std::mem::take(&mut self.pending_warnings);
             for w in drained {
@@ -643,12 +648,25 @@ impl<'a> Runtime<'a> {
         }
         let n = self.data().n_cases();
         // Scratch variables keep their values from one case to the next.
-        let mut scratch = HashMap::new();
+        let mut scratch: HashMap<String, Val> = self
+            .scratch_vars
+            .iter()
+            .map(|v| (v.name.to_ascii_lowercase(), v.initial()))
+            .collect();
+        let earlier = std::mem::take(&mut self.scratch_rows);
+        let mut rows = Vec::new();
         for case in 0..n {
+            if let Some(row) = earlier.get(case) {
+                scratch.extend(row.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
             for instr in segment {
                 self.apply_case_instr(instr, case, &mut scratch, lag)?;
             }
+            if !scratch.is_empty() {
+                rows.push(scratch.clone());
+            }
         }
+        self.scratch_rows = rows;
         Ok(())
     }
 
@@ -687,13 +705,7 @@ impl<'a> Runtime<'a> {
                     }
                     .eval(expr)
                 };
-                if target.starts_with('#') {
-                    // Scratch variables live outside the dictionary.
-                    scratch.insert(target.to_ascii_lowercase(), value);
-                } else {
-                    self.assign_case(target, case, value)?;
-                }
-                Ok(())
+                self.assign_target(target, case, value, scratch)
             }
             Instr::ComputeVector {
                 members,
@@ -713,7 +725,7 @@ impl<'a> Runtime<'a> {
                 };
                 // PSPP leaves the case alone when the index is out of range.
                 if !i.is_nan() && i >= 1.0 && i < members.len() as f64 + 1.0 {
-                    self.assign_case(&members[i as usize - 1], case, value)?;
+                    self.assign_target(&members[i as usize - 1], case, value, scratch)?;
                 }
                 Ok(())
             }
@@ -819,11 +831,7 @@ impl<'a> Runtime<'a> {
                 let mut value = start;
                 let mut guard = 0;
                 while (step > 0.0 && value <= end) || (step < 0.0 && value >= end) {
-                    if var.starts_with('#') {
-                        scratch.insert(var.to_ascii_lowercase(), Val::Num(value));
-                    } else {
-                        self.assign_case(var, case, Val::Num(value))?;
-                    }
+                    self.assign_target(var, case, Val::Num(value), scratch)?;
                     for nested in body {
                         self.apply_case_instr(nested, case, scratch, lag)?;
                     }
@@ -836,33 +844,27 @@ impl<'a> Runtime<'a> {
                 Ok(())
             }
             Instr::Recode(cmd) => self.apply_recode_case(cmd, case, scratch, lag),
-            Instr::Count {
-                target,
-                vars,
-                patterns,
-            } => {
+            Instr::Count { target, groups } => {
                 let mut count = 0.0;
-                for name in vars {
-                    let v = {
-                        let data: &Dataset = self.data();
-                        Eval {
-                            data,
+                for (vars, patterns) in groups {
+                    for name in vars {
+                        let v = Eval {
+                            data: self.data(),
                             case,
                             scratch,
                             lag: Some(lag),
                             filter_missing: false,
                         }
-                        .eval(&Expr::Var(name.clone()))
-                    };
-                    let matches = patterns
-                        .iter()
-                        .any(|pat| count_matches(self.data(), name, &v, pat));
-                    if matches {
-                        count += 1.0;
+                        .eval(&Expr::Var(name.clone()));
+                        if patterns
+                            .iter()
+                            .any(|pat| count_matches(self.data(), name, &v, pat))
+                        {
+                            count += 1.0;
+                        }
                     }
                 }
-                self.assign_case(target, case, Val::Num(count))?;
-                Ok(())
+                self.assign_target(target, case, Val::Num(count), scratch)
             }
             Instr::Print { parts } => {
                 let mut line = String::new();
@@ -873,6 +875,22 @@ impl<'a> Runtime<'a> {
                                 line.push(' ');
                             }
                             line.push_str(text);
+                        }
+                        PrintPart::Var(name, tight, explicit_fmt)
+                            if transforms::is_scratch(name) =>
+                        {
+                            if !*tight && !line.is_empty() && !line.ends_with([' ', '-']) {
+                                line.push(' ');
+                            }
+                            let format = self.scratch_var(name).map(|s| s.format);
+                            let format = explicit_fmt.or(format).unwrap_or(Format::f8_2());
+                            match scratch.get(&name.to_ascii_lowercase()) {
+                                Some(Val::Str(s)) => {
+                                    line.push_str(&format!("{s:<w$}", w = format.width as usize))
+                                }
+                                Some(Val::Num(x)) => line.push_str(&format::format_num(format, *x)),
+                                _ => line.push_str(&format::format_num(format, f64::NAN)),
+                            }
                         }
                         PrintPart::Var(name, tight, explicit_fmt) => {
                             if let Some(fmt) = explicit_fmt {
@@ -1035,41 +1053,35 @@ impl<'a> Runtime<'a> {
                 .eval(&Expr::Var(source.clone()))
             };
             let mut result: Option<Val> = None;
-            let mut matched = false;
             for spec in &cmd.specs {
                 if recode_matches(self.data(), source, &value, &spec.from) {
-                    matched = true;
                     result = Some(match &spec.to {
                         RecodeTo::Value(v) => val_of_value(v),
                         RecodeTo::Copy => value.clone(),
                         RecodeTo::Sysmis => Val::Sysmis,
-                        RecodeTo::Convert => {
-                            let s = value.as_str();
-                            match s.trim().parse::<f64>() {
-                                Ok(x) => Val::Num(x),
-                                Err(_) => Val::Sysmis,
-                            }
-                        }
+                        RecodeTo::Convert => match value.as_str().trim().parse::<f64>() {
+                            Ok(x) => Val::Num(x),
+                            Err(_) => Val::Sysmis,
+                        },
                     });
                     break;
                 }
             }
-            if !matched && cmd.convert {
-                let text = value.as_str().trim().to_string();
-                result = Some(match text.parse::<f64>() {
-                    Ok(x) => Val::Num(x),
-                    Err(_) => Val::Sysmis,
-                });
-            }
-            let _ = &mut matched;
             let target = match &cmd.targets {
-                Some(targets) => targets.get(si).cloned(),
-                None => Some(source.clone()),
+                Some(targets) => {
+                    // INTO: a value no mapping covers becomes missing, even
+                    // when the target already held something.
+                    result.get_or_insert(if cmd.string_out {
+                        Val::Str(String::new())
+                    } else {
+                        Val::Sysmis
+                    });
+                    targets.get(si)
+                }
+                None => Some(source),
             };
-            if let Some(target) = target
-                && let Some(value) = result
-            {
-                self.assign_case(&target, case, value)?;
+            if let (Some(target), Some(value)) = (target, result) {
+                self.assign_target(target, case, value, scratch)?;
             }
         }
         Ok(())
@@ -1501,29 +1513,39 @@ fn sort_values(values: &mut [Value], descend: bool) {
     });
 }
 
+fn user_missing(data: &Dataset, name: &str, value: &Val) -> bool {
+    let rules = data.dict.by_name(name).map(|i| &data.dict.vars[i].missing);
+    match (value, rules) {
+        (Val::Sysmis, _) => true,
+        (Val::Num(x), Some(rules)) => rules.is_missing_num(*x),
+        (Val::Str(s), Some(rules)) => rules.is_missing_str(s),
+        _ => false,
+    }
+}
+
 fn count_matches(data: &Dataset, name: &str, value: &Val, pat: &CountPat) -> bool {
-    let var_missing = data.dict.by_name(name).map(|i| &data.dict.vars[i].missing);
     match pat {
-        CountPat::Value(v) => match (value, v) {
-            (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
-            (Val::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
-            _ => false,
-        },
-        CountPat::Range(lo, hi) => match value {
-            Val::Num(x) => *x >= *lo && *x <= *hi,
-            _ => false,
-        },
+        CountPat::Value(v) => same_value(value, v),
+        CountPat::Range(lo, hi) => in_range(value, *lo, *hi),
         CountPat::Sysmis => value.is_sysmis(),
-        CountPat::Missing => match (value, var_missing) {
-            (Val::Sysmis, _) => true,
-            (Val::Num(x), Some(MissingRules::One(m))) => x == m,
-            (Val::Num(x), Some(MissingRules::Range(lo, hi))) => x >= lo && x <= hi,
-            (Val::Num(x), Some(MissingRules::RangePlus { lo, hi, discrete })) => {
-                (x >= lo && x <= hi) || x == discrete
-            }
-            (Val::Str(s), Some(MissingRules::Strings(list))) => list.iter().any(|m| m == s),
-            _ => false,
-        },
+        CountPat::Missing => user_missing(data, name, value),
+    }
+}
+
+fn same_value(value: &Val, v: &Value) -> bool {
+    match (value, v) {
+        (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
+        (Val::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
+        _ => false,
+    }
+}
+
+/// A single value is a range with equal ends.
+fn in_range(value: &Val, lo: f64, hi: f64) -> bool {
+    match value {
+        Val::Num(x) if lo == hi => (x - lo).abs() < 1e-12,
+        Val::Num(x) => *x >= lo && *x <= hi,
+        _ => false,
     }
 }
 
@@ -1536,41 +1558,9 @@ fn recode_matches(data: &Dataset, name: &str, value: &Val, from: &RecodeFrom) ->
             Val::Sysmis => false,
         },
         RecodeFrom::Sysmis => value.is_sysmis(),
-        RecodeFrom::Missing => {
-            if value.is_sysmis() {
-                return true;
-            }
-            match data.dict.by_name(name).map(|i| &data.dict.vars[i].missing) {
-                Some(MissingRules::One(m)) => value.as_num() == *m,
-                Some(MissingRules::Range(lo, hi)) => {
-                    let x = value.as_num();
-                    x >= *lo && x <= *hi
-                }
-                Some(MissingRules::RangePlus { lo, hi, discrete }) => {
-                    let x = value.as_num();
-                    (x >= *lo && x <= *hi) || x == *discrete
-                }
-                Some(MissingRules::Strings(list)) => list.iter().any(|m| m == value.as_str()),
-                _ => false,
-            }
-        }
-        RecodeFrom::Value(v) => match (value, v) {
-            (Val::Num(x), Value::Num(y)) => (x - y).abs() < 1e-12,
-            (Val::Str(x), Value::Str(y)) => x.trim_end() == y.trim_end(),
-            _ => false,
-        },
-        RecodeFrom::Range(lo, hi) => match value {
-            Val::Num(x) => *x >= *lo && *x <= *hi,
-            _ => false,
-        },
-        RecodeFrom::Lowest(hi) => match value {
-            Val::Num(x) => x <= hi,
-            _ => false,
-        },
-        RecodeFrom::Highest(lo) => match value {
-            Val::Num(x) => x >= lo,
-            _ => false,
-        },
+        RecodeFrom::Missing => user_missing(data, name, value),
+        RecodeFrom::Value(v) => same_value(value, v),
+        RecodeFrom::Range(lo, hi) => in_range(value, *lo, *hi),
     }
 }
 

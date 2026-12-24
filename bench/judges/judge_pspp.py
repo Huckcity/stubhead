@@ -6,12 +6,12 @@ output PSPP produces. This harness extracts those pairs, runs Stubhead with the
 same input in a temporary directory, and compares the output table for table.
 It is an independent oracle: the expected text was produced by PSPP, not by us.
 
-Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring] [--cat-csv]
+Usage: judge_pspp.py [--limit N] [--json out.json] [--filter substring] [--stdout-only]
 
---cat-csv also scores checks of the form `pspp -o pspp.csv x.sps` followed by
-`cat pspp.csv`: Stubhead's CSV stdout for x.sps is compared with the file PSPP
-wrote. These are not in the published denominator yet (roadmap: adding them is
-a recorded decision), so the default run leaves them out.
+Since v0.5.2 the denominator also includes checks of the form `pspp -o pspp.csv
+x.sps` followed by `cat pspp.csv`: Stubhead's CSV stdout for x.sps is compared
+with the file PSPP wrote. --stdout-only leaves them out, which gives the
+denominator published up to v0.5.1 (373).
 """
 import json
 import os
@@ -169,7 +169,7 @@ def normalize(text):
     return "\n".join(lines)
 
 
-CAT_CSV = False
+CAT_CSV = True
 
 
 def run_case(case, tmp: Path):
@@ -262,9 +262,9 @@ def main(argv):
             limit = int(argv[i + 1]); i += 2
         elif argv[i] == "--json":
             json_out = argv[i + 1]; i += 2
-        elif argv[i] == "--cat-csv":
+        elif argv[i] == "--stdout-only":
             global CAT_CSV
-            CAT_CSV = True; i += 1
+            CAT_CSV = False; i += 1
         elif argv[i] == "--filter":
             filt = argv[i + 1]; i += 2
         else:

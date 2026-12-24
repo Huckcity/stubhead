@@ -485,6 +485,10 @@ impl<'a> Eval<'a> {
     }
 
     fn lookup(&self, name: &str) -> Val {
+        // RECODE, COUNT and vectors name their variables, `#` ones too.
+        if name.starts_with('#') {
+            return self.eval(&Expr::Scratch(name.to_string()));
+        }
         match self.data.dict.by_name(name) {
             Some(idx) => {
                 if idx >= self.data.columns.len() {
@@ -1266,11 +1270,20 @@ pub struct Scope<'a> {
     pub data: &'a Dataset,
     pub vectors: &'a std::collections::HashMap<String, Vec<String>>,
     pub creating: &'a [String],
+    /// Declared `#` variables.
+    pub scratch: &'a [crate::transforms::ScratchVar],
 }
 
 impl Scope<'_> {
+    fn scratch_var(&self, name: &str) -> Option<&crate::transforms::ScratchVar> {
+        self.scratch
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
     fn has_var(&self, name: &str) -> bool {
         self.data.dict.by_name(name).is_some()
+            || self.scratch_var(name).is_some()
             || self.creating.iter().any(|c| c.eq_ignore_ascii_case(name))
     }
 
@@ -1278,7 +1291,7 @@ impl Scope<'_> {
     pub fn vector(&self, name: &str) -> Option<&Vec<String>> {
         self.vectors
             .get(&name.to_ascii_uppercase())
-            .filter(|m| m.iter().all(|v| self.data.dict.by_name(v).is_some()))
+            .filter(|m| m.iter().all(|v| self.has_var(v)))
     }
 }
 
@@ -1303,6 +1316,9 @@ pub fn resolve(expr: &mut Expr, scope: &Scope) -> Result<()> {
         Expr::VarRange(a, b) => Err(Error::semantic(format!(
             "{a} TO {b} is allowed only in function arguments."
         ))),
+        Expr::Scratch(name) if !scope.has_var(name) => {
+            Err(Error::semantic(format!("Unknown identifier {name}.")))
+        }
         Expr::Num(_) | Expr::Str(_) | Expr::Scratch(_) | Expr::CaseNum | Expr::Sysmis => Ok(()),
         Expr::Neg(e) | Expr::Not(e) => resolve(e, scope),
         Expr::Vector(_, e) => resolve(e, scope),
@@ -1563,6 +1579,12 @@ pub fn type_of(expr: &Expr, scope: &Scope) -> Result<Ty> {
     let var_ty = |name: &str| -> Ty {
         match scope.data.dict.by_name(name) {
             Some(i) if scope.data.dict.vars[i].var_type.is_string() => Ty::String,
+            None if scope
+                .scratch_var(name)
+                .is_some_and(|s| s.var_type.is_string()) =>
+            {
+                Ty::String
+            }
             _ => Ty::Number,
         }
     };

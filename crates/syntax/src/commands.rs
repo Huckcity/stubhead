@@ -655,6 +655,9 @@ impl<'a> Runtime<'a> {
             self.resolve_expr(e, &[])?;
             self.check_expr(e, &[], expr::Want::Value(expr::Ty::Number))?;
         }
+        if crate::transforms::is_scratch(&var) {
+            self.declare_scratch(&var, VarType::Numeric, Format::f8_2());
+        }
         let end = Self::find_block_end(commands, *i + 1, "LOOP");
         let body = self.compile_branch(&commands[*i + 1..end])?;
         // A `#` loop variable is a scratch variable, handled by the case

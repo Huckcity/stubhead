@@ -150,7 +150,7 @@ impl MissingRules {
 
     pub fn is_missing_str(&self, value: &str) -> bool {
         match self {
-            MissingRules::Strings(list) => list.iter().any(|s| s == value),
+            MissingRules::Strings(list) => list.iter().any(|s| s.trim_end() == value.trim_end()),
             _ => false,
         }
     }

@@ -1,6 +1,6 @@
 # Status
 
-**Milestone:** `v0.5.1` (16 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.5.2` (24 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
@@ -8,7 +8,12 @@ live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pag
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
 
-## Unreleased (main)
+## v0.5.2 (24 Dec 2026)
+
+* **COUNT, RECODE, MISSING VALUES, WEIGHT and FILTER** (`crates/syntax/src/transforms.rs`, after PSPP's `count.c`, `recode.c`, `missing-values.c` and `value-parser.c`). They skipped what they didn't recognise: `COUNT n = q1 TO q10 (1)` tallied the two ends only, second criteria groups and `THRU HI` were dropped, `MISSING VALUES x (90 THRU HI)` did nothing, `(MISSING)` in COUNT and RECODE missed two- and three-value missing lists, `RECODE … / …` stopped at the slash, and `WEIGHT BY`/`FILTER BY` an unknown name turned weighting or filtering off. All are computed or refused now, with PSPP's messages. `RECODE … INTO` an existing variable clears values no mapping covers. A string variable named on `INTO` must already exist, as in SPSS.
+* **Scratch variables** have one declaration table (`Runtime::scratch_vars`), so `RECODE`/`COUNT … INTO #x`, `STRING #t`, `NUMERIC #n` and `VECTOR #v` work and stay out of the file. SELECT IF sees them, and they survive it. An undeclared `#name` is an error.
+* **STRING and NUMERIC** refuse bad syntax. `STRING **.` looped forever.
+* **CTABLES COMPARETEST** follows *IBM SPSS Statistics Algorithms*: 0% and 100% columns are left out, `ADJUST=BH` is Benjamini-Hochberg, means pool the variance over all categories, and multiple response columns use the overlap term.
 
 * **Two-way CROSSTABS measures of association** (`crates/stats/src/xtab_measures.rs`, shared with the layered path). A two-way CROSSTABS accepted `GAMMA`, `LAMBDA`, `D`, `ETA`, `CORR`, `BTAU`, `CTAU` and `UC` and printed nothing for them. It now prints PSPP's Symmetric Measures table (Phi, Cramer's V, Contingency Coefficient, Kendall's tau-b and tau-c, Gamma, Spearman, Pearson's R, Kappa) and Directional Measures table (Lambda, Goodman and Kruskal tau, Uncertainty Coefficient, Somers' d, Eta). `PHI` no longer prints the contingency coefficient (that is `CC`), PHI alone no longer prints a chi-square table, and `/CELLS=NONE` suppresses the crosstabulation. Values show three decimals, or more when `SET FORMAT` asks for them. CORR and ETA on a string variable print a warning instead of nothing. Ten PSPP Autotest cases for these measures now match PSPP exactly; they write CSV with `-o … ; cat`, which the published judge doesn't score, so `judge_pspp.py --cat-csv` scores them (277 → 287 of 532 with them included; the published 258/373 is unchanged, identical case by case). Differences kept on purpose: PSPP prints `NaN` where a lambda's ASE is zero (we leave the cell empty, as SPSS shows no number), and Kappa keeps its Approx. Sig. (SPSS prints it, PSPP doesn't).
 * **Integer-mode CROSSTABS** (`VARIABLES x (1,3) y (1,7) /TABLES x BY y`) went through an older path that ignored case weights, `/STATISTICS` and `/CELLS`. It now uses the same code as every other CROSSTABS.
@@ -38,14 +43,14 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.5.1 run: 2026-12-16)
+## Scoreboard (v0.5.2 run: 2026-12-24)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.1 run 16 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
-| PSPP conformance | 258/373 scored checks (69.2%; v0.5.0 had 259, and the one check lost is `MEANS split`, where Stubhead labels split groups and PSPP doesn't (12 Dec decision); 67.6% in v0.4.0, 57.9% in M3, 50.4% in M2 and 25.1% in M1) |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.2 run 24 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| PSPP conformance | 291/532 scored checks (54.7%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
-| CTABLES & MRSETS vs numpy/scipy | 44/44 cases (100.0%) |
+| CTABLES & MRSETS vs numpy/scipy | 50/50 cases (100.0%) |
 | SPV read/write | 62/62 checks (100.0%) |
 | Charts (SVG + Chromium + SPV + XLSX) | 117/117 checks (100.0%) |
 | PDF report exporter (`pdf-report`) | 37/37 checks (100.0%) |

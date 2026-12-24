@@ -3,6 +3,8 @@
 
 use stubhead_core::{ColumnValues, Dataset};
 
+use crate::ast::CompareAdjust;
+
 /// SPSS system-missing sentinel value.
 pub const SYSMIS: f64 = -1.7976931348623157e308;
 
@@ -284,54 +286,69 @@ pub fn column_letter(mut idx: usize) -> String {
     chars.into_iter().collect()
 }
 
-/// Two-proportion pooled z-test (standard agency banner significance test).
-/// Returns `Some((z, two_sided_p))` when both bases are positive and pooled
-/// proportion is strictly in `(0, 1)`.
-pub fn two_prop_ztest(c1: f64, n1: f64, c2: f64, n2: f64) -> Option<(f64, f64)> {
+/// Two-sided z-test of two column proportions with a pooled estimate.
+/// `overlap` is the base the two columns share (multiple response columns), else 0.
+/// Returns `Some((z, two_sided_p))`.
+pub fn two_prop_ztest(c1: f64, n1: f64, c2: f64, n2: f64, overlap: f64) -> Option<(f64, f64)> {
     if n1 <= 0.0 || n2 <= 0.0 {
         return None;
     }
-    let p1 = c1 / n1;
-    let p2 = c2 / n2;
     let p_pool = (c1 + c2) / (n1 + n2);
     if p_pool <= 0.0 || p_pool >= 1.0 {
         return None;
     }
-    let se = (p_pool * (1.0 - p_pool) * (1.0 / n1 + 1.0 / n2)).sqrt();
+    let se = (p_pool * (1.0 - p_pool) * inv_base(n1, n2, overlap)).sqrt();
     if se <= 0.0 || !se.is_finite() {
         return None;
     }
-    let z = (p1 - p2) / se;
-    let p_val = erfc_approx(z.abs() / std::f64::consts::SQRT_2);
-    Some((z, p_val))
+    let z = (c1 / n1 - c2 / n2) / se;
+    Some((z, erfc_approx(z.abs() / std::f64::consts::SQRT_2)))
 }
 
-/// Two-sample pooled Student's t-test for comparing column means.
-/// Returns `Some((t, two_sided_p))`.
+/// Two-sided t-test of two column means, given the pooled variance and its
+/// degrees of freedom. Returns `Some((t, two_sided_p))`.
 pub fn two_mean_ttest(
     m1: f64,
-    var1: f64,
     n1: f64,
     m2: f64,
-    var2: f64,
     n2: f64,
+    variance: f64,
+    df: f64,
+    overlap: f64,
 ) -> Option<(f64, f64)> {
-    if n1 <= 1.0 || n2 <= 1.0 || !m1.is_finite() || !m2.is_finite() {
+    if df <= 0.0 || !m1.is_finite() || !m2.is_finite() {
         return None;
     }
-    let df = n1 + n2 - 2.0;
-    if df <= 0.0 {
-        return None;
-    }
-    let s2_pool = ((n1 - 1.0) * var1 + (n2 - 1.0) * var2) / df;
-    let se = (s2_pool * (1.0 / n1 + 1.0 / n2)).sqrt();
+    let se = (variance * inv_base(n1, n2, overlap)).sqrt();
     if se <= 0.0 || !se.is_finite() {
         return None;
     }
     let t = (m1 - m2) / se;
-    let x = df / (df + t * t);
-    let p_val = betai(0.5 * df, 0.5, x);
-    Some((t, p_val))
+    Some((t, betai(0.5 * df, 0.5, df / (df + t * t))))
+}
+
+fn inv_base(n1: f64, n2: f64, overlap: f64) -> f64 {
+    1.0 / n1 + 1.0 / n2 - 2.0 * overlap / (n1 * n2)
+}
+
+/// P-values adjusted for all the comparisons made together.
+pub fn adjust_pvalues(p: &[f64], adjust: CompareAdjust) -> Vec<f64> {
+    let m = p.len() as f64;
+    match adjust {
+        CompareAdjust::None => p.to_vec(),
+        CompareAdjust::Bonferroni => p.iter().map(|x| (x * m).min(1.0)).collect(),
+        CompareAdjust::Bh => {
+            let mut order: Vec<usize> = (0..p.len()).collect();
+            order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+            let mut out = vec![0.0; p.len()];
+            let mut least = 1.0_f64;
+            for (k, &i) in order.iter().enumerate() {
+                least = least.min(p[i] * m / (m - k as f64));
+                out[i] = least;
+            }
+            out
+        }
+    }
 }
 
 /// Complementary error function `erfc(x)` for `x >= 0` (Press et al. / Numerical

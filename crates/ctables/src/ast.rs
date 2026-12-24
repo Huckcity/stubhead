@@ -411,17 +411,27 @@ pub enum CompareTestType {
 pub enum CompareAdjust {
     #[default]
     Bonferroni,
+    /// Benjamini-Hochberg false discovery rate.
+    Bh,
     None,
 }
 
 #[derive(Clone, Debug)]
 pub struct CompareTestSpec {
     pub kind: CompareTestType,
+    /// Smaller (or only) significance level: capital letters.
     pub alpha: f64,
+    /// Larger of two levels given as `ALPHA=.05,.10`: lower-case letters.
+    pub alpha_lower_case: Option<f64>,
     pub adjust: CompareAdjust,
     pub merge: bool,
     pub apa: bool,
     pub min_base: f64,
+    /// `MEANSVARIANCE=TESTEDCATS`: pool the variance over the two compared
+    /// categories only (the default pools it over all of them).
+    pub tested_cats_variance: bool,
+    pub include_mrsets: bool,
+    pub show_sig: bool,
 }
 
 impl Default for CompareTestSpec {
@@ -429,10 +439,14 @@ impl Default for CompareTestSpec {
         CompareTestSpec {
             kind: CompareTestType::Prop,
             alpha: 0.05,
+            alpha_lower_case: None,
             adjust: CompareAdjust::Bonferroni,
             merge: false,
             apa: false,
             min_base: 0.0,
+            tested_cats_variance: false,
+            include_mrsets: true,
+            show_sig: false,
         }
     }
 }

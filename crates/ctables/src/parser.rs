@@ -1328,77 +1328,120 @@ fn parse_hide_small_counts(tokens: &[Token]) -> Result<f64> {
 fn parse_compare_test(tokens: &[Token]) -> Result<CompareTestSpec> {
     let mut cur = Cursor::new(tokens);
     let mut spec = CompareTestSpec::default();
+    let invalid =
+        |kw: &str, got: &str| Error::semantic(format!("CTABLES /COMPARETEST {kw}={got} invalid"));
     while !cur.at_end() {
         let Some(kw) = cur.next_word().map(str::to_ascii_uppercase) else {
             cur.next();
             continue;
         };
+        cur.eat_punct('=');
         match kw.as_str() {
-            "TYPE" => {
-                cur.eat_punct('=');
-                if let Some(w) = cur.next_word() {
-                    spec.kind = match w.to_ascii_uppercase().as_str() {
-                        "PROP" | "PROPORTION" | "PROPORTIONS" => CompareTestType::Prop,
-                        "MEAN" | "MEANS" => CompareTestType::Mean,
-                        other => {
-                            return Err(Error::semantic(format!(
-                                "CTABLES /COMPARETEST TYPE={other} invalid"
-                            )));
-                        }
-                    };
-                }
-            }
             "ALPHA" => {
-                cur.eat_punct('=');
-                if let Some(a) = cur.next_signed_number() {
+                let mut levels = Vec::new();
+                while let Some(a) = cur.next_signed_number() {
                     if a <= 0.0 || a >= 1.0 {
                         return Err(Error::semantic(format!(
                             "CTABLES /COMPARETEST ALPHA={a} must be in (0, 1)"
                         )));
                     }
-                    spec.alpha = a;
+                    levels.push(a);
+                    cur.eat_punct(',');
                 }
-            }
-            "ADJUST" => {
-                cur.eat_punct('=');
-                if let Some(w) = cur.next_word() {
-                    spec.adjust = match w.to_ascii_uppercase().as_str() {
-                        "BONFERRONI" => CompareAdjust::Bonferroni,
-                        "NONE" => CompareAdjust::None,
-                        _ => CompareAdjust::Bonferroni,
-                    };
-                }
-            }
-            "MERGE" => {
-                cur.eat_punct('=');
-                if let Some(w) = cur.next_word() {
-                    spec.merge = w.eq_ignore_ascii_case("YES");
-                }
-            }
-            "APA" => {
-                cur.eat_punct('=');
-                if let Some(w) = cur.next_word() {
-                    let yes = w.eq_ignore_ascii_case("YES");
-                    spec.apa = yes;
-                    if yes {
-                        spec.merge = true;
+                levels.sort_by(f64::total_cmp);
+                match levels[..] {
+                    [a] => spec.alpha = a,
+                    [a, b] => {
+                        spec.alpha = a;
+                        spec.alpha_lower_case = (b > a).then_some(b);
+                    }
+                    _ => {
+                        return Err(Error::semantic(
+                            "CTABLES /COMPARETEST ALPHA takes one or two significance levels",
+                        ));
                     }
                 }
             }
-            "MINBASE" => {
-                cur.eat_punct('=');
-                if let Some(mb) = cur.next_signed_number()
-                    && mb >= 0.0
-                {
-                    spec.min_base = mb;
+            "MINBASE" => match cur.next_signed_number() {
+                Some(mb) if mb >= 0.0 => spec.min_base = mb,
+                _ => {
+                    return Err(Error::semantic(
+                        "CTABLES /COMPARETEST MINBASE must be a number of 0 or more",
+                    ));
+                }
+            },
+            "TYPE" | "ADJUST" | "MERGE" | "APA" | "STYLE" | "SHOWSIG" | "INCLUDEMRSETS"
+            | "MEANSVARIANCE" | "CATEGORIES" => {
+                let val = cur
+                    .next_word()
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_default();
+                let yes_no = || match val.as_str() {
+                    "YES" => Ok(true),
+                    "NO" => Ok(false),
+                    _ => Err(invalid(&kw, &val)),
+                };
+                match kw.as_str() {
+                    "TYPE" => {
+                        spec.kind = match val.as_str() {
+                            "PROP" | "PROPORTION" | "PROPORTIONS" => CompareTestType::Prop,
+                            "MEAN" | "MEANS" => CompareTestType::Mean,
+                            _ => return Err(invalid(&kw, &val)),
+                        };
+                    }
+                    "ADJUST" => {
+                        spec.adjust = match val.as_str() {
+                            "BONFERRONI" => CompareAdjust::Bonferroni,
+                            "BH" => CompareAdjust::Bh,
+                            "NONE" => CompareAdjust::None,
+                            _ => return Err(invalid(&kw, &val)),
+                        };
+                    }
+                    "MERGE" => spec.merge = yes_no()?,
+                    "APA" => {
+                        spec.apa = yes_no()?;
+                        spec.merge |= spec.apa;
+                    }
+                    // Both styles print letter keys; the table's footnote explains them.
+                    "STYLE" => {
+                        if !matches!(val.as_str(), "APA" | "SIMPLE") {
+                            return Err(invalid(&kw, &val));
+                        }
+                    }
+                    "SHOWSIG" => spec.show_sig = yes_no()?,
+                    "INCLUDEMRSETS" => spec.include_mrsets = yes_no()?,
+                    "MEANSVARIANCE" => {
+                        spec.tested_cats_variance = match val.as_str() {
+                            "ALLCATS" => false,
+                            "TESTEDCATS" => true,
+                            _ => return Err(invalid(&kw, &val)),
+                        };
+                    }
+                    _ => match val.as_str() {
+                        "ALLVISIBLE" => {}
+                        "SUBTOTALS" => {
+                            return Err(Error::semantic(
+                                "CTABLES /COMPARETEST CATEGORIES=SUBTOTALS is not supported yet",
+                            ));
+                        }
+                        _ => return Err(invalid(&kw, &val)),
+                    },
                 }
             }
-            _ => {
-                if cur.eat_punct('=') {
-                    cur.next();
-                }
+            // Deprecated in SPSS; documented as having no effect.
+            "ORIGIN" => {
+                cur.next_word();
+            }
+            other => {
+                return Err(Error::semantic(format!(
+                    "CTABLES /COMPARETEST: unknown keyword {other}"
+                )));
             }
         }
+    }
+    // SPSS: significance values only appear in a separate table, so SHOWSIG wins.
+    if spec.show_sig {
+        spec.merge = false;
     }
     Ok(spec)
 }

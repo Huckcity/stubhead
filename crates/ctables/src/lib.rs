@@ -290,6 +290,88 @@ mod tests {
         assert!(!comp.footnotes.is_empty());
     }
 
+    /// 3 columns of 100 cases; `yes` is how many answer 1 in each.
+    fn prop_dataset(yes: [usize; 3]) -> Dataset {
+        let mut ds = Dataset::default();
+        ds.dict.vars.push(make_num_var("buy", Measure::Nominal));
+        ds.dict.vars.push(make_num_var("seg", Measure::Nominal));
+        let (mut buy, mut seg) = (vec![], vec![]);
+        for (s, y) in yes.into_iter().enumerate() {
+            for i in 0..100 {
+                buy.push(if i < y { 1.0 } else { 2.0 });
+                seg.push(s as f64 + 1.0);
+            }
+        }
+        for v in [buy, seg] {
+            ds.columns.push(Column {
+                values: ColumnValues::Num(v),
+            });
+        }
+        ds.dict.n_cases = 300;
+        ds
+    }
+
+    fn compare_row(yes: [usize; 3], opts: &str) -> Vec<String> {
+        let tables = run_ctables(
+            prop_dataset(yes),
+            &format!("/TABLE buy [COLPCT.COUNT] BY seg /COMPARETEST TYPE=PROP {opts}"),
+        );
+        tables[1].rows[0][2..]
+            .iter()
+            .map(|c| match c {
+                Cell::Text(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn comparetest_leaves_out_zero_and_one_proportions() {
+        // IBM SPSS Statistics Algorithms, CTABLES: such a proportion is discarded and marked ".".
+        assert_eq!(compare_row([10, 0, 4], "ADJUST=NONE"), ["", ".", ""]);
+        assert_eq!(compare_row([10, 100, 4], "ADJUST=NONE"), ["", ".", ""]);
+        // One comparison is left, so Bonferroni has nothing to correct: p = .0476 stays significant.
+        assert_eq!(
+            compare_row([20, 0, 10], "ADJUST=BONFERRONI SHOWSIG=YES"),
+            ["C (.048)", ".", ""]
+        );
+    }
+
+    #[test]
+    fn comparetest_adjustments_and_two_levels() {
+        // unadjusted p: 1-2 .1025, 1-3 .0111, 2-3 .3521
+        let yes = [30, 20, 15];
+        let row = |opts: &str| compare_row(yes, opts)[0].clone();
+        assert_eq!(
+            row("ADJUST=NONE ALPHA=0.15 SHOWSIG=YES"),
+            "B (.102) C (.011)"
+        );
+        assert_eq!(row("ADJUST=BONFERRONI ALPHA=0.05 SHOWSIG=YES"), "C (.033)");
+        assert_eq!(row("ADJUST=BH ALPHA=0.16 SHOWSIG=YES"), "B (.154) C (.033)");
+        assert_eq!(row("ADJUST=NONE ALPHA=0.05 0.15"), "b C");
+    }
+
+    #[test]
+    fn comparetest_refuses_what_it_does_not_do() {
+        for bad in [
+            "ADJUST=HOLM",
+            "SHOWSIG=MAYBE",
+            "CATEGORIES=SUBTOTALS",
+            "MEANSVARIANCE=SOME",
+            "BOGUS=1",
+            "ALPHA=0.01 0.05 0.1",
+        ] {
+            let mut session = Session::new(prop_dataset([10, 20, 30]));
+            let body = format!("/TABLE buy [COLPCT.COUNT] BY seg /COMPARETEST TYPE=PROP {bad}");
+            let cmd = Command {
+                name: "CTABLES".to_string(),
+                tokens: lex_simple(&body),
+                line: 1,
+            };
+            assert!(run(&mut session, &cmd).is_err(), "{bad} was accepted");
+        }
+    }
+
     #[test]
     fn missing_include_vs_exclude_and_hidesmallcounts() {
         let mut ds = Dataset::default();

@@ -22,7 +22,12 @@ case "$1" in
       echo "stubhead: HOST is not available when a dataset is supplied with --data" >&2
       exit 1
     fi
+    if grep -q '^BOMB' "$2"; then
+      echo "memory allocation of 1572864000 bytes failed" >&2
+      exit 134
+    fi
     printf 'Table: echo\\n'
+    printf 'limit %s\\n' "$(ulimit -v)"
     cat "$2"
     ;;
 esac
@@ -117,4 +122,18 @@ test("the engine's refusal is worded for the browser", async () => {
   expect(exp.status).toBe(422);
   const err = (await exp.json()) as { error: string };
   expect(err.error).toContain("HOST is not available in the hosted workbench");
+});
+
+test.skipIf(process.platform !== "linux")("the engine runs under a memory limit and says so when it hits it", async () => {
+  const datasetId = await demoId();
+  const run = async (syntax: string) => {
+    const res = await fetch(`${base}/api/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ datasetId, syntax, format: "csv" }),
+    });
+    return (await res.json()) as { csv: string; exitCode: number; stderr: string };
+  };
+  expect((await run("LIST.")).csv).toContain("limit 786432");
+  expect((await run("BOMB.")).stderr).toContain("needs more memory than the hosted workbench allows");
 });

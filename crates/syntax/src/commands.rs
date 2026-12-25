@@ -1175,7 +1175,7 @@ impl<'a> Runtime<'a> {
             "EXAMINE" => crate::examine_ext::run(self, cmd),
             "MRSETS" => crate::mrsets::run(self, cmd),
             "MCONVERT" => crate::matrix::mconvert(self, cmd),
-            "MATCH" => self.match_files(cmd),
+            "MATCH" | "UPDATE" => self.combine_files(cmd),
             "ADD" => self.add_cmd(cmd),
             "NPAR" => {
                 self.flush()?;
@@ -1195,11 +1195,7 @@ impl<'a> Runtime<'a> {
             }
             "APPLY" => self.apply_dictionary(cmd),
             "SYSFILE" => self.sysfile_info(cmd),
-            "UPDATE" => Ok(()),
-            "NEW" => {
-                self.new_file();
-                Ok(())
-            }
+            "NEW" => self.new_file(),
             "EXECUTE" => self.flush(),
             "SET" => self.set(cmd),
             "PRESERVE" => {

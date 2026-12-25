@@ -17,6 +17,7 @@ use stubhead_core::{
 };
 
 pub mod aggregate;
+pub mod combine;
 pub mod commands;
 pub mod crosstabs_ext;
 pub mod examine_ext;

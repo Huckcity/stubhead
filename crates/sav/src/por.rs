@@ -56,7 +56,7 @@ pub(crate) fn read_por(data: &[u8]) -> Result<Dataset> {
             ));
         };
         match tag {
-            b'1' | b'2' | b'3' => {
+            b'1'..=b'3' => {
                 r.pos += 1;
                 let _ = r.read_string()?;
             }

@@ -222,7 +222,7 @@ impl<'a> Runtime<'a> {
                 dict.vars.push(var);
                 reader_pairs.push((name.clone(), *input));
             }
-            self.install_dataset(dict, columns);
+            self.install_dataset(dict, columns)?;
             self.last_reader = Some(Reader::Delimited(delim_cfg));
             self.set_source(file_ref);
             if show_table {
@@ -274,7 +274,7 @@ impl<'a> Runtime<'a> {
                 columns.push(column_for(&var));
                 dict.vars.push(var);
             }
-            self.install_dataset(dict, columns);
+            self.install_dataset(dict, columns)?;
             self.last_reader = Some(Reader::Fixed(fixed.clone()));
             self.set_source(file_ref);
             if !notable {
@@ -504,7 +504,12 @@ impl<'a> Runtime<'a> {
         Ok(fields)
     }
 
-    fn install_dataset(&mut self, dict: Dictionary, columns: Vec<stubhead_core::Column>) {
+    fn install_dataset(
+        &mut self,
+        dict: Dictionary,
+        columns: Vec<stubhead_core::Column>,
+    ) -> Result<()> {
+        self.leave_named_dataset()?;
         let name = self.session.datasets[self.session.active].0.clone();
         self.session.datasets[self.session.active] = (
             name,
@@ -520,6 +525,7 @@ impl<'a> Runtime<'a> {
         self.temporary = None;
         self.ready_blocks.clear();
         self.ready_cursor = 0;
+        Ok(())
     }
 
     fn set_source(&mut self, file_ref: Option<String>) {
@@ -563,6 +569,7 @@ impl<'a> Runtime<'a> {
                     None => return Err(Error::semantic("GET FILE requires a file".to_string())),
                 },
             };
+            let path = self.handle_path(&path);
             let dataset = if let Some(saved) = self.saved.get(&path) {
                 saved.clone()
             } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
@@ -570,6 +577,7 @@ impl<'a> Runtime<'a> {
             } else {
                 crate::fsio::read_sav(self.session, &path)?
             };
+            self.leave_named_dataset()?;
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, dataset);
             self.source = Source::Loaded;
@@ -754,6 +762,7 @@ impl<'a> Runtime<'a> {
             };
             let bytes = crate::fsio::read_bytes(self.session, &opts.path)?;
             let (ds, warnings) = crate::spreadsheet::read_ods(&opts, &bytes)?;
+            self.leave_named_dataset()?;
             let name = self.session.datasets[self.session.active].0.clone();
             self.session.datasets[self.session.active] = (name, ds);
             self.source = Source::Loaded;
@@ -792,7 +801,7 @@ impl<'a> Runtime<'a> {
                 span: false,
                 nvars: vars.len(),
             };
-            self.install_dataset(dict, columns);
+            self.install_dataset(dict, columns)?;
             self.last_reader = Some(Reader::Delimited(delim_cfg));
             self.set_source(file_ref);
         }
@@ -2159,7 +2168,15 @@ impl<'a> Runtime<'a> {
             };
             return self.set_value_labels(&sub, false);
         }
-        Ok(())
+        if cmd
+            .tokens
+            .first()
+            .and_then(|t| t.word())
+            .is_some_and(|w| crate::commands::keyword_matches(w, "DOCUMENT"))
+        {
+            return Ok(());
+        }
+        self.combine_files(cmd)
     }
 
     /// VALUE LABELS: each listed variable's labels are replaced by the new set.
@@ -2736,287 +2753,16 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    pub fn dataset_cmd(&mut self, cmd: &Command) -> Result<()> {
-        let mut cur = Cur::new(&cmd.tokens);
-        match cur.word().map(|w| w.to_ascii_uppercase()).as_deref() {
-            Some("NAME") => {
-                if let Some(w) = cur.word() {
-                    self.session.datasets[self.session.active].0 = w.to_ascii_uppercase();
-                }
-                Ok(())
-            }
-            Some("ACTIVATE") => {
-                if let Some(w) = cur.word() {
-                    let name = w.to_string();
-                    // Activating copies the dataset into the active slot.
-                    if let Some(pos) = self
-                        .session
-                        .datasets
-                        .iter()
-                        .position(|(n, _)| n.eq_ignore_ascii_case(&name))
-                    {
-                        let data = self.session.datasets[pos].1.clone();
-                        self.session.datasets[self.session.active].1 = data;
-                        self.materialized = true;
-                        self.instrs.clear();
-                        self.source = Source::Loaded;
-                        self.has_data_source = true;
-                    }
-                }
-                Ok(())
-            }
-            Some("COPY") => {
-                self.flush()?;
-                if let Some(w) = cur.word() {
-                    let name = w.to_ascii_uppercase();
-                    let data = self.data().clone();
-                    self.session.datasets.push((name, data));
-                }
-                Ok(())
-            }
-            Some("DECLARE") => Ok(()),
-            Some("CLOSE") => Ok(()),
-            _ => Ok(()),
-        }
-    }
-
-    pub fn match_files(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut files: Vec<Dataset> = Vec::new();
-        let mut by_vars: Vec<String> = Vec::new();
-        let mut keep_names: Vec<String> = Vec::new();
-        let mut keep_all = false;
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("FILES") {
-                continue;
-            }
-            if cur.match_id("FILE") || cur.match_id("TABLE") {
-                cur.match_assign();
-                if cur.match_punct('*') {
-                    files.push(self.data().clone());
-                } else if let Some(s) = cur.string() {
-                    let ds = if let Some(saved) = self.saved.get(s) {
-                        saved.clone()
-                    } else if let Some(saved) = self.saved.get(&norm_path(s)) {
-                        saved.clone()
-                    } else {
-                        crate::fsio::read_sav(self.session, s)?
-                    };
-                    files.push(ds);
-                } else if let Some(w) = cur.word() {
-                    let ds = if let Some(saved) = self.saved.get(w) {
-                        saved.clone()
-                    } else {
-                        crate::fsio::read_sav(self.session, w)?
-                    };
-                    files.push(ds);
-                }
-            } else if cur.match_id("BY") {
-                while !cur.at_end() && !cur.peek_punct('/') {
-                    if cur.match_punct(',') {
-                        continue;
-                    }
-                    if let Some(w) = cur.word() {
-                        by_vars.push(w.to_string());
-                    } else {
-                        cur.next();
-                    }
-                }
-            } else if cur.match_id("KEEP") {
-                cur.match_assign();
-                while !cur.at_end() && !cur.peek_punct('/') {
-                    if cur.match_id("ALL") {
-                        keep_all = true;
-                        continue;
-                    }
-                    if let Some(w) = cur.peek_word() {
-                        let word = w.to_string();
-                        cur.next();
-                        if cur.match_id("TO") {
-                            if let Some(end) = cur.word() {
-                                keep_names.push(format!("\u{1}{word}\u{1}{end}"));
-                            }
-                        } else {
-                            keep_names.push(word);
-                        }
-                        continue;
-                    }
-                    cur.next();
-                }
-            } else {
-                cur.next();
-            }
-        }
-
-        if files.len() > 1 {
-            // Merge multiple datasets (outer join on `by_vars` if specified, else by row index).
-            let mut merged_dict = Dictionary::default();
-            for ds in &files {
-                for v in &ds.dict.vars {
-                    if let Some(existing_idx) = merged_dict.by_name(&v.name) {
-                        // Widen string variables to the maximum width across input files.
-                        if let (VarType::String(w1), VarType::String(w2)) =
-                            (&merged_dict.vars[existing_idx].var_type, &v.var_type)
-                        {
-                            let w = (*w1).max(*w2);
-                            merged_dict.vars[existing_idx].var_type = VarType::String(w);
-                            merged_dict.vars[existing_idx].print_format =
-                                Format::a(w.min(255) as u8);
-                            merged_dict.vars[existing_idx].write_format =
-                                Format::a(w.min(255) as u8);
-                        }
-                    } else {
-                        merged_dict.vars.push(v.clone());
-                    }
-                }
-            }
-            let mut merged_cols: Vec<stubhead_core::Column> =
-                merged_dict.vars.iter().map(column_for).collect();
-            let n_out_vars = merged_dict.vars.len();
-
-            if by_vars.is_empty() {
-                let max_n = files.iter().map(|d| d.n_cases()).max().unwrap_or(0);
-                merged_dict.n_cases = max_n;
-                for c in 0..max_n {
-                    for vi in 0..n_out_vars {
-                        let vname = &merged_dict.vars[vi].name;
-                        let mut val_opt: Option<Value> = None;
-                        for ds in &files {
-                            if let Some(src_i) = ds.dict.by_name(vname)
-                                && c < ds.n_cases()
-                                && let Some(v) = ds.value(src_i, c)
-                            {
-                                val_opt = Some(v);
-                                break;
-                            }
-                        }
-                        push_merged_val(&mut merged_cols[vi], val_opt);
-                    }
-                }
-            } else {
-                // Collect unique sorted keys across all files.
-                let key_of = |ds: &Dataset, c: usize| -> Vec<String> {
-                    by_vars
-                        .iter()
-                        .map(|kn| {
-                            ds.dict
-                                .by_name(kn)
-                                .map(|idx| match ds.value(idx, c) {
-                                    Some(Value::Str(s)) => s.trim_end().to_string(),
-                                    Some(Value::Num(x)) if !x.is_nan() => format!("{x}"),
-                                    _ => String::new(),
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                };
-                let mut all_keys: Vec<Vec<String>> = Vec::new();
-                for ds in &files {
-                    for c in 0..ds.n_cases() {
-                        let k = key_of(ds, c);
-                        if !all_keys.contains(&k) {
-                            all_keys.push(k);
-                        }
-                    }
-                }
-                all_keys.sort();
-
-                // Map each file's cases by key.
-                let file_maps: Vec<HashMap<Vec<String>, Vec<usize>>> = files
-                    .iter()
-                    .map(|ds| {
-                        let mut m: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
-                        for c in 0..ds.n_cases() {
-                            m.entry(key_of(ds, c)).or_default().push(c);
-                        }
-                        m
-                    })
-                    .collect();
-
-                let mut total_rows = 0usize;
-                for key in &all_keys {
-                    let row_count = file_maps
-                        .iter()
-                        .filter_map(|m| m.get(key).map(|v| v.len()))
-                        .max()
-                        .unwrap_or(1);
-                    for r in 0..row_count {
-                        for vi in 0..n_out_vars {
-                            let vname = &merged_dict.vars[vi].name;
-                            let mut val_opt: Option<Value> = None;
-                            for (fi, ds) in files.iter().enumerate() {
-                                if let Some(src_i) = ds.dict.by_name(vname)
-                                    && let Some(cases) = file_maps[fi].get(key)
-                                    && let Some(&src_c) = cases.get(r).or_else(|| cases.last())
-                                    && let Some(v) = ds.value(src_i, src_c)
-                                {
-                                    val_opt = Some(v);
-                                    break;
-                                }
-                            }
-                            push_merged_val(&mut merged_cols[vi], val_opt);
-                        }
-                        total_rows += 1;
-                    }
-                }
-                merged_dict.n_cases = total_rows;
-            }
-
-            let merged_ds = Dataset {
-                dict: merged_dict,
-                columns: merged_cols,
-                deleted: Vec::new(),
-            };
-            let ds_name = self.session.datasets[self.session.active].0.clone();
-            self.session.datasets[self.session.active] = (ds_name, merged_ds);
-            self.materialized = true;
-            self.source = Source::Loaded;
-            self.has_data_source = true;
-        }
-
-        if !keep_names.is_empty() || keep_all {
-            let mut keep: Vec<usize> = Vec::new();
-            for item in &keep_names {
-                if let Some(rest) = item.strip_prefix('\u{1}') {
-                    let parts: Vec<&str> = rest.split('\u{1}').collect();
-                    if parts.len() == 2
-                        && let (Some(a), Some(b)) = (
-                            self.data().dict.by_name(parts[0]),
-                            self.data().dict.by_name(parts[1]),
-                        )
-                    {
-                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                        for idx in lo..=hi {
-                            keep.push(idx);
-                        }
-                    }
-                } else if let Some(idx) = self.data().dict.by_name(item) {
-                    keep.push(idx);
-                }
-            }
-            if keep_all {
-                for idx in 0..self.data().dict.vars.len() {
-                    if !keep.contains(&idx) {
-                        keep.push(idx);
-                    }
-                }
-            }
-            if !keep.is_empty() {
-                reorder_variables(self.data_mut(), &keep);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn new_file(&mut self) {
+    pub fn new_file(&mut self) -> Result<()> {
+        self.leave_named_dataset()?;
         let name = self.session.datasets[self.session.active].0.clone();
         self.session.datasets[self.session.active] = (name, Dataset::default());
         self.materialized = true;
         self.source = Source::None;
         self.has_data_source = false;
         self.instrs.clear();
+        self.temporary = None;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -3148,7 +2894,7 @@ impl<'a> Runtime<'a> {
     pub fn input_program(&mut self, commands: &[Command], i: &mut usize) -> Result<()> {
         // A new input program starts a fresh active file with a single
         // builder case that each END CASE writes out.
-        self.new_file();
+        self.new_file()?;
         self.data_mut().dict.n_cases = 1;
         self.prog_scratch.clear();
         let end = {
@@ -6724,7 +6470,7 @@ pub(crate) fn norm_path(path: &str) -> String {
 
 /// `/RENAME` on `SAVE`: `(old=new)(a b=c d)` groups, or a single `old=new`.
 /// New-name lists accept `TO` (`v1 TO v3`). Old names are looked up in `data`.
-fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, String)>> {
+pub(crate) fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, String)>> {
     let mut pairs = Vec::new();
     loop {
         let paren = cur.match_punct('(');
@@ -6777,7 +6523,7 @@ fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, Strin
 
 /// Rename variables in `data` (and in its multiple response sets). Fails if two
 /// variables would end up with the same name.
-fn rename_variables(data: &mut Dataset, pairs: &[(usize, String)]) -> Result<()> {
+pub(crate) fn rename_variables(data: &mut Dataset, pairs: &[(usize, String)]) -> Result<()> {
     let mut renamed: Vec<(String, String)> = Vec::new();
     for (idx, name) in pairs {
         if let Some(var) = data.dict.vars.get_mut(*idx) {
@@ -6808,7 +6554,7 @@ fn rename_variables(data: &mut Dataset, pairs: &[(usize, String)]) -> Result<()>
 }
 
 /// Keep only the listed variables, in the listed order (`SAVE /KEEP`).
-fn keep_variables(data: &mut Dataset, order: &[usize]) {
+pub(crate) fn keep_variables(data: &mut Dataset, order: &[usize]) {
     ensure_columns(data);
     let order: Vec<usize> = order
         .iter()
@@ -6828,7 +6574,7 @@ fn keep_variables(data: &mut Dataset, order: &[usize]) {
 
 /// Drop removed variables from multiple response sets; a set left with fewer
 /// than two members is no longer a set and is dropped.
-fn prune_mrsets(data: &mut Dataset) {
+pub(crate) fn prune_mrsets(data: &mut Dataset) {
     let present: Vec<String> = data
         .dict
         .vars
@@ -6977,20 +6723,20 @@ fn compare_cases(data: &Dataset, idx: usize, a: usize, b: usize) -> std::cmp::Or
             let y = v.get(b).copied().unwrap_or(f64::NAN);
             match (x.is_nan(), y.is_nan()) {
                 (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
                 _ => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
             }
         }
         ColumnValues::Str(v) => {
             let x = v.get(a).cloned().flatten().unwrap_or_default();
             let y = v.get(b).cloned().flatten().unwrap_or_default();
-            x.cmp(&y)
+            x.trim_end_matches(' ').cmp(y.trim_end_matches(' '))
         }
     }
 }
 
-fn reorder_cases(data: &mut Dataset, order: &[usize]) {
+pub(crate) fn reorder_cases(data: &mut Dataset, order: &[usize]) {
     for col in &mut data.columns {
         match &mut col.values {
             ColumnValues::Num(v) => {
@@ -7006,21 +6752,6 @@ fn reorder_cases(data: &mut Dataset, order: &[usize]) {
                 *v = new;
             }
         }
-    }
-}
-
-fn reorder_variables(data: &mut Dataset, order: &[usize]) {
-    let mut vars = Vec::new();
-    let mut cols = Vec::new();
-    for &idx in order {
-        if idx < data.dict.vars.len() {
-            vars.push(data.dict.vars[idx].clone());
-            cols.push(data.columns[idx].clone());
-        }
-    }
-    if vars.len() == data.dict.vars.len() {
-        data.dict.vars = vars;
-        data.columns = cols;
     }
 }
 
@@ -7088,14 +6819,5 @@ fn custom_currency_index(word: &str) -> Option<usize> {
         "CCD" => Some(3),
         "CCE" => Some(4),
         _ => None,
-    }
-}
-
-fn push_merged_val(col: &mut stubhead_core::Column, val: Option<Value>) {
-    match (&mut col.values, val) {
-        (ColumnValues::Num(v), Some(Value::Num(x))) => v.push(x),
-        (ColumnValues::Num(v), _) => v.push(f64::NAN),
-        (ColumnValues::Str(v), Some(Value::Str(s))) => v.push(Some(s)),
-        (ColumnValues::Str(v), _) => v.push(None),
     }
 }

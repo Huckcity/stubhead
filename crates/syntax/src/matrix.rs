@@ -734,6 +734,7 @@ pub fn matrix_data(rt: &mut Runtime, cmd: &Command) -> Result<()> {
             );
         }
     }
+    rt.leave_named_dataset()?;
     crate::impls::install_matrix_dataset(rt, data);
     Ok(())
 }

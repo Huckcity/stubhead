@@ -59,8 +59,10 @@ pub fn table_to_csv(table: &Table) -> String {
     out.push_str("Table: ");
     out.push_str(&table.title);
     out.push('\n');
-    out.push_str(&table.column_titles.join(","));
-    out.push('\n');
+    if !table.column_titles.is_empty() {
+        out.push_str(&table.column_titles.join(","));
+        out.push('\n');
+    }
     for row in &table.rows {
         let line: Vec<String> = row.iter().map(cell_text).map(csv_escape).collect();
         out.push_str(&line.join(","));

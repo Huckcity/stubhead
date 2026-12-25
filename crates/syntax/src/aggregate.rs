@@ -135,12 +135,12 @@ enum Out {
 
 /// One cell read from the source: a number (NaN = system-missing) or a string.
 #[derive(Clone)]
-enum Cell {
+pub(crate) enum Cell {
     Num(f64),
     Str(String),
 }
 
-fn cell(data: &Dataset, idx: usize, case: usize) -> Cell {
+pub(crate) fn cell(data: &Dataset, idx: usize, case: usize) -> Cell {
     match &data.columns[idx].values {
         ColumnValues::Num(v) => Cell::Num(v.get(case).copied().unwrap_or(f64::NAN)),
         ColumnValues::Str(v) => Cell::Str(v.get(case).cloned().flatten().unwrap_or_default()),
@@ -160,7 +160,7 @@ fn same_key(a: &Cell, b: &Cell) -> bool {
     }
 }
 
-fn key_cmp(a: &Cell, b: &Cell) -> std::cmp::Ordering {
+pub(crate) fn key_cmp(a: &Cell, b: &Cell) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
         // System-missing sorts first, as PSPP's SYSMIS (-DBL_MAX) does.
@@ -341,7 +341,7 @@ impl Runtime<'_> {
                 if self.handles.contains_key(&w.to_ascii_uppercase()) {
                     out = Out::File(self.handle_path(w));
                 } else {
-                    out = Out::Dataset(w.to_ascii_uppercase());
+                    out = Out::Dataset(w.to_string());
                 }
             } else {
                 return Err(Error::semantic(

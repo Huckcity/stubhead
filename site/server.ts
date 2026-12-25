@@ -882,11 +882,17 @@ async function readStreamCapped(stream: ReadableStream<Uint8Array>, maxBytes: nu
   return new TextDecoder().decode(output);
 }
 
+// A script can grow its data without opening a file (`ADD FILES /FILE=* /FILE=*` doubles
+// it each time), so each engine process gets an address-space limit below the machine's
+// 1 GB: a runaway script fails by itself, and the server keeps its memory.
+const CHILD_MEMORY_KB = 768 * 1024;
+
 async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
   if (activeCliProcesses >= MAX_CONCURRENT_CHILDREN) throw new Error("CLI_CONCURRENCY_LIMIT");
   activeCliProcesses += 1;
   try {
-    const child = Bun.spawn([STUBHEAD, ...args], {
+    const limited = `ulimit -v ${CHILD_MEMORY_KB} 2>/dev/null; exec "$0" "$@"`;
+    const child = Bun.spawn(["/bin/sh", "-c", limited, STUBHEAD, ...args], {
       cwd,
       env: { PATH: process.env.PATH || "" },
       stdin: "ignore",
@@ -923,6 +929,9 @@ async function runStubhead(args: string[], cwd: string, timeoutMs = 30_000) {
 // The CLI words its refusals for its own command line ("when a dataset is supplied
 // with --data"); in the browser the dataset is attached for the user.
 function hostedMessage(stderr: string): string {
+  if (/^memory allocation of \d+ bytes failed/m.test(stderr)) {
+    return "This script needs more memory than the hosted workbench allows. The desktop app and the CLI have no such limit.";
+  }
   return stderr.replaceAll("when a dataset is supplied with --data", "in the hosted workbench");
 }
 

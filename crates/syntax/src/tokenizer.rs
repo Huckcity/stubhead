@@ -349,6 +349,26 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '@' | '#' | '$' | '_' | '.' | '!' | '\u{a3}' | '\u{20ac}')
 }
 
+/// If `line` ends a data block, the rest of the line: `END DATA. LIST.` gives
+/// `LIST.`, which used to be thrown away.
+fn after_end_data(line: &str) -> Option<&str> {
+    let word = |s: &str, w: &str| s.get(..w.len()).is_some_and(|p| p.eq_ignore_ascii_case(w));
+    let line = line.trim_start();
+    if !word(line, "END") {
+        return None;
+    }
+    let after = line[3..].trim_start();
+    if after.len() == line.len() - 3 || !word(after, "DATA") {
+        return None;
+    }
+    let rest = &after[4..];
+    if rest.starts_with(|c: char| c != '.' && !c.is_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    Some(rest.strip_prefix('.').unwrap_or(rest).trim())
+}
+
 /// Replace `BEGIN DATA ... END DATA.` blocks with placeholders and return the
 /// raw lines of each block.
 fn extract_data_blocks(source: &str) -> (String, Vec<DataBlock>, bool, Vec<String>) {
@@ -383,19 +403,24 @@ fn extract_data_blocks(source: &str) -> (String, Vec<DataBlock>, bool, Vec<Strin
             out.push('\n');
             let start_line = (idx as u32) + 2;
             let mut block = Vec::new();
-            let mut found_end = false;
+            // What follows `END DATA.` on its line, if the block has an end.
+            let mut rest: Option<String> = None;
             for (_, data_line) in it.by_ref() {
-                if data_line
-                    .trim_start()
-                    .to_ascii_uppercase()
-                    .starts_with("END DATA")
-                {
-                    found_end = true;
+                rest = after_end_data(&data_line).map(str::to_string);
+                if rest.is_some() {
                     break;
                 }
                 block.push(data_line);
             }
-            let skipped_lines = block.len() as u32 + u32::from(found_end);
+            let mut skipped_lines = block.len() as u32;
+            match rest.as_deref() {
+                Some("") => skipped_lines += 1,
+                Some(rest) => {
+                    out.push_str(rest);
+                    out.push('\n');
+                }
+                None => {}
+            }
             blocks.push(DataBlock {
                 lines: block,
                 start_line,

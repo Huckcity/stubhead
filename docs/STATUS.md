@@ -1,12 +1,21 @@
 # Status
 
-**Milestone:** `v0.5.2` (24 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.5.3` (26 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
 `Huckcity/stubhead` with macOS Developer ID & Windows Azure Trusted Signing configured on
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
+
+## v0.5.3 (26 Dec 2026)
+
+* **File commands do what they say or stop** (`crates/syntax/src/files.rs`). `GET FILE` and `IMPORT` ignored `/KEEP`, `/DROP` and `/RENAME`; `EXPORT` did too. `GET DATA /TYPE=XLSX` (and ODBC), `GET TRANSLATE` and `GET STATA` did nothing, so the job went on with the data already open; `SAVE TRANSLATE /TYPE=CSV` wrote an SPSS file under the .csv name. Those four are errors now. A misspelt subcommand is an error in all of them.
+* **`GET DATA /TYPE=TXT`** follows PSPP's `get-data.c`: `/DELIMITERS="\t"` means a tab (it split on backslashes and the letter t), a space delimiter takes runs of spaces, doubled quotes inside a quoted field are one quote, and `/ARRANGEMENT=FIXED`, `/FIXCASE` and `/DELCASE=VARIABLES` work. `AUTO` formats are refused. `DATA LIST FIXED` honours `SKIP` and `RECORDS`.
+* **RANK** (`crates/syntax/src/rank.rs`, after PSPP's `rank.c`; every scorable `rank.at` case passes): `/FRACTION`, `SPLIT FILE` and `FILTER` were ignored, `RANK a b (D)` ranked only `b` downwards, and weights below 1 gave the wrong ranks. New variables carry PSPP's labels, formats and levels.
+* **MATCH FILES, ADD FILES, UPDATE and DATASET** (`crates/syntax/src/combine.rs`, hosted since 25 Dec): `ADD FILES` and `UPDATE` did nothing, `/TABLE` added unmatched lookup rows as cases, and `/DROP`, `/RENAME`, `/IN`, `/FIRST` and `/LAST` were skipped. `SORT CASES` puts system-missing first.
+* A command after `END DATA.` on the same line runs. It used to be thrown away.
+* The PSPP judge reads the spreadsheet cases as their ODS instance (`$1` was left unexpanded) and strips `@&t@` from input files as well as expected output. v0.5.2 still scores 291/532 on this version of the judge.
 
 ## v0.5.2 (24 Dec 2026)
 
@@ -43,12 +52,12 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.5.2 run: 2026-12-24)
+## Scoreboard (v0.5.3 run: 2026-12-26)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.2 run 24 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
-| PSPP conformance | 291/532 scored checks (54.7%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.3 run 26 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| PSPP conformance | 303/532 scored checks (57.0%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
 | CTABLES & MRSETS vs numpy/scipy | 50/50 cases (100.0%) |
 | SPV read/write | 62/62 checks (100.0%) |
@@ -65,7 +74,7 @@ Corpus: `bench/fetch_corpus.sh`, plus the deterministic 154-file M4 edge-case ma
 ## What works
 
 * `.sav`/`.zsav`/`.por` read & write (including `IMPORT` and `EXPORT`/`XEXPORT` syntax), zero-dependency ODS import (`GET DATA /TYPE=ODS`), zip-bomb/block-aliasing guards, and 2,400-iteration parser fuzzing across `.sav`/`.zsav`/`.por`.
-* Syntax engine: tokenizer, `DATA LIST`, `GET FILE`, `GET DATA` (`TXT`, `XLSX`, `ODS`), `SAVE`, `IMPORT`/`EXPORT`, `COMPUTE`/`RECODE`/`COUNT`/`AUTORECODE`/`SELECT IF`/`DO IF`/`DO REPEAT`/`LOOP`/`INPUT PROGRAM`/`AGGREGATE`/`FLIP`/`RANK`/`MATCH FILES`/`ADD FILES`/`UPDATE`/`DATASET`/`SPLIT FILE`/`TEMPORARY`/`WEIGHT BY`/`FILTER BY`, `DEFINE`/`DISPLAY MACROS`, `APPLY DICTIONARY`, `MRSETS` (`MDGROUP`/`MCGROUP`/`DELETE`/`DISPLAY`), `MATRIX`/`MCONVERT`/`MATRIX DATA`, `NPAR TESTS`, `QUICK CLUSTER`, `VARIABLE LEVEL`, `OUTPUT MODIFY`. (`HOST`/`INCLUDE`/`INSERT` intentionally blocked for hosted & desktop security.)
+* Syntax engine: tokenizer, `DATA LIST`, `GET FILE`, `GET DATA` (`TXT`, `ODS`; Excel is refused), `SAVE`, `IMPORT`/`EXPORT`, `COMPUTE`/`RECODE`/`COUNT`/`AUTORECODE`/`SELECT IF`/`DO IF`/`DO REPEAT`/`LOOP`/`INPUT PROGRAM`/`AGGREGATE`/`FLIP`/`RANK`/`MATCH FILES`/`ADD FILES`/`UPDATE`/`DATASET`/`SPLIT FILE`/`TEMPORARY`/`WEIGHT BY`/`FILTER BY`, `DEFINE`/`DISPLAY MACROS`, `APPLY DICTIONARY`, `MRSETS` (`MDGROUP`/`MCGROUP`/`DELETE`/`DISPLAY`), `MATRIX`/`MCONVERT`/`MATRIX DATA`, `NPAR TESTS`, `QUICK CLUSTER`, `VARIABLE LEVEL`, `OUTPUT MODIFY`. (`HOST`/`INCLUDE`/`INSERT` intentionally blocked for hosted & desktop security.)
 * Custom Tables (`crates/ctables`): full stub-and-banner engine (`/TABLE` `+`, `>`, `BY`, `$mrset` Multiple Response Sets, `UNWEIGHTED COUNT`, `WEIGHTED COUNT`, Kish's `EFFECTIVE BASE`, `/CATEGORIES` totals/subtotals, `/PCOMPUTE` net boxes & NPS, `/PPROPERTIES`, `/SLABELS`, `/CLABELS`, `/VLABELS`, `/TITLES`, `/WEIGHT`, `/HIDESMALLCOUNTS`, stacked multi-banner `/COMPARETEST` with `APA=YES` & `MINBASE`, SPSS 32 AEMPIRICAL quantiles).
 * Statistics (`crates/stats`): 19 judged procedures — `DESCRIPTIVES`, `FREQUENCIES`, `CROSSTABS` (incl. 3-way layers), `T-TEST`, `CORRELATIONS`, `PARTIAL CORR`, `REGRESSION` (Householder QR OLS, NIST StRD verified, `CI`/`TOL`/`VIF`/`BCOV`/`/ORIGIN`/`/SAVE`), `MEANS`, `ONEWAY`, `EXAMINE` (Shapiro-Wilk, `/ID`, Boxplot & Normal Q-Q charts), `GLM`/`UNIANOVA`, `LOGISTIC REGRESSION`, `FACTOR` (`MATRIX=IN`, `AIC`, `COVARIANCE`), `RELIABILITY`, `KM`, `COXREG`, `MIXED`, `CSDESCRIPTIVES`, `ROC`, plus `GRAPH` chart emission.
 * Output (`crates/output`): SVG renderer (Bar, Line, Histogram, Scatter, Boxplot, Normal Q-Q), HTML with inline SVG, `.spv` read/write including lossless chart members, XLSX workbooks with chart source sheets, pure-Rust PDF 1.4 report exporter with vector charts, CSV.

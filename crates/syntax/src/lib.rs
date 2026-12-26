@@ -23,6 +23,7 @@ pub mod crosstabs_ext;
 pub mod examine_ext;
 pub mod expr;
 pub mod factor_matrix;
+pub mod files;
 pub mod format;
 mod fsio;
 pub mod grammar;
@@ -32,6 +33,7 @@ pub mod matrix_lang;
 pub mod mrsets;
 pub mod npar;
 pub mod quick_cluster;
+pub mod rank;
 pub mod regression_ext;
 pub mod spreadsheet;
 pub mod tokenizer;
@@ -169,6 +171,9 @@ pub struct Delimited {
     pub span: bool,
     /// Number of fields per case established by DATA LIST.
     pub nvars: usize,
+    /// `GET DATA` rules: a doubled quote inside a quoted field is one quote,
+    /// and with `span` an empty line holds one empty field.
+    pub get_data: bool,
 }
 
 impl Default for Delimited {
@@ -180,6 +185,7 @@ impl Default for Delimited {
             skip: 0,
             span: true,
             nvars: 0,
+            get_data: false,
         }
     }
 }
@@ -197,7 +203,15 @@ pub struct FixedField {
 #[derive(Clone, Debug)]
 pub enum Reader {
     Delimited(Delimited),
-    Fixed(Vec<FixedField>),
+    Fixed(Fixed),
+}
+
+/// Column-positioned data: `skip` lines first, then `records` lines a case.
+#[derive(Clone, Debug)]
+pub struct Fixed {
+    pub fields: Vec<FixedField>,
+    pub skip: usize,
+    pub records: usize,
 }
 
 /// A per-case instruction queued by a transformation.
@@ -1815,9 +1829,9 @@ fn read_records(
             is_inline,
             warnings,
         ),
-        Reader::Fixed(fields) => read_fixed(
+        Reader::Fixed(fixed) => read_fixed(
             data,
-            fields,
+            fixed,
             lines,
             decimal,
             source_name,
@@ -1851,6 +1865,13 @@ fn read_delimited(
         }
         let src_line = start_line + line_no as u32;
         if line.trim().is_empty() {
+            if delim.span && delim.get_data {
+                current.push(None);
+                if current.len() == nvars {
+                    cases.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
             if delim.span || !is_inline {
                 continue;
             }
@@ -1957,15 +1978,20 @@ fn read_delimited(
 
 fn read_fixed(
     data: &mut Dataset,
-    fields: &[FixedField],
+    fixed: &Fixed,
     lines: &[String],
     decimal: char,
     source_name: &str,
     start_line: u32,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    let records = fields.iter().map(|f| f.record).max().unwrap_or(1).max(1);
-    let mut line_idx = 0;
+    let Fixed {
+        fields,
+        skip,
+        records,
+    } = fixed;
+    let records = (*records).max(1);
+    let mut line_idx = *skip;
     while line_idx + records <= lines.len() {
         let mut nums = vec![f64::NAN; data.dict.vars.len()];
         let mut strs: Vec<Option<String>> = vec![None; data.dict.vars.len()];
@@ -2065,7 +2091,13 @@ fn split_delimited_with_warn(line: &str, delim: &Delimited) -> (Vec<Option<Strin
         if is_quote(chars[i]) {
             let q = chars[i];
             i += 1;
-            while i < chars.len() && chars[i] != q {
+            while i < chars.len() {
+                if chars[i] == q {
+                    if !(delim.get_data && chars.get(i + 1) == Some(&q)) {
+                        break;
+                    }
+                    i += 1;
+                }
                 field.push(chars[i]);
                 i += 1;
             }
@@ -2105,14 +2137,6 @@ fn split_delimited_with_warn(line: &str, delim: &Delimited) -> (Vec<Option<Strin
             i += 1;
         }
         fields.push(Some(field.trim().to_string()));
-    }
-    // Drop a trailing empty field produced by a trailing hard delimiter.
-    if !delim.hard.is_empty()
-        && let Some(Some(last)) = fields.last()
-        && last.is_empty()
-        && chars.last().map(|c| is_hard(*c)).unwrap_or(false)
-    {
-        fields.pop();
     }
     (fields, missing_delim)
 }

@@ -14,8 +14,8 @@ use crate::commands::{
 use crate::expr::{self, Eval, Expr, Val};
 use crate::format::{format_cell, format_num};
 use crate::{
-    AutoCodeCmd, Delimited, FileHandle, FileMode, FixedField, Instr, PrintPart, Reader, Runtime,
-    Source, add_variable, ensure_columns, remove_variables, retain_cases, set_case_value,
+    AutoCodeCmd, Delimited, FileHandle, FileMode, Fixed, FixedField, Instr, PrintPart, Reader,
+    Runtime, Source, add_variable, ensure_columns, remove_variables, retain_cases, set_case_value,
 };
 
 use crate::transforms::is_scratch;
@@ -67,6 +67,7 @@ impl<'a> Runtime<'a> {
         let mut table_opt: Option<bool> = None;
         let mut explicit = false;
         let mut skip = 0usize;
+        let mut declared_records = 1usize;
         let mut file_ref: Option<String> = None;
         let mut delim_cfg = Delimited {
             soft: " \t".to_string(),
@@ -79,6 +80,7 @@ impl<'a> Runtime<'a> {
             skip: 0,
             span: false,
             nvars: 0,
+            get_data: false,
         };
 
         loop {
@@ -125,6 +127,7 @@ impl<'a> Runtime<'a> {
                     skip,
                     span: false,
                     nvars: 0,
+                    get_data: false,
                 };
                 continue;
             }
@@ -170,7 +173,7 @@ impl<'a> Runtime<'a> {
             }
             if cur.match_id("RECORDS") {
                 cur.match_assign();
-                let _ = cur.number();
+                declared_records = cur.number().unwrap_or(1.0) as usize;
                 continue;
             }
             break;
@@ -246,7 +249,10 @@ impl<'a> Runtime<'a> {
                     "DATA LIST has no variables".to_string(),
                 ));
             }
-            let records = fixed.iter().map(|f| f.record).max().unwrap_or(1).max(1);
+            let records = fixed
+                .iter()
+                .map(|f| f.record)
+                .fold(declared_records.max(1), usize::max);
             let mut dict = Dictionary::default();
             let mut columns = Vec::new();
             let mut seen: Vec<String> = Vec::new();
@@ -275,7 +281,11 @@ impl<'a> Runtime<'a> {
                 dict.vars.push(var);
             }
             self.install_dataset(dict, columns)?;
-            self.last_reader = Some(Reader::Fixed(fixed.clone()));
+            self.last_reader = Some(Reader::Fixed(Fixed {
+                fields: fixed.clone(),
+                skip,
+                records,
+            }));
             self.set_source(file_ref);
             if !notable {
                 let title = format!(
@@ -504,7 +514,7 @@ impl<'a> Runtime<'a> {
         Ok(fields)
     }
 
-    fn install_dataset(
+    pub(crate) fn install_dataset(
         &mut self,
         dict: Dictionary,
         columns: Vec<stubhead_core::Column>,
@@ -528,7 +538,7 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn set_source(&mut self, file_ref: Option<String>) {
+    pub(crate) fn set_source(&mut self, file_ref: Option<String>) {
         match file_ref {
             None => {
                 self.source = Source::InlineNext;
@@ -549,394 +559,6 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-    }
-
-    // ------------------------------------------------------------------
-    // Files
-
-    pub fn get(&mut self, cmd: &Command) -> Result<()> {
-        let mut cur = Cur::new(&cmd.tokens);
-        if cur.match_id("DATA") {
-            return self.get_data(cmd, &mut cur);
-        }
-        cur.match_punct('/');
-        if cur.match_id("FILE") || matches!(cur.peek().map(|t| &t.kind), Some(TokenKind::Str(_))) {
-            cur.match_assign();
-            let path = match cur.string() {
-                Some(s) => s.to_string(),
-                None => match cur.word() {
-                    Some(w) => w.to_string(),
-                    None => return Err(Error::semantic("GET FILE requires a file".to_string())),
-                },
-            };
-            let path = self.handle_path(&path);
-            let dataset = if let Some(saved) = self.saved.get(&path) {
-                saved.clone()
-            } else if let Some(saved) = self.saved.get(&norm_path(&path)) {
-                saved.clone()
-            } else {
-                crate::fsio::read_sav(self.session, &path)?
-            };
-            self.leave_named_dataset()?;
-            let name = self.session.datasets[self.session.active].0.clone();
-            self.session.datasets[self.session.active] = (name, dataset);
-            self.source = Source::Loaded;
-            self.materialized = true;
-            self.has_data_source = true;
-            self.instrs.clear();
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    fn get_data(&mut self, cmd: &Command, cur: &mut Cur) -> Result<()> {
-        let mut dtype = String::new();
-        let mut file_ref: Option<String> = None;
-        let mut firstcase: usize = 1;
-        let mut delimiters = String::from(",");
-        let mut explicit_delims = false;
-        let mut qualifiers = String::from("'\"");
-        let mut vars: Vec<(String, Format)> = Vec::new();
-        let mut sheet_index: Option<usize> = None;
-        let mut sheet_name: Option<String> = None;
-        let mut cell_range: Option<((usize, usize), (usize, usize))> = None;
-        let mut readnames = true;
-
-        while !cur.at_end() {
-            cur.match_punct('/');
-            let Some(sub) = cur.word() else {
-                cur.next();
-                continue;
-            };
-            cur.match_assign();
-            match sub.to_ascii_uppercase().as_str() {
-                "TYPE" => {
-                    if let Some(w) = cur.word() {
-                        dtype = w.to_ascii_uppercase();
-                    }
-                }
-                "FILE" => {
-                    if let Some(s) = cur.string() {
-                        file_ref = Some(s.to_string());
-                    } else if let Some(w) = cur.word() {
-                        file_ref = Some(w.to_string());
-                    }
-                }
-                "SHEET" => {
-                    if cur.match_id("INDEX") {
-                        cur.match_assign();
-                        if let Some(n) = cur.number() {
-                            sheet_index = Some(n as usize);
-                        }
-                    } else if cur.match_id("NAME") {
-                        cur.match_assign();
-                        if let Some(s) = cur.string() {
-                            sheet_name = Some(s.to_string());
-                        } else if let Some(w) = cur.word() {
-                            sheet_name = Some(w.to_string());
-                        }
-                    }
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                }
-                "CELLRANGE" => {
-                    if cur.match_id("RANGE") {
-                        cur.match_assign();
-                        if let Some(s) = cur.string() {
-                            cell_range = crate::spreadsheet::parse_cell_range(s);
-                        }
-                    } else if cur.match_id("FULL") {
-                        cell_range = None;
-                    }
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                }
-                "READNAMES" => {
-                    if let Some(w) = cur.word() {
-                        readnames = !w.eq_ignore_ascii_case("OFF");
-                    }
-                }
-                "FIRSTCASE" => {
-                    if let Some(n) = cur.number() {
-                        firstcase = (n as usize).max(1);
-                    }
-                }
-                "DELIMITERS" => {
-                    explicit_delims = true;
-                    delimiters.clear();
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        if let Some(s) = cur.string() {
-                            delimiters.push_str(s);
-                        } else if let Some(w) = cur.word() {
-                            match w.to_ascii_uppercase().as_str() {
-                                "TAB" => delimiters.push('\t'),
-                                "SPACE" => delimiters.push(' '),
-                                "COMMA" => delimiters.push(','),
-                                _ => {}
-                            }
-                        } else {
-                            cur.next();
-                        }
-                    }
-                }
-                "QUALIFIER" | "QUALIFIERS" => {
-                    if let Some(s) = cur.string() {
-                        qualifiers = s.to_string();
-                    }
-                }
-                "VARIABLES" => {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        let Some(name) = cur.word() else {
-                            cur.next();
-                            continue;
-                        };
-                        let fmt = if let Some(fw) = cur.peek_word()
-                            && let Ok(f) = parse_format_word(fw)
-                        {
-                            cur.next();
-                            f
-                        } else {
-                            self.default_format
-                        };
-                        vars.push((name.to_string(), fmt));
-                    }
-                }
-                "IMPORTCASE" | "IMPORTCASES" => {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                    if let Some(src_line) =
-                        self.source_lines.get(cmd.line.saturating_sub(1) as usize)
-                        && let Some(pos) = src_line.to_ascii_lowercase().find("importcase")
-                    {
-                        let rest = &src_line[pos..];
-                        let rel_end = rest
-                            .find('/')
-                            .or_else(|| rest.find('.'))
-                            .unwrap_or(rest.len());
-                        let trimmed_len = rest[..rel_end].trim_end().len();
-                        let col_start = pos + 1;
-                        let col_end = pos + trimmed_len.max(1);
-                        self.emit_diag_span(
-                            cmd.line,
-                            col_start,
-                            col_end,
-                            "warning",
-                            "GET DATA: Ignoring obsolete IMPORTCASES subcommand.  (N OF CASES or SAMPLE may be used to substitute.).",
-                        );
-                    } else {
-                        self.emit_diag(
-                            cmd.line,
-                            "warning",
-                            "GET DATA: Ignoring obsolete IMPORTCASES subcommand.  (N OF CASES or SAMPLE may be used to substitute.).",
-                        );
-                    }
-                }
-                _ => {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                }
-            }
-        }
-
-        let is_ods = dtype == "ODS"
-            || (dtype == "$1"
-                && file_ref
-                    .as_deref()
-                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".ods")));
-        if is_ods && let Some(path) = file_ref {
-            let resolved = self
-                .handles
-                .get(&path.to_ascii_uppercase())
-                .map(|h| h.path.clone())
-                .unwrap_or(path);
-            let opts = crate::spreadsheet::SpreadsheetOptions {
-                path: resolved,
-                sheet_index,
-                sheet_name,
-                cell_range,
-                readnames,
-            };
-            let bytes = crate::fsio::read_bytes(self.session, &opts.path)?;
-            let (ds, warnings) = crate::spreadsheet::read_ods(&opts, &bytes)?;
-            self.leave_named_dataset()?;
-            let name = self.session.datasets[self.session.active].0.clone();
-            self.session.datasets[self.session.active] = (name, ds);
-            self.source = Source::Loaded;
-            self.materialized = true;
-            self.has_data_source = true;
-            self.instrs.clear();
-            self.pending_warnings = warnings;
-            return Ok(());
-        }
-
-        if dtype == "TXT" && !vars.is_empty() {
-            let mut dict = Dictionary::default();
-            let mut columns = Vec::new();
-            for (name, fmt) in &vars {
-                let mut var = Variable::new(name.clone(), crate::commands::var_type_public(*fmt));
-                var.print_format = *fmt;
-                var.write_format = *fmt;
-                if var.var_type.is_string() {
-                    var.measure = Measure::Nominal;
-                    var.alignment = stubhead_core::Alignment::Left;
-                } else {
-                    var.measure = Measure::Unknown;
-                }
-                columns.push(column_for(&var));
-                dict.vars.push(var);
-            }
-            let delim_cfg = Delimited {
-                soft: if explicit_delims {
-                    String::new()
-                } else {
-                    " \t".to_string()
-                },
-                hard: delimiters,
-                quotes: qualifiers,
-                skip: firstcase.saturating_sub(1),
-                span: false,
-                nvars: vars.len(),
-            };
-            self.install_dataset(dict, columns)?;
-            self.last_reader = Some(Reader::Delimited(delim_cfg));
-            self.set_source(file_ref);
-        }
-        Ok(())
-    }
-
-    pub fn export_por(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut path: Option<String> = None;
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("OUTFILE") || cur.match_id("FILE") {
-                cur.match_assign();
-                if let Some(s) = cur.string() {
-                    path = Some(s.to_string());
-                }
-            } else {
-                cur.next();
-            }
-        }
-        if let Some(p) = path {
-            let ds = self.data().clone();
-            crate::fsio::write_por(self.session, &p, &ds)?;
-            self.saved.insert(p.clone(), ds.clone());
-            self.saved.insert(norm_path(&p), ds);
-        }
-        Ok(())
-    }
-
-    /// `SAVE` / `XSAVE`: write the active dataset to an SPSS system file.
-    ///
-    /// `/RENAME`, `/KEEP`, `/DROP` and `/UNSELECTED=DELETE` shape only the file
-    /// being written; the active dataset is left as it was, as in SPSS.
-    /// Subcommands apply in the order given, so a `/KEEP` after `/RENAME` uses
-    /// the new names. The write goes through [`crate::fsio`], so the session's
-    /// file policy (hosted runs, unlicensed release builds) refuses it before a
-    /// byte is written. A later `GET` in the same run sees the saved copy.
-    pub fn save(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let mut cur = Cur::new(&cmd.tokens);
-        let mut to_save = self.data().clone();
-        let mut path: Option<String> = None;
-        let mut version: u32 = 3;
-        let mut compression: Option<crate::fsio::Compression> = None;
-        let mut delete_unselected = false;
-        while !cur.at_end() {
-            cur.match_punct('/');
-            if cur.match_id("OUTFILE") || cur.match_id("FILE") {
-                cur.match_assign();
-                path = match cur.string() {
-                    Some(s) => Some(s.to_string()),
-                    None => cur.word().map(|w| self.handle_path(w)),
-                };
-            } else if cur.match_id("VERSION") {
-                cur.match_assign();
-                if let Some(n) = cur.number() {
-                    version = n as u32;
-                }
-            } else if cur.match_id("RENAME") {
-                cur.match_assign();
-                let pairs = parse_rename_pairs(&to_save, &mut cur)?;
-                rename_variables(&mut to_save, &pairs)?;
-            } else if cur.match_id("KEEP") {
-                cur.match_assign();
-                let listed = parse_var_list(&to_save, &mut cur, false)?;
-                keep_variables(&mut to_save, &listed);
-            } else if cur.match_id("DROP") {
-                cur.match_assign();
-                let listed = parse_var_list(&to_save, &mut cur, false)?;
-                if listed.len() == to_save.dict.vars.len() {
-                    return Err(Error::semantic(format!(
-                        "{} /DROP would remove every variable; the file was not written",
-                        cmd.name
-                    )));
-                }
-                remove_variables(&mut to_save, &listed);
-                prune_mrsets(&mut to_save);
-            } else if cur.match_id("UNSELECTED") {
-                cur.match_assign();
-                if cur.match_id("DELETE") {
-                    delete_unselected = true;
-                } else if cur.match_id("RETAIN") {
-                    delete_unselected = false;
-                }
-            } else if cur.match_id("COMPRESSED") {
-                compression = Some(crate::fsio::Compression::Bytecode);
-            } else if cur.match_id("UNCOMPRESSED") {
-                compression = Some(crate::fsio::Compression::None);
-            } else if cur.match_id("ZCOMPRESSED") {
-                compression = Some(crate::fsio::Compression::Zlib);
-            } else if cur.match_id("PASSWORD") {
-                return Err(Error::semantic(format!(
-                    "{} /PASSWORD (encrypted system files) is not supported; the file was not written",
-                    cmd.name
-                )));
-            } else {
-                cur.next();
-            }
-        }
-        let path = path
-            .ok_or_else(|| Error::semantic(format!("{} requires OUTFILE='file.sav'", cmd.name)))?;
-        if delete_unselected && self.data().dict.filter.is_some() {
-            let keep = self.case_keep(self.data().dict.filter);
-            retain_cases(&mut to_save, &keep);
-        }
-        if version == 2 {
-            // SPSS v2 format truncates variable names to 8-byte short names (lowercase
-            // with `_a`, `_b`, ... deduplication suffixes).
-            let mut used: Vec<String> = Vec::new();
-            for var in &mut to_save.dict.vars {
-                let base: String = var.name.to_ascii_lowercase().chars().take(8).collect();
-                let short = if !used.contains(&base) {
-                    base
-                } else {
-                    let prefix: String = var.name.to_ascii_lowercase().chars().take(6).collect();
-                    let mut chosen = base;
-                    for ch in b'a'..=b'z' {
-                        let cand = format!("{prefix}_{}", ch as char);
-                        if !used.contains(&cand) {
-                            chosen = cand;
-                            break;
-                        }
-                    }
-                    chosen
-                };
-                used.push(short.clone());
-                var.name = short;
-            }
-        }
-        let compression = compression.unwrap_or_else(|| crate::fsio::default_compression(&path));
-        crate::fsio::write_system_file(self.session, &path, &to_save, compression)?;
-        self.saved.insert(path.clone(), to_save.clone());
-        self.saved.insert(norm_path(&path), to_save);
-        Ok(())
     }
 
     /// The path a `FILE HANDLE` name stands for, or the word itself.
@@ -3249,6 +2871,7 @@ impl<'a> Runtime<'a> {
                 skip: 0,
                 span: false,
                 nvars: fields.len(),
+                get_data: false,
             };
             let tokens = crate::split_delimited(&line, &delim);
             for (fi, (name, input, _)) in fields.iter().enumerate() {
@@ -5411,404 +5034,6 @@ impl<'a> Runtime<'a> {
         Ok(true)
     }
 
-    pub fn rank(&mut self, cmd: &Command) -> Result<()> {
-        self.flush()?;
-        let mut cur = Cur::new(&cmd.tokens);
-        cur.match_id("VARIABLES");
-        cur.match_assign();
-
-        let mut rank_vars: Vec<(usize, bool)> = Vec::new();
-        let mut group_vars: Vec<usize> = Vec::new();
-        let mut in_by = false;
-        while !cur.at_end() && !cur.peek_punct('/') {
-            if cur.match_punct(',') {
-                continue;
-            }
-            if cur.match_id("BY") {
-                in_by = true;
-                continue;
-            }
-            if cur.match_punct('(') {
-                let mut desc = false;
-                if let Some(w) = cur.word() {
-                    let up = w.to_ascii_uppercase();
-                    if up == "D" || up == "DOWN" || up == "DESCENDING" {
-                        desc = true;
-                    }
-                }
-                while !cur.at_end() && !cur.match_punct(')') {
-                    cur.next();
-                }
-                if !in_by && let Some(last) = rank_vars.last_mut() {
-                    last.1 = desc;
-                }
-                continue;
-            }
-            let Some(w) = cur.word() else {
-                cur.next();
-                continue;
-            };
-            if w.eq_ignore_ascii_case("ALL") {
-                for (idx, v) in self.data().dict.vars.iter().enumerate() {
-                    if v.is_numeric() {
-                        if in_by {
-                            if !group_vars.contains(&idx) {
-                                group_vars.push(idx);
-                            }
-                        } else if !rank_vars.iter().any(|(x, _)| *x == idx) {
-                            rank_vars.push((idx, false));
-                        }
-                    }
-                }
-                continue;
-            }
-            let start = self
-                .data()
-                .dict
-                .by_name(w)
-                .ok_or_else(|| Error::semantic(format!("unknown variable {w}")))?;
-            if cur.match_id("TO") {
-                let end_w = cur.word().ok_or_else(|| {
-                    Error::semantic("variable name expected after TO".to_string())
-                })?;
-                let end = self
-                    .data()
-                    .dict
-                    .by_name(end_w)
-                    .ok_or_else(|| Error::semantic(format!("unknown variable {end_w}")))?;
-                let (lo, hi) = if start <= end {
-                    (start, end)
-                } else {
-                    (end, start)
-                };
-                for idx in lo..=hi {
-                    if in_by {
-                        if !group_vars.contains(&idx) {
-                            group_vars.push(idx);
-                        }
-                    } else if !rank_vars.iter().any(|(x, _)| *x == idx) {
-                        rank_vars.push((idx, false));
-                    }
-                }
-            } else if in_by {
-                if !group_vars.contains(&start) {
-                    group_vars.push(start);
-                }
-            } else if !rank_vars.iter().any(|(x, _)| *x == start) {
-                rank_vars.push((start, false));
-            }
-        }
-
-        #[derive(Clone, Copy)]
-        enum RankFunc {
-            Rank,
-            Rfraction,
-            Percent,
-            Proportion,
-            Normal,
-            Ntiles(usize),
-            N,
-            Savage,
-        }
-        impl RankFunc {
-            fn name(&self) -> &'static str {
-                match self {
-                    RankFunc::Rank => "RANK",
-                    RankFunc::Rfraction => "RFRACTION",
-                    RankFunc::Percent => "PERCENT",
-                    RankFunc::Proportion => "PROPORTION",
-                    RankFunc::Normal => "NORMAL",
-                    RankFunc::Ntiles(_) => "NTILES",
-                    RankFunc::N => "N",
-                    RankFunc::Savage => "SAVAGE",
-                }
-            }
-            fn format(&self) -> Format {
-                match self {
-                    RankFunc::N | RankFunc::Ntiles(_) => Format::new(FormatKind::F, 6, 0),
-                    RankFunc::Rank => Format::new(FormatKind::F, 9, 3),
-                    _ => Format::new(FormatKind::F, 6, 4),
-                }
-            }
-        }
-        #[derive(Clone, Copy)]
-        enum TiesMode {
-            Mean,
-            Low,
-            High,
-            Condense,
-        }
-        let mut funcs: Vec<(RankFunc, Vec<String>)> = Vec::new();
-        let mut ties = TiesMode::Mean;
-        let mut print_table = true;
-        let mut include_missing = self.session.settings.include_user_missing;
-
-        while !cur.at_end() {
-            cur.match_punct('/');
-            let Some(sub) = cur.word() else {
-                cur.next();
-                continue;
-            };
-            let up = sub.to_ascii_uppercase();
-            let func_opt = match up.as_str() {
-                "RANK" => Some(RankFunc::Rank),
-                "RFRACTION" => Some(RankFunc::Rfraction),
-                "PERCENT" => Some(RankFunc::Percent),
-                "PROPORTION" => Some(RankFunc::Proportion),
-                "NORMAL" => Some(RankFunc::Normal),
-                "N" => Some(RankFunc::N),
-                "SAVAGE" => Some(RankFunc::Savage),
-                "NTILES" => {
-                    let mut k = 4usize;
-                    if cur.match_punct('(') {
-                        if let Some(n) = cur.number() {
-                            k = (n as usize).max(1);
-                        }
-                        while !cur.at_end() && !cur.match_punct(')') {
-                            cur.next();
-                        }
-                    }
-                    Some(RankFunc::Ntiles(k))
-                }
-                "TIES" => {
-                    cur.match_assign();
-                    if let Some(m) = cur.word() {
-                        match m.to_ascii_uppercase().as_str() {
-                            "LOW" => ties = TiesMode::Low,
-                            "HIGH" => ties = TiesMode::High,
-                            "CONDENSE" => ties = TiesMode::Condense,
-                            _ => ties = TiesMode::Mean,
-                        }
-                    }
-                    None
-                }
-                "PRINT" => {
-                    cur.match_assign();
-                    if let Some(m) = cur.word() {
-                        print_table = !m.eq_ignore_ascii_case("NO");
-                    }
-                    None
-                }
-                "MISSING" => {
-                    cur.match_assign();
-                    if let Some(m) = cur.word() {
-                        include_missing = m.eq_ignore_ascii_case("INCLUDE");
-                    }
-                    None
-                }
-                _ => {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        cur.next();
-                    }
-                    None
-                }
-            };
-            if let Some(rf) = func_opt {
-                let mut into_names = Vec::new();
-                if cur.match_id("INTO") {
-                    while !cur.at_end() && !cur.peek_punct('/') {
-                        if cur.match_punct(',') {
-                            continue;
-                        }
-                        if let Some(w) = cur.word() {
-                            into_names.push(w.to_string());
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                funcs.push((rf, into_names));
-            }
-        }
-        if funcs.is_empty() {
-            funcs.push((RankFunc::Rank, Vec::new()));
-        }
-
-        let mut used_names: Vec<String> = {
-            let dict = match &self.temporary {
-                Some(snap) if snap.dataset == self.session.active => &snap.data.dict,
-                _ => &self.data().dict,
-            };
-            dict.vars
-                .iter()
-                .map(|v| v.name.to_ascii_lowercase())
-                .collect()
-        };
-
-        let n_cases = self.data().n_cases();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        if group_vars.is_empty() {
-            groups.push((0..n_cases).collect());
-        } else {
-            let mut key_map: HashMap<Vec<String>, usize> = HashMap::new();
-            for c in 0..n_cases {
-                let key: Vec<String> = group_vars
-                    .iter()
-                    .map(|&gi| format_cell(self.data(), gi, c))
-                    .collect();
-                if let Some(&gidx) = key_map.get(&key) {
-                    groups[gidx].push(c);
-                } else {
-                    key_map.insert(key, groups.len());
-                    groups.push(vec![c]);
-                }
-            }
-        }
-
-        let mut summary_rows: Vec<(String, String, &'static str)> = Vec::new();
-        let mut new_cols: Vec<(Variable, Vec<f64>)> = Vec::new();
-
-        for (rf, into_names) in &funcs {
-            for (vi, &(var_idx, desc)) in rank_vars.iter().enumerate() {
-                let src_name = self.data().dict.vars[var_idx].name.clone();
-                let dst_name = if let Some(explicit) = into_names.get(vi) {
-                    explicit.clone()
-                } else {
-                    choose_rank_name(rf.name(), &src_name, &mut used_names)?
-                };
-                if !used_names.contains(&dst_name.to_ascii_lowercase()) {
-                    used_names.push(dst_name.to_ascii_lowercase());
-                }
-
-                let mut out_vals = vec![f64::NAN; n_cases];
-                let data = self.data();
-                let weight_idx = data.dict.weight;
-                for grp in &groups {
-                    let mut items: Vec<(f64, f64, usize)> = Vec::new();
-                    for &c in grp {
-                        let Some(v) = dataset_num(data, var_idx, c) else {
-                            continue;
-                        };
-                        if v.is_nan() {
-                            continue;
-                        }
-                        if !include_missing && data.dict.vars[var_idx].missing.is_missing_num(v) {
-                            continue;
-                        }
-                        let w = match weight_idx {
-                            Some(wi) => match dataset_num(data, wi, c) {
-                                Some(wv) if wv > 0.0 && wv.is_finite() => wv,
-                                _ => continue,
-                            },
-                            None => 1.0,
-                        };
-                        items.push((v, w, c));
-                    }
-                    items.sort_by(|a, b| {
-                        let ord = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
-                        if desc { ord.reverse() } else { ord }
-                    });
-                    let total_w: f64 = items.iter().map(|x| x.1).sum();
-                    let mut pos = 0usize;
-                    let mut cum_w = 0.0f64;
-                    let mut dense_rank = 0.0f64;
-                    while pos < items.len() {
-                        let val = items[pos].0;
-                        let mut end = pos + 1;
-                        let mut tie_w = items[pos].1;
-                        while end < items.len() && (items[end].0 - val).abs() == 0.0 {
-                            tie_w += items[end].1;
-                            end += 1;
-                        }
-                        dense_rank += 1.0;
-                        let rank_val = match ties {
-                            TiesMode::Low => cum_w + 1.0,
-                            TiesMode::High => cum_w + tie_w,
-                            TiesMode::Mean => cum_w + (tie_w + 1.0) / 2.0,
-                            TiesMode::Condense => dense_rank,
-                        };
-                        let computed = match rf {
-                            RankFunc::Rank => rank_val,
-                            RankFunc::Rfraction => {
-                                if total_w > 0.0 {
-                                    rank_val / total_w
-                                } else {
-                                    f64::NAN
-                                }
-                            }
-                            RankFunc::Percent => {
-                                if total_w > 0.0 {
-                                    100.0 * rank_val / total_w
-                                } else {
-                                    f64::NAN
-                                }
-                            }
-                            RankFunc::Proportion => {
-                                if total_w > 0.0 {
-                                    (rank_val - 0.375) / (total_w + 0.25)
-                                } else {
-                                    f64::NAN
-                                }
-                            }
-                            RankFunc::Normal => {
-                                if total_w > 0.0 {
-                                    let p = (rank_val - 0.375) / (total_w + 0.25);
-                                    inv_normal_cdf(p)
-                                } else {
-                                    f64::NAN
-                                }
-                            }
-                            RankFunc::Ntiles(k) => {
-                                if total_w > 0.0 {
-                                    ((rank_val * (*k as f64) / (total_w + 1.0)).floor() + 1.0)
-                                        .min(*k as f64)
-                                } else {
-                                    f64::NAN
-                                }
-                            }
-                            RankFunc::N => total_w,
-                            RankFunc::Savage => {
-                                let n = total_w as usize;
-                                let r = rank_val.round().clamp(1.0, total_w) as usize;
-                                let mut s = -1.0;
-                                for j in 1..=r {
-                                    s += 1.0 / ((n + 1 - j) as f64);
-                                }
-                                s
-                            }
-                        };
-                        for item in &items[pos..end] {
-                            out_vals[item.2] = computed;
-                        }
-                        cum_w += tie_w;
-                        pos = end;
-                    }
-                }
-
-                let mut var = Variable::new(dst_name.clone(), VarType::Numeric);
-                var.print_format = rf.format();
-                var.write_format = var.print_format;
-                var.measure = Measure::Scale;
-                summary_rows.push((src_name, dst_name, rf.name()));
-                new_cols.push((var, out_vals));
-            }
-        }
-
-        if print_table && !summary_rows.is_empty() {
-            let mut table = Table::new(
-                "Variables Created by RANK",
-                vec![
-                    "Existing Variable".into(),
-                    "New Variable".into(),
-                    "Function".into(),
-                ],
-            );
-            for (src, dst, func) in summary_rows {
-                table.push_row(vec![
-                    Cell::Text(src),
-                    Cell::Text(dst),
-                    Cell::Text(func.to_string()),
-                ]);
-            }
-            self.session.emit(OutputItem::Table(table));
-        }
-
-        for (var, vals) in new_cols {
-            self.write_permanent_numeric_var(var, &vals);
-        }
-        Ok(())
-    }
-
     pub(crate) fn write_permanent_numeric_var(&mut self, var: Variable, temp_vals: &[f64]) {
         if let Some(snap) = &mut self.temporary
             && snap.dataset == self.session.active
@@ -5845,33 +5070,7 @@ fn choose_zscore_name(src_name: &str, used: &mut [String]) -> String {
     cand
 }
 
-fn choose_rank_name(func_name: &str, src_name: &str, used: &mut [String]) -> Result<String> {
-    let f0 = func_name.chars().next().unwrap_or('R');
-    let src7: String = src_name.chars().take(7).collect();
-    let cand = format!("{f0}{src7}");
-    if !used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
-        return Ok(cand);
-    }
-    let f3: String = func_name.chars().take(3).collect();
-    for i in 1..=999 {
-        let c = format!("{f3}{i:03}");
-        if !used.iter().any(|u| u.eq_ignore_ascii_case(&c)) {
-            return Ok(c);
-        }
-    }
-    let f2: String = func_name.chars().take(2).collect();
-    for i in 1..=99 {
-        let c = format!("RNK{f2}{i:02}");
-        if !used.iter().any(|u| u.eq_ignore_ascii_case(&c)) {
-            return Ok(c);
-        }
-    }
-    Err(Error::semantic(format!(
-        "Cannot generate variable name for ranking {src_name} with {func_name}"
-    )))
-}
-
-fn inv_normal_cdf(p: f64) -> f64 {
+pub(crate) fn inv_normal_cdf(p: f64) -> f64 {
     if !(p > 0.0 && p < 1.0) {
         return f64::NAN;
     }
@@ -6430,7 +5629,7 @@ pub fn column_for(var: &Variable) -> stubhead_core::Column {
     }
 }
 
-fn is_date_format(format: &Format) -> bool {
+pub(crate) fn is_date_format(format: &Format) -> bool {
     matches!(
         format.kind,
         FormatKind::Time | FormatKind::DTime | FormatKind::MTime

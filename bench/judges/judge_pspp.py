@@ -127,6 +127,10 @@ def iter_m4_calls(text, name):
 def at_blocks(path):
     text = strip_m4(path.read_text(errors="replace"))
     macros = parse_macros(text)
+    if path.name == "get-data-spreadsheet.at":
+        # These cases are the body of CHECK_SPREADSHEET_READER, which Autotest
+        # runs once for GNM and once for ODS. Score the ODS run.
+        text = text.replace("$1", "ODS")
     for block in re.split(r"AT_SETUP\(", text)[1:]:
         title_match = re.match(r"\[([^\]]*)\]", block)
         title = title_match.group(1) if title_match else "?"
@@ -134,7 +138,7 @@ def at_blocks(path):
         files = {}
         for args in iter_m4_calls(body, "AT_DATA"):
             if len(args) >= 2:
-                content = strip_m4(expand(args[1], macros))
+                content = strip_m4(expand(args[1], macros)).replace("@&t@", "")
                 files[args[0].strip()] = content
         checks = []
         for args in iter_m4_calls(body, "AT_CHECK"):

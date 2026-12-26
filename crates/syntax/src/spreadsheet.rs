@@ -42,7 +42,23 @@ pub fn read_ods(opts: &SpreadsheetOptions, bytes: &[u8]) -> Result<(Dataset, Vec
     };
 
     let Some(rows) = table else {
-        return Ok((Dataset::default(), Vec::new()));
+        let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+        let wanted = match &opts.sheet_name {
+            Some(name) => format!("named {name}"),
+            None => format!("number {}", opts.sheet_index.unwrap_or(1)),
+        };
+        return Err(Error::semantic(format!(
+            "GET DATA: {} has no sheet {wanted}. Its sheets are: {}.",
+            opts.path,
+            names.join(", ")
+        )));
+    };
+    let empty = || {
+        let warning = format!(
+            "warning: Selected sheet or range of spreadsheet `{}' is empty.",
+            opts.path
+        );
+        Ok((Dataset::default(), vec![warning]))
     };
 
     // Determine bounding box of cells to read.
@@ -62,7 +78,7 @@ pub fn read_ods(opts: &SpreadsheetOptions, bytes: &[u8]) -> Result<(Dataset, Vec
             }
         }
         if !found {
-            return Ok((Dataset::default(), Vec::new()));
+            return empty();
         }
         (0, 0, max_r, max_c)
     };
@@ -102,7 +118,7 @@ pub fn read_ods(opts: &SpreadsheetOptions, bytes: &[u8]) -> Result<(Dataset, Vec
         }
     }
     let Some(data_r1) = last_non_empty_row else {
-        return Ok((Dataset::default(), Vec::new()));
+        return empty();
     };
 
     // Infer column types from the first non-empty data row in each column.

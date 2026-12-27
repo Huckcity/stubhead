@@ -1,12 +1,20 @@
 # Status
 
-**Milestone:** `v0.5.3` (26 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.6.0` (27 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
 `Huckcity/stubhead` with macOS Developer ID & Windows Azure Trusted Signing configured on
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
+
+## v0.6.0 (27 Dec 2026)
+
+* **Excel import** (`crates/syntax/src/excel.rs`): `GET DATA /TYPE=XLSX` and `XLSM` with `/SHEET`, `/CELLRANGE`, `/READNAMES`, `/DATATYPEMIN`, `/HIDDEN`, `/LEADINGSPACES`, `/TRAILINGSPACES` and `/ASSUMEDSTRWIDTH`, after IBM's Command Syntax Reference. Values lost to a column's type, uncalculated formulas and mixed columns are warned about. `.xls`, `.xlsb` and password-protected files are refused. IBM doesn't document what happens to error cells, TRUE/FALSE, duplicate headers or headers that start with a digit; our choices are in the module's header and `valid_var_name`.
+* **`AUTO` formats** in `GET DATA /TYPE=TXT` (`auto_format.rs`), with `/DATATYPEMIN` (95 by default). Slashed dates that fit both orders are read month first, with a warning.
+* **`SAVE` keeps text its code page can't hold.** New datasets are written as windows-1252, and Japanese, Greek or Polish letters came out as `&#26085;`. Such a dataset is now written as UTF-8.
+* **PCT formats** print the value with a percent sign. They multiplied by 100, so 45% printed as `*****`.
+* **Dates:** a month above 13 or a day above 31 is system-missing (it ran on into later years). `YMDHMS` is read and printed. A byte-order mark no longer sticks to the first field of a text file.
 
 ## v0.5.3 (26 Dec 2026)
 
@@ -52,14 +60,15 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.5.3 run: 2026-12-26)
+## Scoreboard (v0.6.0 run: 2026-12-27)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.5.3 run 26 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.6.0 run 27 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
 | PSPP conformance | 303/532 scored checks (57.0%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
 | CTABLES & MRSETS vs numpy/scipy | 50/50 cases (100.0%) |
+| Excel import vs openpyxl and LibreOffice | 66,640/66,640 names, labels and cells (100.0%), 150 workbooks from each writer |
 | SPV read/write | 62/62 checks (100.0%) |
 | Charts (SVG + Chromium + SPV + XLSX) | 117/117 checks (100.0%) |
 | PDF report exporter (`pdf-report`) | 37/37 checks (100.0%) |
@@ -74,7 +83,7 @@ Corpus: `bench/fetch_corpus.sh`, plus the deterministic 154-file M4 edge-case ma
 ## What works
 
 * `.sav`/`.zsav`/`.por` read & write (including `IMPORT` and `EXPORT`/`XEXPORT` syntax), zero-dependency ODS import (`GET DATA /TYPE=ODS`), zip-bomb/block-aliasing guards, and 2,400-iteration parser fuzzing across `.sav`/`.zsav`/`.por`.
-* Syntax engine: tokenizer, `DATA LIST`, `GET FILE`, `GET DATA` (`TXT`, `ODS`; Excel is refused), `SAVE`, `IMPORT`/`EXPORT`, `COMPUTE`/`RECODE`/`COUNT`/`AUTORECODE`/`SELECT IF`/`DO IF`/`DO REPEAT`/`LOOP`/`INPUT PROGRAM`/`AGGREGATE`/`FLIP`/`RANK`/`MATCH FILES`/`ADD FILES`/`UPDATE`/`DATASET`/`SPLIT FILE`/`TEMPORARY`/`WEIGHT BY`/`FILTER BY`, `DEFINE`/`DISPLAY MACROS`, `APPLY DICTIONARY`, `MRSETS` (`MDGROUP`/`MCGROUP`/`DELETE`/`DISPLAY`), `MATRIX`/`MCONVERT`/`MATRIX DATA`, `NPAR TESTS`, `QUICK CLUSTER`, `VARIABLE LEVEL`, `OUTPUT MODIFY`. (`HOST`/`INCLUDE`/`INSERT` intentionally blocked for hosted & desktop security.)
+* Syntax engine: tokenizer, `DATA LIST`, `GET FILE`, `GET DATA` (`TXT`, `XLSX`, `XLSM`, `ODS`), `SAVE`, `IMPORT`/`EXPORT`, `COMPUTE`/`RECODE`/`COUNT`/`AUTORECODE`/`SELECT IF`/`DO IF`/`DO REPEAT`/`LOOP`/`INPUT PROGRAM`/`AGGREGATE`/`FLIP`/`RANK`/`MATCH FILES`/`ADD FILES`/`UPDATE`/`DATASET`/`SPLIT FILE`/`TEMPORARY`/`WEIGHT BY`/`FILTER BY`, `DEFINE`/`DISPLAY MACROS`, `APPLY DICTIONARY`, `MRSETS` (`MDGROUP`/`MCGROUP`/`DELETE`/`DISPLAY`), `MATRIX`/`MCONVERT`/`MATRIX DATA`, `NPAR TESTS`, `QUICK CLUSTER`, `VARIABLE LEVEL`, `OUTPUT MODIFY`. (`HOST`/`INCLUDE`/`INSERT` intentionally blocked for hosted & desktop security.)
 * Custom Tables (`crates/ctables`): full stub-and-banner engine (`/TABLE` `+`, `>`, `BY`, `$mrset` Multiple Response Sets, `UNWEIGHTED COUNT`, `WEIGHTED COUNT`, Kish's `EFFECTIVE BASE`, `/CATEGORIES` totals/subtotals, `/PCOMPUTE` net boxes & NPS, `/PPROPERTIES`, `/SLABELS`, `/CLABELS`, `/VLABELS`, `/TITLES`, `/WEIGHT`, `/HIDESMALLCOUNTS`, stacked multi-banner `/COMPARETEST` with `APA=YES` & `MINBASE`, SPSS 32 AEMPIRICAL quantiles).
 * Statistics (`crates/stats`): 19 judged procedures — `DESCRIPTIVES`, `FREQUENCIES`, `CROSSTABS` (incl. 3-way layers), `T-TEST`, `CORRELATIONS`, `PARTIAL CORR`, `REGRESSION` (Householder QR OLS, NIST StRD verified, `CI`/`TOL`/`VIF`/`BCOV`/`/ORIGIN`/`/SAVE`), `MEANS`, `ONEWAY`, `EXAMINE` (Shapiro-Wilk, `/ID`, Boxplot & Normal Q-Q charts), `GLM`/`UNIANOVA`, `LOGISTIC REGRESSION`, `FACTOR` (`MATRIX=IN`, `AIC`, `COVARIANCE`), `RELIABILITY`, `KM`, `COXREG`, `MIXED`, `CSDESCRIPTIVES`, `ROC`, plus `GRAPH` chart emission.
 * Output (`crates/output`): SVG renderer (Bar, Line, Histogram, Scatter, Boxplot, Normal Q-Q), HTML with inline SVG, `.spv` read/write including lossless chart members, XLSX workbooks with chart source sheets, pure-Rust PDF 1.4 report exporter with vector charts, CSV.

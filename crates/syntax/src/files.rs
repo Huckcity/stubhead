@@ -1,22 +1,26 @@
 //! `GET`, `GET DATA`, `IMPORT`, `SAVE` and `EXPORT`.
 //!
+//! `GET DATA /TYPE=XLSX` is read by [`crate::excel`].
+//!
 //! `/KEEP`, `/DROP`, `/RENAME` and `/MAP` follow PSPP's `trim.c`; `GET DATA
 //! /TYPE=TXT` follows `get-data.c` (the oracle is `get-data-txt.at`).
 //!
 //! Until 26 Dec 2026 `GET FILE` ignored its subcommands. `GET DATA` of a type
-//! we cannot read (Excel, databases), `GET TRANSLATE` and `GET STATA` did
+//! we could not read (Excel, databases), `GET TRANSLATE` and `GET STATA` did
 //! nothing at all, so the rest of the job ran on whatever data was open.
 //! `SAVE TRANSLATE /TYPE=CSV` wrote an SPSS file under the .csv name. All of
 //! it exited 0. A file command now does what it says or stops.
 
 use stubhead_core::{
-    Command, Dataset, Dictionary, Error, Format, Measure, Result, TokenKind, VarType, Variable,
+    ColumnValues, Command, Dataset, Dictionary, Error, Format, Measure, Result, TokenKind, VarType,
+    Variable,
 };
 
 use crate::commands::{
     Cur, default_input_width, output_format_from_input, parse_format_word, parse_var_list,
     var_type_public,
 };
+use crate::excel::ExcelOptions;
 use crate::impls::{
     column_for, is_date_format, keep_variables, norm_path, parse_rename_pairs, prune_mrsets,
     rename_variables,
@@ -70,6 +74,58 @@ fn yes_no(cur: &mut Cur, name: &str) -> Result<bool> {
         Ok(false)
     } else {
         fail(name, "Syntax error expecting YES or NO.")
+    }
+}
+
+/// `IGNORE=YES` or `IGNORE=NO`.
+fn ignore(cur: &mut Cur) -> Result<bool> {
+    if !cur.match_kw("IGNORE") {
+        return fail("GET DATA", "Syntax error expecting IGNORE.");
+    }
+    yes_no(cur, "GET DATA")
+}
+
+/// `PERCENTAGE=95.0` on `/DATATYPEMIN`: above 50 and up to 100.
+fn type_percent(cur: &mut Cur) -> Result<f64> {
+    cur.match_assign();
+    cur.match_kw("PERCENTAGE");
+    cur.match_assign();
+    match cur.number() {
+        Some(p) if p > 50.0 && p <= 100.0 => Ok(p),
+        _ => fail(
+            "GET DATA",
+            "Syntax error expecting DATATYPEMIN PERCENTAGE= a number above 50 and up to 100.",
+        ),
+    }
+}
+
+/// A variable `GET DATA /TYPE=TXT` reads.
+struct TextVar {
+    name: String,
+    input: Format,
+    output: Format,
+    /// The format is to be worked out from the data.
+    auto: bool,
+    /// Bytes, for a string wider than a format can say.
+    width: Option<u32>,
+}
+
+impl TextVar {
+    fn new(name: &str, input: Format, output: Format) -> Self {
+        TextVar {
+            name: name.to_string(),
+            input,
+            output,
+            auto: false,
+            width: None,
+        }
+    }
+
+    fn auto(name: &str) -> Self {
+        TextVar {
+            auto: true,
+            ..TextVar::new(name, Format::a(255), Format::a(255))
+        }
     }
 }
 
@@ -206,21 +262,20 @@ impl Runtime<'_> {
         cur.match_assign();
         let kind = match cur.word() {
             Some(w) => w.to_ascii_uppercase(),
-            None => return fail(NAME, "Syntax error expecting TXT or ODS."),
+            None => return fail(NAME, "Syntax error expecting XLSX, XLSM, TXT or ODS."),
         };
         end_of_subcommand(cur, NAME)?;
-        if kind.starts_with("XLS") {
+        let excel = matches!(kind.as_str(), "XLSX" | "XLSM");
+        if kind == "XLS" {
             return fail(
                 NAME,
-                format!(
-                    "/TYPE={kind} (Excel) is not supported yet. Save the sheet as CSV and read it with /TYPE=TXT, or as .ods and read it with /TYPE=ODS."
-                ),
+                "/TYPE=XLS (Excel 97-2003) is not supported. Save the workbook as .xlsx and read it with /TYPE=XLSX.",
             );
         }
-        if kind != "TXT" && kind != "ODS" {
+        if !excel && kind != "TXT" && kind != "ODS" {
             return fail(
                 NAME,
-                format!("/TYPE={kind} is not supported. Expecting TXT or ODS."),
+                format!("/TYPE={kind} is not supported. Expecting XLSX, XLSM, TXT or ODS."),
             );
         }
         cur.match_punct('/');
@@ -236,21 +291,27 @@ impl Runtime<'_> {
             },
         };
         end_of_subcommand(cur, NAME)?;
-        if kind == "ODS" {
-            self.get_ods(cmd, cur, &file)
+        if excel || kind == "ODS" {
+            self.get_sheet(cmd, cur, &file, excel)
         } else {
             self.get_txt(cmd, cur, file)
         }
     }
 
-    fn get_ods(&mut self, cmd: &Command, cur: &mut Cur, file: &str) -> Result<()> {
+    /// `/TYPE=XLSX`, `XLSM` and `ODS`.
+    fn get_sheet(&mut self, cmd: &Command, cur: &mut Cur, file: &str, excel: bool) -> Result<()> {
         const NAME: &str = "GET DATA";
-        let mut opts = crate::spreadsheet::SpreadsheetOptions {
+        let mut opts = ExcelOptions {
             path: self.handle_path(file),
             sheet_index: None,
             sheet_name: None,
             cell_range: None,
             readnames: true,
+            type_percent: None,
+            ignore_hidden: false,
+            trim_leading: false,
+            trim_trailing: false,
+            max_width: None,
         };
         while cur.match_punct('/') {
             if cur.match_kw("SHEET") {
@@ -297,23 +358,48 @@ impl Runtime<'_> {
                 };
             } else if cur.match_kw("ASSUMEDSTRWIDTH") {
                 cur.match_assign();
-                integer(cur, NAME, "ASSUMEDSTRWIDTH", 1)?;
-                self.emit_diag(
-                    cmd.line,
-                    "warning",
-                    "GET DATA: ASSUMEDSTRWIDTH was ignored. String widths come from the data.",
-                );
+                opts.max_width = Some(integer(cur, NAME, "ASSUMEDSTRWIDTH", 1)?);
+                if !excel {
+                    self.emit_diag(
+                        cmd.line,
+                        "warning",
+                        "GET DATA: ASSUMEDSTRWIDTH was ignored. String widths come from the data.",
+                    );
+                }
+            } else if excel && cur.match_kw("DATATYPEMIN") {
+                opts.type_percent = Some(type_percent(cur)?);
+            } else if excel && cur.match_kw("HIDDEN") {
+                opts.ignore_hidden = ignore(cur)?;
+            } else if excel && cur.match_kw("LEADINGSPACES") {
+                opts.trim_leading = ignore(cur)?;
+            } else if excel && cur.match_kw("TRAILINGSPACES") {
+                opts.trim_trailing = ignore(cur)?;
             } else {
                 return unknown_subcommand(
                     cur,
                     NAME,
-                    "ASSUMEDSTRWIDTH, SHEET, CELLRANGE, or READNAMES",
+                    if excel {
+                        "SHEET, CELLRANGE, READNAMES, DATATYPEMIN, HIDDEN, LEADINGSPACES, TRAILINGSPACES or ASSUMEDSTRWIDTH"
+                    } else {
+                        "ASSUMEDSTRWIDTH, SHEET, CELLRANGE, or READNAMES"
+                    },
                 );
             }
             end_of_subcommand(cur, NAME)?;
         }
         let bytes = crate::fsio::read_bytes(self.session, &opts.path)?;
-        let (dataset, warnings) = crate::spreadsheet::read_ods(&opts, &bytes)?;
+        let (dataset, warnings) = if excel {
+            crate::excel::read_xlsx(&opts, &bytes)?
+        } else {
+            let opts = crate::spreadsheet::SpreadsheetOptions {
+                path: opts.path,
+                sheet_index: opts.sheet_index,
+                sheet_name: opts.sheet_name,
+                cell_range: opts.cell_range,
+                readnames: opts.readnames,
+            };
+            crate::spreadsheet::read_ods(&opts, &bytes)?
+        };
         self.install_loaded(dataset)?;
         self.pending_warnings = warnings;
         Ok(())
@@ -341,7 +427,8 @@ impl Runtime<'_> {
             get_data: true,
             ..Delimited::default()
         };
-        let mut vars: Vec<(String, Format, Format)> = Vec::new();
+        let mut vars: Vec<TextVar> = Vec::new();
+        let mut percent = 95.0;
         let mut fields: Vec<FixedField> = Vec::new();
         while cur.match_punct('/') {
             if cur.match_kw("ENCODING") {
@@ -426,12 +513,7 @@ impl Runtime<'_> {
                     return fail(NAME, "MULTILINE=YES is not supported.");
                 }
             } else if cur.match_kw("DATATYPEMIN") {
-                // Only matters to AUTO, which /VARIABLES refuses.
-                cur.match_kw("PERCENTAGE");
-                cur.match_assign();
-                if cur.number().is_none() {
-                    return fail(NAME, "Syntax error expecting number.");
-                }
+                percent = type_percent(cur)?;
             } else if cur.match_kw("MAP") {
                 self.emit_diag(
                     cmd.line,
@@ -454,17 +536,33 @@ impl Runtime<'_> {
             return fail(NAME, "Syntax error expecting VARIABLES.");
         }
 
+        delim.skip = skip;
+        delim.nvars = vars.len();
+        let reader = if is_fixed {
+            Reader::Fixed(Fixed {
+                fields,
+                skip,
+                records,
+            })
+        } else {
+            Reader::Delimited(delim)
+        };
+        let reader = self.settle_auto(cmd, &file, &mut vars, reader, percent)?;
+
         let mut dict = Dictionary::default();
         let mut columns = Vec::new();
-        for (name, input, output) in &vars {
-            if dict.by_name(name).is_some() {
-                return fail(NAME, format!("{name} is a duplicate variable name."));
+        for v in &vars {
+            if dict.by_name(&v.name).is_some() {
+                return fail(NAME, format!("{} is a duplicate variable name.", v.name));
             }
-            let mut var = Variable::new(name.clone(), var_type_public(*input));
-            var.print_format = *output;
-            var.write_format = *output;
+            let var_type = v
+                .width
+                .map_or_else(|| var_type_public(v.input), VarType::String);
+            let mut var = Variable::new(v.name.clone(), var_type);
+            var.print_format = v.output;
+            var.write_format = v.output;
             match var.var_type {
-                VarType::Numeric if is_date_format(input) => var.measure = Measure::Nominal,
+                VarType::Numeric if is_date_format(&v.input) => var.measure = Measure::Nominal,
                 VarType::Numeric => var.measure = Measure::Unknown,
                 VarType::String(_) => {
                     var.measure = Measure::Nominal;
@@ -474,24 +572,74 @@ impl Runtime<'_> {
             columns.push(column_for(&var));
             dict.vars.push(var);
         }
-        delim.skip = skip;
-        delim.nvars = vars.len();
         self.install_dataset(dict, columns)?;
-        self.last_reader = Some(if is_fixed {
-            Reader::Fixed(Fixed {
-                fields,
-                skip,
-                records,
-            })
-        } else {
-            Reader::Delimited(delim)
-        });
+        self.last_reader = Some(reader);
         self.set_source(if file.eq_ignore_ascii_case("INLINE") {
             None
         } else {
             Some(file)
         });
         Ok(())
+    }
+
+    /// Give every `AUTO` variable a format, by reading the file once as text.
+    fn settle_auto(
+        &mut self,
+        cmd: &Command,
+        file: &str,
+        vars: &mut [TextVar],
+        mut reader: Reader,
+        percent: f64,
+    ) -> Result<Reader> {
+        const NAME: &str = "GET DATA";
+        if !vars.iter().any(|v| v.auto) {
+            return Ok(reader);
+        }
+        if file.eq_ignore_ascii_case("INLINE") {
+            return fail(
+                NAME,
+                "AUTO needs a file. Give the variables of inline data a format.",
+            );
+        }
+        let bytes = crate::fsio::read_bytes(self.session, self.handle_path(file))?;
+        let mut raw = Dataset::default();
+        for v in vars.iter() {
+            let var = Variable::new(v.name.clone(), VarType::String(32_767));
+            raw.columns.push(column_for(&var));
+            raw.dict.vars.push(var);
+        }
+        // The real read, with these formats, repeats any warning from this one.
+        crate::read_records(
+            &mut raw,
+            &reader,
+            &crate::text_lines(&bytes),
+            self.decimal,
+            file,
+            1,
+            false,
+            &mut Vec::new(),
+        )?;
+        for (v, column) in vars.iter_mut().zip(&raw.columns) {
+            let (true, ColumnValues::Str(values)) = (v.auto, &column.values) else {
+                continue;
+            };
+            let values: Vec<&str> = values.iter().map(|s| s.as_deref().unwrap_or("")).collect();
+            let chosen = crate::auto_format::choose(&v.name, &values, percent, self.decimal);
+            v.input = chosen.format;
+            v.output = chosen.format;
+            if chosen.format.is_string() {
+                v.width = Some(chosen.width);
+            }
+            if let Reader::Fixed(fixed) = &mut reader {
+                for field in fixed.fields.iter_mut().filter(|f| f.name == v.name) {
+                    field.format = Format::new(chosen.format.kind, field.format.width, 0);
+                }
+            }
+            if let Some(note) = chosen.note {
+                self.emit_diag(cmd.line, "warning", &format!("{NAME}: {note}"));
+            }
+        }
+        Ok(reader)
     }
 
     fn warn_importcases(&mut self, cmd: &Command) {
@@ -702,20 +850,8 @@ fn shorten_names(data: &mut Dataset) {
     }
 }
 
-fn refuse_auto(var: &str, next: &str) -> Result<()> {
-    if next.eq_ignore_ascii_case("AUTO") {
-        return fail(
-            "GET DATA",
-            format!(
-                "AUTO is not supported yet. Give {var} a format, such as F8.2 for a number or A20 for a string."
-            ),
-        );
-    }
-    Ok(())
-}
-
 /// `name format` pairs, up to the next subcommand.
-fn delimited_fields(cur: &mut Cur, vars: &mut Vec<(String, Format, Format)>) -> Result<()> {
+fn delimited_fields(cur: &mut Cur, vars: &mut Vec<TextVar>) -> Result<()> {
     while !cur.at_end() && !cur.peek_punct('/') {
         let Some(name) = cur.word() else {
             return fail("GET DATA", "Syntax error expecting variable name.");
@@ -726,24 +862,23 @@ fn delimited_fields(cur: &mut Cur, vars: &mut Vec<(String, Format, Format)>) -> 
                 format!("Syntax error expecting a format after {name}, such as F8.2 or A20."),
             );
         };
-        refuse_auto(name, spec)?;
+        if spec.eq_ignore_ascii_case("AUTO") {
+            vars.push(TextVar::auto(name));
+            continue;
+        }
         let mut input = parse_format_word(spec)
             .map_err(|e| Error::semantic(format!("GET DATA: {name}: {e}")))?;
         if input.width == 0 {
             input.width = default_input_width(input.kind);
         }
-        vars.push((name.to_string(), input, output_format_from_input(input)));
+        vars.push(TextVar::new(name, input, output_format_from_input(input)));
     }
     Ok(())
 }
 
 /// `[/record] name first-last format`. Columns count from 0, unlike `DATA
 /// LIST`. A `/` that isn't followed by a number starts the next subcommand.
-fn fixed_fields(
-    cur: &mut Cur,
-    records: usize,
-    vars: &mut Vec<(String, Format, Format)>,
-) -> Result<Vec<FixedField>> {
+fn fixed_fields(cur: &mut Cur, records: usize, vars: &mut Vec<TextVar>) -> Result<Vec<FixedField>> {
     const NAME: &str = "GET DATA";
     let mut fields = Vec::new();
     let mut record = 1;
@@ -795,9 +930,12 @@ fn fixed_fields(
                 format!("Syntax error expecting a format after the columns of {name}."),
             );
         };
-        refuse_auto(name, spec)?;
-        let given =
-            parse_format_word(spec).map_err(|e| Error::semantic(format!("{NAME}: {name}: {e}")))?;
+        let auto = spec.eq_ignore_ascii_case("AUTO");
+        let given = if auto {
+            Format::a(0)
+        } else {
+            parse_format_word(spec).map_err(|e| Error::semantic(format!("{NAME}: {name}: {e}")))?
+        };
         let width = last - first + 1;
         let Ok(input_width) = u8::try_from(width) else {
             return fail(
@@ -813,7 +951,11 @@ fn fixed_fields(
         } else {
             given
         };
-        vars.push((name.to_string(), input, output));
+        vars.push(if auto {
+            TextVar::auto(name)
+        } else {
+            TextVar::new(name, input, output)
+        });
         fields.push(FixedField {
             name: name.to_string(),
             record,

@@ -37,6 +37,13 @@ pub fn write_bytes(ds: &Dataset) -> Result<Vec<u8>> {
 
 /// Write a system file with the requested compression.
 pub fn write_bytes_with(ds: &Dataset, compression: Compression) -> Result<Vec<u8>> {
+    let widened;
+    let ds = if fits_encoding(ds, dictionary_encoding(ds)) {
+        ds
+    } else {
+        widened = as_utf8(ds);
+        &widened
+    };
     let layout = Layout::build(ds)?;
     let enc = dictionary_encoding(ds);
     let mut out = Vec::new();
@@ -84,6 +91,54 @@ fn dictionary_encoding(ds: &Dataset) -> &'static Encoding {
         return WINDOWS_1252;
     }
     Encoding::for_label(ds.dict.encoding.as_bytes()).unwrap_or(WINDOWS_1252)
+}
+
+/// Whether the encoding can hold every string in the dataset. One that can't
+/// would write `&#26085;` in place of the character.
+fn fits_encoding(ds: &Dataset, enc: &'static Encoding) -> bool {
+    let ok = |s: &str| s.is_ascii() || !enc.encode(s).2;
+    let dict = &ds.dict;
+    if enc == encoding_rs::UTF_8 {
+        return true;
+    }
+    ok(&dict.file_label)
+        && dict.documents.iter().all(|s| ok(s))
+        && dict.mrsets.iter().all(|m| ok(&m.name) && ok(&m.label))
+        && dict.vars.iter().all(|v| {
+            ok(&v.name)
+                && ok(&v.label)
+                && v.value_labels.iter().all(|set| {
+                    set.labels.iter().all(|(value, label)| {
+                        ok(label) && !matches!(value, Value::Str(s) if !ok(s))
+                    })
+                })
+        })
+        && ds.columns.iter().all(|c| match &c.values {
+            ColumnValues::Str(values) => values.iter().flatten().all(|s| ok(s)),
+            ColumnValues::Num(_) => true,
+        })
+}
+
+/// The same data as UTF-8, with strings wide enough to lose nothing.
+fn as_utf8(ds: &Dataset) -> Dataset {
+    let mut ds = ds.clone();
+    ds.dict.encoding = "UTF-8".to_string();
+    for (var, column) in ds.dict.vars.iter_mut().zip(&ds.columns) {
+        if let (VarType::String(width), ColumnValues::Str(values)) =
+            (&mut var.var_type, &column.values)
+        {
+            let longest = values.iter().flatten().map(|s| s.trim_end().len()).max();
+            let wanted = (longest.unwrap_or(0) as u32).min(32_767);
+            if wanted > *width {
+                *width = wanted;
+                if var.print_format.kind == stubhead_core::FormatKind::A {
+                    var.print_format.width = wanted.min(255) as u8;
+                    var.write_format = var.print_format;
+                }
+            }
+        }
+    }
+    ds
 }
 
 fn codepage_for(enc: &'static Encoding) -> i32 {
@@ -1016,6 +1071,29 @@ mod tests {
             },
         ];
         ds
+    }
+
+    #[test]
+    fn text_the_code_page_cannot_hold_is_written_as_utf8() {
+        let mut ds = Dataset::default();
+        let mut var = Variable::new("t", VarType::String(4));
+        var.label = "city".into();
+        ds.dict.vars.push(var);
+        ds.dict.n_cases = 2;
+        ds.columns.push(Column {
+            values: ColumnValues::Str(vec![Some("café".into()), Some("日本".into())]),
+        });
+        let back = crate::read_bytes(&write_bytes(&ds).unwrap()).unwrap();
+        assert_eq!(back.dict.encoding.to_uppercase(), "UTF-8");
+        let ColumnValues::Str(got) = &back.columns[0].values else {
+            panic!("string column");
+        };
+        let got: Vec<&str> = got.iter().flatten().map(|s| s.trim_end()).collect();
+        assert_eq!(got, ["café", "日本"]);
+        // Western text keeps the default code page.
+        ds.columns[0].values = ColumnValues::Str(vec![Some("café".into()), None]);
+        let back = crate::read_bytes(&write_bytes(&ds).unwrap()).unwrap();
+        assert_ne!(back.dict.encoding.to_uppercase(), "UTF-8");
     }
 
     #[test]

@@ -289,25 +289,18 @@ pub fn format_num_with_opts(
         FormatKind::Comma => fixed(value, w, d, '.', Some(','), None, None, leadzero),
         FormatKind::Dot => fixed(value, w, d, ',', Some('.'), None, None, leadzero),
         FormatKind::Dollar => fixed(value, w, d, '.', Some(','), Some('$'), None, leadzero),
-        FormatKind::Pct => fixed(
-            value * 100.0,
-            w,
-            d,
-            '.',
-            Some(','),
-            None,
-            Some('%'),
-            leadzero,
-        ),
+        FormatKind::Pct => fixed(value, w, d, '.', Some(','), None, Some('%'), leadzero),
         FormatKind::N => fixed(value, w, d, '.', Some(','), None, None, leadzero),
         FormatKind::Cca | FormatKind::Ccb | FormatKind::Ccc | FormatKind::Ccd | FormatKind::Cce => {
             let spec = custom_currency.unwrap_or(",,,");
             format_custom_currency(value, w, d, spec, leadzero)
         }
         FormatKind::Adate => format_spss_date(value, format.kind, w),
-        FormatKind::Date | FormatKind::Edate | FormatKind::SDate | FormatKind::DateTime => {
-            format_spss_date(value, format.kind, w)
-        }
+        FormatKind::Date
+        | FormatKind::Edate
+        | FormatKind::SDate
+        | FormatKind::DateTime
+        | FormatKind::YmdHms => format_spss_date(value, format.kind, w),
         FormatKind::Time => format_spss_time(value, w, d),
         FormatKind::Wkday => {
             const DAYS: &[&str] = &[
@@ -394,7 +387,7 @@ pub fn format_num_with_opts(
 // SPSS epoch: day 0 = 1582-10-14 (Gregorian calendar day 1 = 1582-10-15 = 86400s).
 const SPSS_EPOCH_DAYS: i64 = -141_428; // days_from_civil(1582, 10, 14)
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
@@ -422,6 +415,37 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 const MONTHS_ABBR: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
+
+pub(crate) fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// A month spelt out or cut to three letters (`Dec`, `december`).
+pub(crate) fn month_number(s: &str) -> Option<u32> {
+    const FULL: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let lower = s.to_ascii_lowercase();
+    FULL.iter()
+        .position(|m| lower == *m || lower == m[..3])
+        .map(|i| i as u32 + 1)
+}
 
 fn parse_month_name(s: &str) -> Option<u32> {
     let up = s.to_ascii_uppercase();
@@ -479,6 +503,7 @@ pub fn parse_formatted_value(raw: &str, fmt: Format, decimal: char) -> (f64, Opt
         | FormatKind::Adate
         | FormatKind::Edate
         | FormatKind::SDate
+        | FormatKind::YmdHms
         | FormatKind::DateTime => {
             if let Some(secs) = parse_date_string(trimmed, fmt.kind) {
                 (secs, None)
@@ -658,11 +683,15 @@ pub fn parse_date_string(raw: &str, kind: FormatKind) -> Option<f64> {
         let c: i64 = parts[2].parse().ok()?;
         match kind {
             FormatKind::Adate => (expand_year(c), a as u32, b as u32),
-            FormatKind::SDate => (expand_year(a), b as u32, c as u32),
+            FormatKind::SDate | FormatKind::YmdHms => (expand_year(a), b as u32, c as u32),
             _ => (expand_year(c), b as u32, a as u32),
         }
     };
 
+    // PSPP lets the month and day run one past either end, and nothing more.
+    if month > 13 || day > 31 {
+        return None;
+    }
     let days = days_from_civil(year, month, day) - SPSS_EPOCH_DAYS;
     let mut secs = (days as f64) * 86_400.0;
     if parts.len() >= 5 {
@@ -715,6 +744,10 @@ fn format_spss_date(secs: f64, kind: FormatKind, width: usize) -> String {
                 format!("{d:02}-{mon}-{:02}", y.rem_euclid(100))
             }
         }
+        FormatKind::YmdHms if width >= 19 => {
+            format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+        }
+        FormatKind::YmdHms => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}"),
         FormatKind::DateTime => format!("{d:02}-{mon}-{y:04} {hh:02}:{mm:02}:{ss:02}"),
         _ => format!("{d:02}-{mon}-{y:04}"),
     };

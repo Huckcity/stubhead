@@ -68,6 +68,8 @@ fn reads_are_refused_for_every_command_family() {
         format!("GET FILE={sav}."),
         format!("IMPORT FILE={sav}."),
         format!("GET DATA /TYPE=ODS /FILE={}.", quoted(&ods)),
+        format!("GET DATA /TYPE=XLSX /FILE={}.", quoted(&ods)),
+        format!("GET DATA /TYPE=TXT /FILE={txt} /VARIABLES=a AUTO."),
         format!("DATA LIST FILE={txt} LIST /a b.\nLIST."),
         format!("INPUT PROGRAM.\nDATA LIST FILE={txt} LIST /a b.\nEND INPUT PROGRAM.\nLIST."),
         format!("APPLY DICTIONARY FROM {sav}."),

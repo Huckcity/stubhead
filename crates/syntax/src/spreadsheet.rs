@@ -1,4 +1,5 @@
-//! ODS (OpenDocument Spreadsheet) reader for `GET DATA /TYPE=ODS`.
+//! ODS (OpenDocument Spreadsheet) reader for `GET DATA /TYPE=ODS`, and the ZIP
+//! and naming code it shares with [`crate::excel`].
 //!
 //! Zero external dependencies: includes a self-contained ZIP central-directory
 //! reader, RFC 1951 DEFLATE decompressor, and minimal ODS `content.xml` parser.
@@ -27,7 +28,8 @@ struct OdsCell {
 
 /// Parse an ODS workbook already read from `opts.path`.
 pub fn read_ods(opts: &SpreadsheetOptions, bytes: &[u8]) -> Result<(Dataset, Vec<String>)> {
-    let xml_bytes = zip_extract_member(bytes, "content.xml")
+    let xml_bytes = Zip::open(bytes)
+        .and_then(|zip| zip.read("content.xml").ok().flatten())
         .ok_or_else(|| Error::semantic(format!("ODS file {} missing content.xml", opts.path)))?;
     let xml = String::from_utf8_lossy(&xml_bytes);
     let tables = parse_ods_tables(&xml);
@@ -236,7 +238,7 @@ pub fn parse_cell_range(spec: &str) -> Option<((usize, usize), (usize, usize))> 
     ))
 }
 
-fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
+pub(crate) fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
     let mut col = 0usize;
     let mut row_start = 0usize;
     for (i, ch) in s.char_indices() {
@@ -257,7 +259,7 @@ fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
     Some((row - 1, col - 1))
 }
 
-fn col_index_to_letters(mut col: usize) -> String {
+pub(crate) fn col_index_to_letters(mut col: usize) -> String {
     let mut chars = Vec::new();
     loop {
         chars.push((b'A' + (col % 26) as u8) as char);
@@ -289,7 +291,39 @@ fn sanitize_var_name(raw: &str) -> String {
     }
 }
 
-fn make_unique_name(base: &str, used_lower: &[String]) -> String {
+/// Turn a spreadsheet header into a variable name the way SPSS does: drop the
+/// spaces and other characters a name can't hold, and put `@` before a first
+/// character that can't start one. `None` if nothing usable is left.
+pub(crate) fn valid_var_name(raw: &str) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || "._$#@".contains(*c))
+        .collect();
+    let kept = kept.trim_matches('.');
+    let first = kept.chars().next()?;
+    if !kept.contains(char::is_alphanumeric) {
+        return None;
+    }
+    const RESERVED: [&str; 13] = [
+        "ALL", "AND", "BY", "EQ", "GE", "GT", "LE", "LT", "NE", "NOT", "OR", "TO", "WITH",
+    ];
+    let reserved = RESERVED.iter().any(|w| w.eq_ignore_ascii_case(kept));
+    let mut name = if first.is_alphabetic() || first == '@' {
+        kept.to_string()
+    } else {
+        format!("@{kept}")
+    };
+    if reserved {
+        name.insert(0, '@');
+    }
+    // 64 bytes, less room for a suffix that tells two apart.
+    while name.len() > 60 {
+        name.pop();
+    }
+    Some(name.trim_end_matches('.').to_string())
+}
+
+pub(crate) fn make_unique_name(base: &str, used_lower: &[String]) -> String {
     if !used_lower.contains(&base.to_ascii_lowercase()) {
         return base.to_string();
     }
@@ -354,7 +388,7 @@ fn parse_ods_rows(body: &str) -> Vec<Vec<OdsCell>> {
         let repeat = xml_attr(open_tag, "table:number-rows-repeated")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)
-            .min(2048);
+            .min(1 << 20);
         if open_tag.ends_with("/>") {
             for _ in 0..repeat {
                 rows.push(Vec::new());
@@ -465,7 +499,7 @@ fn parse_ods_cells(row_xml: &str) -> Vec<OdsCell> {
         if cell.empty && repeat > 256 {
             continue;
         }
-        let cap = repeat.min(256);
+        let cap = repeat.min(16_384);
         for _ in 0..cap {
             cells.push(cell.clone());
         }
@@ -522,12 +556,41 @@ fn strip_xml_tags(s: &str) -> String {
     xml_unescape(&out)
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+/// Replace the five named entities and character references, once each:
+/// `&amp;lt;` is the text `&lt;`.
+pub(crate) fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let known = rest.find(';').and_then(|end| {
+            let c = match &rest[1..end] {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                name => {
+                    let code = name.strip_prefix('#')?;
+                    let code = match code.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => code.parse().ok()?,
+                    };
+                    char::from_u32(code)?
+                }
+            };
+            Some((c, end + 1))
+        });
+        let (c, len) = known.unwrap_or(('&', 1));
+        out.push(c);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -541,51 +604,128 @@ fn u32_le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-fn zip_extract_member(zip: &[u8], wanted: &str) -> Option<Vec<u8>> {
-    // Locate End of Central Directory record (PK\x05\x06).
-    let min_pos = zip.len().saturating_sub(65_557);
-    let mut eocd = None;
-    for pos in (min_pos..=zip.len().saturating_sub(22)).rev() {
-        if zip[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
-            eocd = Some(pos);
-            break;
-        }
-    }
-    let eocd = eocd?;
-    let cd_entries = u16_le(zip, eocd + 10) as usize;
-    let cd_offset = u32_le(zip, eocd + 16) as usize;
+fn u64_le(b: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
+}
 
-    let mut p = cd_offset;
-    for _ in 0..cd_entries {
-        if p + 46 > zip.len() || zip[p..p + 4] != [0x50, 0x4b, 0x01, 0x02] {
-            break;
-        }
-        let method = u16_le(zip, p + 10);
-        let comp_size = u32_le(zip, p + 20) as usize;
-        let name_len = u16_le(zip, p + 28) as usize;
-        let extra_len = u16_le(zip, p + 30) as usize;
-        let comment_len = u16_le(zip, p + 32) as usize;
-        let lfh_offset = u32_le(zip, p + 42) as usize;
-        let name = std::str::from_utf8(zip.get(p + 46..p + 46 + name_len)?).ok()?;
-        if name == wanted {
-            if lfh_offset + 30 > zip.len()
-                || zip[lfh_offset..lfh_offset + 4] != [0x50, 0x4b, 0x03, 0x04]
-            {
+struct ZipEntry {
+    name: String,
+    method: u16,
+    crc: u32,
+    packed: usize,
+    size: usize,
+    offset: usize,
+}
+
+/// The members of a ZIP archive, from its central directory.
+pub(crate) struct Zip<'a> {
+    bytes: &'a [u8],
+    entries: Vec<ZipEntry>,
+}
+
+/// A member bigger than this once unpacked is refused.
+const MAX_MEMBER: usize = 4 << 30;
+
+impl<'a> Zip<'a> {
+    pub(crate) fn open(bytes: &'a [u8]) -> Option<Self> {
+        // Locate End of Central Directory record (PK\x05\x06).
+        let last = bytes.len().checked_sub(22)?;
+        let eocd = (bytes.len().saturating_sub(65_557)..=last)
+            .rev()
+            .find(|p| bytes[*p..].starts_with(b"PK\x05\x06"))?;
+        let count = u16_le(bytes, eocd + 10) as usize;
+        let mut p = u32_le(bytes, eocd + 16) as usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let head = bytes.get(p..p.checked_add(46)?)?;
+            if !head.starts_with(b"PK\x01\x02") {
                 return None;
             }
-            let l_name_len = u16_le(zip, lfh_offset + 26) as usize;
-            let l_extra_len = u16_le(zip, lfh_offset + 28) as usize;
-            let data_start = lfh_offset + 30 + l_name_len + l_extra_len;
-            let payload = zip.get(data_start..data_start + comp_size)?;
-            return match method {
-                0 => Some(payload.to_vec()),
-                8 => inflate_raw(payload),
-                _ => None,
-            };
+            let name_len = u16_le(head, 28) as usize;
+            let extra_len = u16_le(head, 30) as usize;
+            let name = bytes.get(p + 46..p + 46 + name_len)?;
+            let mut extra = bytes.get(p + 46 + name_len..p + 46 + name_len + extra_len)?;
+            let mut size = u64::from(u32_le(head, 24));
+            let mut packed = u64::from(u32_le(head, 20));
+            let mut offset = u64::from(u32_le(head, 42));
+            // Fields that don't fit in 32 bits (or that a streaming writer
+            // didn't try to fit) are in the ZIP64 extra field, in this order.
+            while extra.len() >= 4 {
+                let len = u16_le(extra, 2) as usize;
+                let body = extra.get(4..4 + len)?;
+                if u16_le(extra, 0) == 1 {
+                    let mut wide = body;
+                    for field in [&mut size, &mut packed, &mut offset] {
+                        if *field == u64::from(u32::MAX) {
+                            *field = u64_le(wide)?;
+                            wide = &wide[8..];
+                        }
+                    }
+                }
+                extra = &extra[4 + len..];
+            }
+            entries.push(ZipEntry {
+                // Some writers use backslashes.
+                name: String::from_utf8_lossy(name).replace('\\', "/"),
+                method: u16_le(head, 10),
+                crc: u32_le(head, 16),
+                packed: usize::try_from(packed).ok()?,
+                size: usize::try_from(size).ok()?,
+                offset: usize::try_from(offset).ok()?,
+            });
+            p += 46 + name_len + extra_len + u16_le(head, 32) as usize;
         }
-        p += 46 + name_len + extra_len + comment_len;
+        Some(Zip { bytes, entries })
     }
-    None
+
+    /// One member unpacked and checked, or `None` if there is no such member.
+    pub(crate) fn read(&self, wanted: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+        let Some(entry) = self.entries.iter().find(|e| e.name == wanted).or_else(|| {
+            // Part names don't differ by case alone.
+            self.entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(wanted))
+        }) else {
+            return Ok(None);
+        };
+        if entry.size > MAX_MEMBER {
+            return Err(format!("{wanted} is too big to read"));
+        }
+        let unpacked = || {
+            let start = entry.offset;
+            let head = self.bytes.get(start..start.checked_add(30)?)?;
+            if !head.starts_with(b"PK\x03\x04") {
+                return None;
+            }
+            let data = start + 30 + u16_le(head, 26) as usize + u16_le(head, 28) as usize;
+            let payload = self.bytes.get(data..data.checked_add(entry.packed)?)?;
+            match entry.method {
+                0 => Some(payload.to_vec()),
+                8 => inflate_raw(payload, entry.size),
+                _ => None,
+            }
+        };
+        unpacked()
+            .filter(|out| out.len() == entry.size && crc32(out) == entry.crc)
+            .map(Some)
+            .ok_or_else(|| format!("{wanted} can't be unpacked"))
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (0..8).fold(i as u32, |c, _| {
+            if c & 1 == 1 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            }
+        });
+    }
+    !data.iter().fold(!0u32, |crc, b| {
+        table[((crc ^ u32::from(*b)) & 0xff) as usize] ^ (crc >> 8)
+    })
 }
 
 struct BitReader<'a> {
@@ -692,7 +832,9 @@ impl HuffTable {
     }
 }
 
-fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
+/// `limit` is the size the archive declares; a stream that goes past it is
+/// damaged or a bomb.
+fn inflate_raw(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -779,6 +921,9 @@ fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
                     let sym = lit_tbl.decode(&mut br)?;
                     if sym < 256 {
                         out.push(sym as u8);
+                        if out.len() > limit {
+                            return None;
+                        }
                     } else if sym == 256 {
                         break;
                     } else {
@@ -791,6 +936,9 @@ fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
                         if dist == 0 || dist > out.len() {
                             return None;
                         }
+                        if out.len() + len > limit {
+                            return None;
+                        }
                         for _ in 0..len {
                             let b = out[out.len() - dist];
                             out.push(b);
@@ -799,6 +947,9 @@ fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             _ => return None,
+        }
+        if out.len() > limit {
+            return None;
         }
         if bfinal == 1 {
             break;

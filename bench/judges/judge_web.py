@@ -1039,9 +1039,9 @@ def run_suite(json_out: str | None) -> int:
             cmp_lower = cmp_html.lower()
             required_scoreboard_tokens = [
                 "340",
-                "291",
+                "303",
                 "532",
-                "54.7%",
+                "57.0%",
                 "1,885",
                 "50",
                 "62",

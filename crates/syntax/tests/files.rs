@@ -115,8 +115,8 @@ fn a_file_type_we_cannot_read_or_write_stops_the_job() {
     let csv = dir.path("o.csv");
     for (cmd, want) in [
         (
-            "GET DATA /TYPE=XLSX /FILE='x.xlsx' /SHEET=NAME 'S'",
-            "(Excel) is not supported",
+            "GET DATA /TYPE=XLS /FILE='x.xls' /SHEET=NAME 'S'",
+            "Save the workbook as .xlsx",
         ),
         (
             "GET DATA /TYPE=ODBC /CONNECT='x'",
@@ -212,7 +212,7 @@ fn get_data_txt_refuses_what_it_does_not_know() {
     for (rest, want) in [
         ("/VARIABELS=a F1", "expecting VARIABLES"),
         ("/DELIMITERS=','", "expecting VARIABLES"),
-        ("/VARIABLES=a AUTO b AUTO /MAP", "AUTO is not supported"),
+        ("/DATATYPEMIN PERCENTAGE=20 /VARIABLES=a AUTO", "above 50"),
         ("/VARIABLES=a F1 a F1", "duplicate variable name"),
         ("/VARIABLES=a", "expecting a format"),
         ("/ARRANGEMENT=FIXED /VARIABLES=a F1", "expecting columns"),
@@ -225,6 +225,57 @@ fn get_data_txt_refuses_what_it_does_not_know() {
         let e = run_err(&format!("GET DATA /TYPE=TXT /FILE='{file}' {rest}. LIST."));
         assert!(e.contains(want), "{rest}: {e}");
     }
+}
+
+/// What the SPSS Text Wizard has pasted since version 24.
+#[test]
+fn auto_formats_come_from_the_data() {
+    let dir = Dir::new("auto");
+    let mut text = "\u{feff}7,2026-12-27,\"1,200.50\",café,27/12/2026\n".to_string();
+    text.push_str("8,2026-12-28,900,\"a, b\",28/12/2026\n");
+    let file = dir.write("t.csv", &text);
+    let vars = "id AUTO d AUTO amt AUTO note AUTO uk AUTO";
+    let out = run(&format!(
+        "GET DATA /TYPE=TXT /FILE='{file}' /DELIMITERS=',' /QUALIFIER='\"'
+  /LEADINGSPACES IGNORE=YES /DATATYPEMIN PERCENTAGE=95.0 /VARIABLES={vars}. LIST."
+    ));
+    assert_eq!(
+        last_list(&out),
+        "id,d,amt,note,uk\n7,2026/12/27,\"1,200.50\",café,27.12.2026\n8,2026/12/28,900.00,\"a, b\",28.12.2026"
+    );
+    let fixed = dir.write("f.txt", "001ab 1.5\n002cd22.5\n003ef   .\n");
+    let out = run(&format!(
+        "GET DATA /TYPE=TXT /FILE='{fixed}' /ARRANGEMENT=FIXED /VARIABLES=n 0-2 AUTO s 3-4 AUTO x 5-8 AUTO. LIST."
+    ));
+    assert_eq!(last_list(&out), "n,s,x\n1,ab,1.5\n2,cd,22.5\n3,ef,.");
+    let e = run_err(
+        "GET DATA /TYPE=TXT /FILE=INLINE /VARIABLES=a AUTO. BEGIN DATA\n1\nEND DATA. LIST.",
+    );
+    assert!(e.contains("AUTO needs a file"), "{e}");
+}
+
+/// Month 25 used to be counted on into the following years.
+#[test]
+fn a_date_that_does_not_exist_is_missing() {
+    let out = run("DATA LIST LIST NOTABLE /d (ADATE10).
+BEGIN DATA
+12/25/2026
+25/12/2026
+END DATA.
+LIST.");
+    assert_eq!(last_list(&out), "d\n12/25/2026\n.");
+}
+
+/// PCT adds a percent sign; it doesn't multiply. 45% used to print *****.
+#[test]
+fn a_percentage_prints_as_it_was_typed() {
+    let out = run("DATA LIST LIST NOTABLE /p (PCT5.0) q (F8.2).
+BEGIN DATA
+45% 12.5
+END DATA.
+FORMATS q (PCT8.1).
+LIST.");
+    assert_eq!(last_list(&out), "p,q\n45%,12.5%");
 }
 
 #[test]

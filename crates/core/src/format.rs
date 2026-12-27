@@ -267,7 +267,7 @@ impl Format {
                 None,
             )),
             FormatKind::Pct => Ok(format_fixed(
-                value * 100.0,
+                value,
                 self.width as usize,
                 self.decimals as usize,
                 '.',

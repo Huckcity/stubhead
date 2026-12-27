@@ -17,10 +17,12 @@ use stubhead_core::{
 };
 
 pub mod aggregate;
+mod auto_format;
 pub mod combine;
 pub mod commands;
 pub mod crosstabs_ext;
 pub mod examine_ext;
+pub mod excel;
 pub mod expr;
 pub mod factor_matrix;
 pub mod files;
@@ -619,17 +621,7 @@ impl<'a> Runtime<'a> {
             }
             Source::TextFile { path, .. } => {
                 let text = fsio::read_bytes(self.session, &path)?;
-                let text = String::from_utf8_lossy(&text)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n");
-                // The newline that ends the last record does not start
-                // another one: `split` would read a phantom all-blank case.
-                let body = text.strip_suffix('\n').unwrap_or(&text);
-                let lines: Vec<String> = if body.is_empty() && text.is_empty() {
-                    Vec::new()
-                } else {
-                    body.split('\n').map(|l| l.to_string()).collect()
-                };
+                let lines = text_lines(&text);
                 let reader = self.last_reader.clone().ok_or_else(|| {
                     Error::semantic("DATA LIST has no field specification".to_string())
                 })?;
@@ -1742,7 +1734,23 @@ pub fn retain_cases(data: &mut Dataset, keep: &[bool]) {
 // ---------------------------------------------------------------------------
 // Data reading
 
-fn infer_unknown_measures(data: &mut Dataset) {
+/// The lines of a text file, without a byte-order mark.
+pub(crate) fn text_lines(bytes: &[u8]) -> Vec<String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = String::from_utf8_lossy(bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    // The newline that ends the last record does not start another one:
+    // `split` would read a phantom all-blank case.
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    if body.is_empty() && text.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').map(str::to_string).collect()
+    }
+}
+
+pub(crate) fn infer_unknown_measures(data: &mut Dataset) {
     for (idx, var) in data.dict.vars.iter_mut().enumerate() {
         if var.measure != stubhead_core::Measure::Unknown {
             continue;
@@ -1808,7 +1816,7 @@ fn infer_unknown_measures(data: &mut Dataset) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_records(
+pub(crate) fn read_records(
     data: &mut Dataset,
     reader: &Reader,
     lines: &[String],

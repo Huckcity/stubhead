@@ -91,7 +91,7 @@ test("try-links on the syntax page name presets the workbench knows", () => {
 });
 
 const BEACON_SRC = "https://static.cloudflareinsights.com/beacon.min.js";
-const COUNTED_PAGES = ["index.html", "open-sav-file.html", "compare.html", "migrate.html", "download.html", "support.html"];
+const COUNTED_PAGES = ["index.html", "open-sav-file.html", "run-spss-syntax-online.html", "compare.html", "migrate.html", "download.html", "support.html"];
 
 test("public pages load no third-party script except the cookieless counter", () => {
   const publicDir = join(import.meta.dir, "public");

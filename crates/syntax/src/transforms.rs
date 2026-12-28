@@ -17,7 +17,6 @@ use stubhead_core::{
 
 use crate::commands::{Cur, range_names};
 use crate::expr::Val;
-use crate::format::parse_date_string;
 use crate::{CountPat, Instr, RecodeCmd, RecodeFrom, RecodeSpec, RecodeTo, Runtime, add_variable};
 
 /// A `#name` variable: usable by transformations, never part of the file.
@@ -96,7 +95,7 @@ fn number(cur: &mut Cur, name: &str, quoted: Option<Format>) -> Result<f64> {
             .trim()
             .parse::<f64>()
             .ok()
-            .or_else(|| parse_date_string(s, format.kind))
+            .or_else(|| crate::dates::parse(s, format.kind, '.'))
             .ok_or_else(|| err(format!("{name}: '{s}' is not a valid value here.")));
     }
     let sign = if cur.match_punct('-') {

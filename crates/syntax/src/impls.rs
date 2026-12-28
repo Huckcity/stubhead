@@ -11,6 +11,7 @@ use crate::commands::{
     Cur, default_input_width, keyword_matches, output_format_from_input, parse_format_word,
     parse_var_list, spec_string,
 };
+use crate::encoding::TextEncoding;
 use crate::expr::{self, Eval, Expr, Val};
 use crate::format::{format_cell, format_num};
 use crate::{
@@ -69,6 +70,7 @@ impl<'a> Runtime<'a> {
         let mut skip = 0usize;
         let mut declared_records = 1usize;
         let mut file_ref: Option<String> = None;
+        let mut encoding: Option<TextEncoding> = None;
         let mut delim_cfg = Delimited {
             soft: " \t".to_string(),
             hard: if self.decimal == ',' {
@@ -81,6 +83,7 @@ impl<'a> Runtime<'a> {
             span: false,
             nvars: 0,
             get_data: false,
+            inputs: Vec::new(),
         };
 
         loop {
@@ -128,6 +131,7 @@ impl<'a> Runtime<'a> {
                     span: false,
                     nvars: 0,
                     get_data: false,
+                    inputs: Vec::new(),
                 };
                 continue;
             }
@@ -141,8 +145,7 @@ impl<'a> Runtime<'a> {
                 continue;
             }
             if cur.match_id("ENCODING") {
-                cur.match_assign();
-                let _ = cur.string();
+                encoding = Some(encoding_name(&mut cur, "DATA LIST")?);
                 continue;
             }
             if cur.match_id("FIXED") {
@@ -193,6 +196,7 @@ impl<'a> Runtime<'a> {
             }
             let fields = self.parse_free_vars(&mut cur)?;
             delim_cfg.nvars = fields.len();
+            delim_cfg.inputs = fields.iter().map(|(_, input, _)| *input).collect();
             let show_table = table_opt.unwrap_or(!free) && !notable;
             if fields.is_empty() {
                 return Err(Error::syntax(
@@ -227,7 +231,7 @@ impl<'a> Runtime<'a> {
             }
             self.install_dataset(dict, columns)?;
             self.last_reader = Some(Reader::Delimited(delim_cfg));
-            self.set_source(file_ref);
+            self.set_source(file_ref, encoding);
             if show_table {
                 let title = format!("Reading free-form data from {}.", self.active_file_name());
                 let mut table = Table::new(title, vec!["Variable".into(), "Format".into()]);
@@ -286,7 +290,7 @@ impl<'a> Runtime<'a> {
                 skip,
                 records,
             }));
-            self.set_source(file_ref);
+            self.set_source(file_ref, encoding);
             if !notable {
                 let title = format!(
                     "Reading {} record{} from {}.",
@@ -538,7 +542,7 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    pub(crate) fn set_source(&mut self, file_ref: Option<String>) {
+    pub(crate) fn set_source(&mut self, file_ref: Option<String>, encoding: Option<TextEncoding>) {
         match file_ref {
             None => {
                 self.source = Source::InlineNext;
@@ -549,12 +553,14 @@ impl<'a> Runtime<'a> {
                     self.source = Source::TextFile {
                         path: handle.path.clone(),
                         display: handle.name.clone(),
+                        encoding: encoding.or(handle.encoding),
                     };
                 } else {
                     // PSPP names a file (not a handle) as `name'.
                     self.source = Source::TextFile {
                         display: format!("`{reference}'"),
                         path: reference,
+                        encoding,
                     };
                 }
             }
@@ -595,6 +601,7 @@ impl<'a> Runtime<'a> {
         };
         let mut path = name.clone();
         let mut mode = FileMode::Text;
+        let mut encoding = None;
         while !cur.at_end() {
             cur.match_punct('/');
             if cur.match_id("NAME") {
@@ -611,12 +618,21 @@ impl<'a> Runtime<'a> {
                 {
                     mode = FileMode::Binary;
                 }
+            } else if cur.match_id("ENCODING") {
+                encoding = Some(encoding_name(&mut cur, "FILE HANDLE")?);
             } else {
                 cur.next();
             }
         }
-        self.handles
-            .insert(name.to_ascii_uppercase(), FileHandle { name, path, mode });
+        self.handles.insert(
+            name.to_ascii_uppercase(),
+            FileHandle {
+                name,
+                path,
+                mode,
+                encoding,
+            },
+        );
         Ok(())
     }
 
@@ -1038,6 +1054,20 @@ impl<'a> Runtime<'a> {
                 {
                     self.default_format = f;
                     self.session.settings.format_decimals = f.decimals;
+                }
+            } else if cur.match_kw("EPOCH") {
+                cur.match_assign();
+                let first = cur.number();
+                match first {
+                    Some(y) if y.fract() == 0.0 && (1500.0..=19_900.0).contains(&y) => {
+                        crate::dates::set_epoch(Some(y as i64));
+                    }
+                    None if cur.match_kw("AUTOMATIC") => crate::dates::set_epoch(None),
+                    _ => {
+                        return Err(Error::semantic(
+                            "SET: Syntax error expecting AUTOMATIC or a year on EPOCH.",
+                        ));
+                    }
                 }
             } else if cur.match_id("LEADZERO") {
                 cur.match_assign();
@@ -1873,15 +1903,7 @@ impl<'a> Runtime<'a> {
             for name in &targets {
                 if let Some(idx) = self.data().dict.by_name(name) {
                     let var_fmt = self.data().dict.vars[idx].print_format;
-                    let is_date = matches!(
-                        var_fmt.kind,
-                        FormatKind::Date
-                            | FormatKind::Adate
-                            | FormatKind::Edate
-                            | FormatKind::SDate
-                            | FormatKind::DateTime
-                            | FormatKind::YmdHms
-                    );
+                    let is_date = crate::dates::is_date_or_time(var_fmt.kind);
                     let mut all = if replace {
                         Default::default()
                     } else {
@@ -1893,7 +1915,7 @@ impl<'a> Runtime<'a> {
                     for (val, lbl) in &labels {
                         let converted = if is_date
                             && let Value::Str(s) = val
-                            && let Some(secs) = crate::format::parse_date_string(s, var_fmt.kind)
+                            && let Some(secs) = crate::dates::parse(s, var_fmt.kind, self.decimal)
                         {
                             Value::Num(secs)
                         } else {
@@ -2684,6 +2706,7 @@ impl<'a> Runtime<'a> {
         let mut cur = Cur::new(&cmd.tokens);
         cur.match_id("LIST");
         let mut file_ref: Option<String> = None;
+        let mut encoding: Option<TextEncoding> = None;
         let mut end_var: Option<String> = None;
         let mut delimited = false;
         let mut skip = 0usize;
@@ -2712,8 +2735,7 @@ impl<'a> Runtime<'a> {
                 continue;
             }
             if cur.match_id("ENCODING") {
-                cur.match_assign();
-                let _ = cur.string();
+                encoding = Some(encoding_name(&mut cur, "DATA LIST")?);
                 continue;
             }
             if cur.match_id("FIXED") {
@@ -2793,8 +2815,12 @@ impl<'a> Runtime<'a> {
 
         // Open file stream once and advance one record per call.
         if !prog.streams.contains_key(&path) {
-            let text = crate::fsio::read_text(self.session, &path)?;
-            let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+            let bytes = crate::fsio::read_bytes(self.session, &path)?;
+            let (text, note) = crate::encoding::decode(&bytes, encoding, &path)?;
+            if let Some(note) = note {
+                self.emit_diag(cmd.line, "warning", &format!("DATA LIST: {note}"));
+            }
+            let lines = crate::text_lines(&text);
             prog.streams.insert(path.clone(), (lines, skip));
         }
         let next_line = {
@@ -2820,22 +2846,12 @@ impl<'a> Runtime<'a> {
             self.set_prog_var(&ev, crate::expr::Val::Num(0.0));
         }
 
-        let parse_num = |raw: &str, kind: FormatKind, dec: char| -> crate::expr::Val {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return crate::expr::Val::Sysmis;
-            }
-            if let Some(v) = crate::format::parse_date_string(trimmed, kind) {
-                return crate::expr::Val::Num(v);
-            }
-            let norm = if dec == ',' {
-                trimmed.replace(',', ".")
+        let parse_num = |raw: &str, format: Format, dec: char| -> crate::expr::Val {
+            let (v, _) = crate::format::parse_formatted_value(raw, format, dec);
+            if v.is_nan() {
+                crate::expr::Val::Sysmis
             } else {
-                trimmed.to_string()
-            };
-            match norm.parse::<f64>() {
-                Ok(v) => crate::expr::Val::Num(v),
-                Err(_) => crate::expr::Val::Sysmis,
+                crate::expr::Val::Num(v)
             }
         };
 
@@ -2855,12 +2871,13 @@ impl<'a> Runtime<'a> {
                 let val = if f.format.is_string() {
                     crate::expr::Val::Str(text.trim_end().to_string())
                 } else {
-                    parse_num(&text, f.format.kind, self.decimal)
+                    parse_num(&text, f.format, self.decimal)
                 };
                 set_case_value(self.data_mut(), var_idx, 0, val);
             }
         } else if let Some(fields) = free_fields {
             let delim = Delimited {
+                inputs: Vec::new(),
                 soft: " \t".to_string(),
                 hard: if self.decimal == ',' {
                     String::new()
@@ -2882,7 +2899,7 @@ impl<'a> Runtime<'a> {
                 let val = if input.is_string() {
                     crate::expr::Val::Str(raw.to_string())
                 } else {
-                    parse_num(raw, input.kind, self.decimal)
+                    parse_num(raw, *input, self.decimal)
                 };
                 set_case_value(self.data_mut(), var_idx, 0, val);
             }
@@ -5669,6 +5686,17 @@ pub(crate) fn norm_path(path: &str) -> String {
 
 /// `/RENAME` on `SAVE`: `(old=new)(a b=c d)` groups, or a single `old=new`.
 /// New-name lists accept `TO` (`v1 TO v3`). Old names are looked up in `data`.
+/// `='name'` after `ENCODING`.
+pub(crate) fn encoding_name(cur: &mut Cur, command: &str) -> Result<TextEncoding> {
+    cur.match_assign();
+    let Some(name) = cur.string() else {
+        return Err(Error::semantic(format!(
+            "{command}: Syntax error expecting string."
+        )));
+    };
+    TextEncoding::parse(name).map_err(|e| Error::semantic(format!("{command}: {e}")))
+}
+
 pub(crate) fn parse_rename_pairs(data: &Dataset, cur: &mut Cur) -> Result<Vec<(usize, String)>> {
     let mut pairs = Vec::new();
     loop {

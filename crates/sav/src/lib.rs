@@ -1240,7 +1240,8 @@ fn read_sav(data: &[u8]) -> Result<Dataset> {
     })
 }
 
-pub(crate) fn codepage_encoding(codepage: i32) -> Option<&'static Encoding> {
+/// The encoding of a Windows code page number.
+pub fn codepage_encoding(codepage: i32) -> Option<&'static Encoding> {
     let label = match codepage {
         1250..=1258 => format!("windows-{codepage}"),
         874 => "windows-874".to_string(),

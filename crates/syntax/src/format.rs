@@ -295,13 +295,12 @@ pub fn format_num_with_opts(
             let spec = custom_currency.unwrap_or(",,,");
             format_custom_currency(value, w, d, spec, leadzero)
         }
-        FormatKind::Adate => format_spss_date(value, format.kind, w),
-        FormatKind::Date
-        | FormatKind::Edate
-        | FormatKind::SDate
-        | FormatKind::DateTime
-        | FormatKind::YmdHms => format_spss_date(value, format.kind, w),
-        FormatKind::Time => format_spss_time(value, w, d),
+        kind if crate::dates::is_date_or_time(kind) => {
+            let Some(text) = crate::dates::print(value, format) else {
+                return format_num_with_opts(format, f64::NAN, leadzero, keep_leading_spaces, None);
+            };
+            text
+        }
         FormatKind::Wkday => {
             const DAYS: &[&str] = &[
                 "SUNDAY",
@@ -385,7 +384,7 @@ pub fn format_num_with_opts(
 }
 
 // SPSS epoch: day 0 = 1582-10-14 (Gregorian calendar day 1 = 1582-10-15 = 86400s).
-const SPSS_EPOCH_DAYS: i64 = -141_428; // days_from_civil(1582, 10, 14)
+pub(crate) const SPSS_EPOCH_DAYS: i64 = -141_428; // days_from_civil(1582, 10, 14)
 
 pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
@@ -398,7 +397,7 @@ pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
@@ -412,7 +411,12 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-const MONTHS_ABBR: [&str; 12] = [
+/// Year, month and day of an SPSS date value.
+pub(crate) fn civil_from_spss_seconds(seconds: f64) -> (i64, u32, u32) {
+    civil_from_days((seconds / 86_400.0).floor() as i64 + SPSS_EPOCH_DAYS)
+}
+
+pub(crate) const MONTHS_ABBR: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
 
@@ -447,25 +451,6 @@ pub(crate) fn month_number(s: &str) -> Option<u32> {
         .map(|i| i as u32 + 1)
 }
 
-fn parse_month_name(s: &str) -> Option<u32> {
-    let up = s.to_ascii_uppercase();
-    if up.len() < 3 {
-        return None;
-    }
-    MONTHS_ABBR
-        .iter()
-        .position(|&m| up.starts_with(m))
-        .map(|i| (i + 1) as u32)
-}
-
-fn expand_year(y: i64) -> i64 {
-    if y < 100 {
-        if y >= 70 { 1900 + y } else { 2000 + y }
-    } else {
-        y
-    }
-}
-
 /// Parse a value according to its SPSS input format.
 /// Returns `(parsed_f64, optional_pspp_warning_reason)`.
 pub fn parse_formatted_value(raw: &str, fmt: Format, decimal: char) -> (f64, Option<&'static str>) {
@@ -474,13 +459,6 @@ pub fn parse_formatted_value(raw: &str, fmt: Format, decimal: char) -> (f64, Opt
         return (f64::NAN, None);
     }
     match fmt.kind {
-        FormatKind::Time => {
-            if let Some(secs) = parse_time_string(trimmed) {
-                (secs, None)
-            } else {
-                (f64::NAN, None)
-            }
-        }
         FormatKind::Wkday => match parse_wkday_string(trimmed) {
             Some(v) => (v, None),
             None => (
@@ -499,18 +477,10 @@ pub fn parse_formatted_value(raw: &str, fmt: Format, decimal: char) -> (f64, Opt
                 ),
             ),
         },
-        FormatKind::Date
-        | FormatKind::Adate
-        | FormatKind::Edate
-        | FormatKind::SDate
-        | FormatKind::YmdHms
-        | FormatKind::DateTime => {
-            if let Some(secs) = parse_date_string(trimmed, fmt.kind) {
-                (secs, None)
-            } else {
-                (f64::NAN, None)
-            }
-        }
+        kind if crate::dates::is_date_or_time(kind) => (
+            crate::dates::parse(trimmed, kind, decimal).unwrap_or(f64::NAN),
+            None,
+        ),
         FormatKind::Dollar | FormatKind::Comma | FormatKind::Pct => {
             let cleaned = trimmed.replace(['$', ',', '%'], "");
             let v = cleaned.trim().parse::<f64>().unwrap_or(f64::NAN);
@@ -562,34 +532,6 @@ pub fn parse_time_string(raw: &str) -> Option<f64> {
     Some(sign * (hh * 3600.0 + mm * 60.0 + ss))
 }
 
-fn format_spss_time(secs: f64, width: usize, decimals: usize) -> String {
-    let neg = secs < 0.0;
-    let abs = secs.abs();
-    let total = round_half_away(abs, decimals);
-    let whole = total.trunc() as i64;
-    let frac = total - (whole as f64);
-    let hh = whole / 3600;
-    let mm = (whole % 3600) / 60;
-    let ss = whole % 60;
-    let sign = if neg { "-" } else { "" };
-    let body = if width >= 8 {
-        if decimals > 0 {
-            let frac_str = format!("{:.*}", decimals, frac);
-            let frac_part = frac_str.strip_prefix('0').unwrap_or(&frac_str);
-            format!("{sign}{hh:02}:{mm:02}:{ss:02}{frac_part}")
-        } else {
-            format!("{sign}{hh:02}:{mm:02}:{ss:02}")
-        }
-    } else {
-        format!("{sign}{hh:02}:{mm:02}")
-    };
-    if body.chars().count() < width {
-        format!("{}{}", " ".repeat(width - body.chars().count()), body)
-    } else {
-        body
-    }
-}
-
 fn parse_wkday_string(raw: &str) -> Option<f64> {
     let s = raw.trim().to_ascii_lowercase();
     if s.len() < 2 || !s.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -638,124 +580,11 @@ fn parse_month_input_string(raw: &str) -> Option<f64> {
         _ => {}
     }
     if lower.len() >= 3
-        && let Some(m) = parse_month_name(&lower)
+        && let Some(m) = crate::dates::month_name(&lower)
     {
         return Some(m as f64);
     }
     None
-}
-
-/// Parse an SPSS date or datetime literal string into seconds since 1582-10-14 00:00:00.
-pub fn parse_date_string(raw: &str, kind: FormatKind) -> Option<f64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            parts.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    if parts.len() < 3 {
-        return None;
-    }
-
-    let (year, month, day) = if let Some(m) = parse_month_name(&parts[0]) {
-        // e.g. "july 10, 1982"
-        let d: u32 = parts[1].parse().ok()?;
-        let y: i64 = expand_year(parts[2].parse().ok()?);
-        (y, m, d)
-    } else if let Some(m) = parse_month_name(&parts[1]) {
-        // e.g. "12 Apr 2011 ..."
-        let d: u32 = parts[0].parse().ok()?;
-        let y: i64 = expand_year(parts[2].parse().ok()?);
-        (y, m, d)
-    } else {
-        let a: i64 = parts[0].parse().ok()?;
-        let b: i64 = parts[1].parse().ok()?;
-        let c: i64 = parts[2].parse().ok()?;
-        match kind {
-            FormatKind::Adate => (expand_year(c), a as u32, b as u32),
-            FormatKind::SDate | FormatKind::YmdHms => (expand_year(a), b as u32, c as u32),
-            _ => (expand_year(c), b as u32, a as u32),
-        }
-    };
-
-    // PSPP lets the month and day run one past either end, and nothing more.
-    if month > 13 || day > 31 {
-        return None;
-    }
-    let days = days_from_civil(year, month, day) - SPSS_EPOCH_DAYS;
-    let mut secs = (days as f64) * 86_400.0;
-    if parts.len() >= 5 {
-        let hh: f64 = parts[3].parse().ok()?;
-        let mm: f64 = parts[4].parse().ok()?;
-        let ss: f64 = parts.get(5).and_then(|x| x.parse().ok()).unwrap_or(0.0);
-        secs += hh * 3600.0 + mm * 60.0 + ss;
-    }
-    Some(secs)
-}
-
-fn format_spss_date(secs: f64, kind: FormatKind, width: usize) -> String {
-    let total_secs = secs.round() as i64;
-    let days = total_secs.div_euclid(86_400);
-    let rem = total_secs.rem_euclid(86_400);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    let (y, m, d) = civil_from_days(days + SPSS_EPOCH_DAYS);
-    let mon = MONTHS_ABBR
-        .get((m.saturating_sub(1)) as usize)
-        .copied()
-        .unwrap_or("JAN");
-    let body = match kind {
-        FormatKind::Adate => {
-            if width >= 10 {
-                format!("{m:02}/{d:02}/{y:04}")
-            } else {
-                format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100))
-            }
-        }
-        FormatKind::Edate => {
-            if width >= 10 {
-                format!("{d:02}.{m:02}.{y:04}")
-            } else {
-                format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100))
-            }
-        }
-        FormatKind::SDate => {
-            if width >= 10 {
-                format!("{y:04}/{m:02}/{d:02}")
-            } else {
-                format!("{:02}/{m:02}/{d:02}", y.rem_euclid(100))
-            }
-        }
-        FormatKind::Date => {
-            if width >= 11 {
-                format!("{d:02}-{mon}-{y:04}")
-            } else {
-                format!("{d:02}-{mon}-{:02}", y.rem_euclid(100))
-            }
-        }
-        FormatKind::YmdHms if width >= 19 => {
-            format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
-        }
-        FormatKind::YmdHms => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}"),
-        FormatKind::DateTime => format!("{d:02}-{mon}-{y:04} {hh:02}:{mm:02}:{ss:02}"),
-        _ => format!("{d:02}-{mon}-{y:04}"),
-    };
-    if body.chars().count() < width {
-        format!("{}{}", " ".repeat(width - body.chars().count()), body)
-    } else {
-        body
-    }
 }
 
 /// Format one cell of a variable.

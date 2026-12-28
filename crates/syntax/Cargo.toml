@@ -9,6 +9,7 @@ stubhead-core = { workspace = true }
 stubhead-sav = { workspace = true }
 stubhead-stats = { workspace = true }
 thiserror.workspace = true
+encoding_rs = "0.8"
 
 [dev-dependencies]
 stubhead-output = { workspace = true }

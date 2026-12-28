@@ -8,7 +8,7 @@
 //! Until 26 Dec 2026 `GET FILE` ignored its subcommands. `GET DATA` of a type
 //! we could not read (Excel, databases), `GET TRANSLATE` and `GET STATA` did
 //! nothing at all, so the rest of the job ran on whatever data was open.
-//! `SAVE TRANSLATE /TYPE=CSV` wrote an SPSS file under the .csv name. All of
+//! `SAVE TRANSLATE /TYPE=CSV` (now in [`crate::translate`]) wrote an SPSS file under the .csv name. All of
 //! it exited 0. A file command now does what it says or stops.
 
 use stubhead_core::{
@@ -20,21 +20,22 @@ use crate::commands::{
     Cur, default_input_width, output_format_from_input, parse_format_word, parse_var_list,
     var_type_public,
 };
+use crate::encoding::TextEncoding;
 use crate::excel::ExcelOptions;
 use crate::impls::{
-    column_for, is_date_format, keep_variables, norm_path, parse_rename_pairs, prune_mrsets,
-    rename_variables,
+    column_for, encoding_name, is_date_format, keep_variables, norm_path, parse_rename_pairs,
+    prune_mrsets, rename_variables,
 };
 use crate::{
     Delimited, Fixed, FixedField, Reader, Runtime, Source, remove_variables, retain_cases,
 };
 
-fn fail<T>(name: &str, msg: impl std::fmt::Display) -> Result<T> {
+pub(crate) fn fail<T>(name: &str, msg: impl std::fmt::Display) -> Result<T> {
     Err(Error::semantic(format!("{name}: {msg}")))
 }
 
 /// Nothing may follow a finished subcommand except the next one.
-fn end_of_subcommand(cur: &Cur, name: &str) -> Result<()> {
+pub(crate) fn end_of_subcommand(cur: &Cur, name: &str) -> Result<()> {
     if cur.at_end() || cur.peek_punct('/') {
         Ok(())
     } else {
@@ -42,7 +43,7 @@ fn end_of_subcommand(cur: &Cur, name: &str) -> Result<()> {
     }
 }
 
-fn unknown_subcommand<T>(cur: &Cur, name: &str, expected: &str) -> Result<T> {
+pub(crate) fn unknown_subcommand<T>(cur: &Cur, name: &str, expected: &str) -> Result<T> {
     match cur.peek_word() {
         Some(w) => fail(
             name,
@@ -420,6 +421,7 @@ impl Runtime<'_> {
             }
         };
         let mut is_fixed = false;
+        let mut encoding = None;
         let mut skip = 0;
         let mut records = 1;
         let mut delim = Delimited {
@@ -432,10 +434,7 @@ impl Runtime<'_> {
         let mut fields: Vec<FixedField> = Vec::new();
         while cur.match_punct('/') {
             if cur.match_kw("ENCODING") {
-                cur.match_assign();
-                if cur.string().is_none() {
-                    return fail(NAME, "Syntax error expecting string.");
-                }
+                encoding = Some(encoding_name(cur, NAME)?);
             } else if cur.match_kw("ARRANGEMENT") {
                 cur.match_assign();
                 is_fixed = if cur.match_kw("FIXED") {
@@ -547,7 +546,10 @@ impl Runtime<'_> {
         } else {
             Reader::Delimited(delim)
         };
-        let reader = self.settle_auto(cmd, &file, &mut vars, reader, percent)?;
+        let mut reader = self.settle_auto(cmd, &file, encoding, &mut vars, reader, percent)?;
+        if let Reader::Delimited(delim) = &mut reader {
+            delim.inputs = vars.iter().map(|v| v.input).collect();
+        }
 
         let mut dict = Dictionary::default();
         let mut columns = Vec::new();
@@ -574,11 +576,8 @@ impl Runtime<'_> {
         }
         self.install_dataset(dict, columns)?;
         self.last_reader = Some(reader);
-        self.set_source(if file.eq_ignore_ascii_case("INLINE") {
-            None
-        } else {
-            Some(file)
-        });
+        let from_file = !file.eq_ignore_ascii_case("INLINE");
+        self.set_source(from_file.then_some(file), encoding);
         Ok(())
     }
 
@@ -587,6 +586,7 @@ impl Runtime<'_> {
         &mut self,
         cmd: &Command,
         file: &str,
+        encoding: Option<TextEncoding>,
         vars: &mut [TextVar],
         mut reader: Reader,
         percent: f64,
@@ -601,7 +601,11 @@ impl Runtime<'_> {
                 "AUTO needs a file. Give the variables of inline data a format.",
             );
         }
-        let bytes = crate::fsio::read_bytes(self.session, self.handle_path(file))?;
+        let path = self.handle_path(file);
+        let from_handle = self.handles.get(&file.to_ascii_uppercase());
+        let encoding = encoding.or(from_handle.and_then(|h| h.encoding));
+        let bytes = crate::fsio::read_bytes(self.session, &path)?;
+        let (text, _) = crate::encoding::decode(&bytes, encoding, &path)?;
         let mut raw = Dataset::default();
         for v in vars.iter() {
             let var = Variable::new(v.name.clone(), VarType::String(32_767));
@@ -612,7 +616,7 @@ impl Runtime<'_> {
         crate::read_records(
             &mut raw,
             &reader,
-            &crate::text_lines(&bytes),
+            &crate::text_lines(&text),
             self.decimal,
             file,
             1,
@@ -711,7 +715,7 @@ impl Runtime<'_> {
     }
 
     /// `='file'` or `=handle` on `OUTFILE`.
-    fn output_path(&self, cur: &mut Cur, name: &str) -> Result<String> {
+    pub(crate) fn output_path(&self, cur: &mut Cur, name: &str) -> Result<String> {
         cur.match_assign();
         match cur.string() {
             Some(s) => Ok(s.to_string()),
@@ -740,10 +744,7 @@ impl Runtime<'_> {
         let name = cmd.name.as_str();
         let mut cur = Cur::new(&cmd.tokens);
         if cur.match_kw("TRANSLATE") {
-            return fail(
-                name,
-                "SAVE TRANSLATE is not supported yet and no file was written. SAVE OUTFILE writes .sav and .zsav files, and EXPORT writes .por.",
-            );
+            return self.save_translate(cmd, &mut cur);
         }
         self.flush()?;
         let mut to_save = self.data().clone();
@@ -816,7 +817,7 @@ impl Runtime<'_> {
 }
 
 /// `/UNSELECTED=RETAIN|DELETE`: whether filtered-out cases are left out.
-fn unselected(cur: &mut Cur, name: &str) -> Result<Option<bool>> {
+pub(crate) fn unselected(cur: &mut Cur, name: &str) -> Result<Option<bool>> {
     if !cur.match_kw("UNSELECTED") {
         return Ok(None);
     }

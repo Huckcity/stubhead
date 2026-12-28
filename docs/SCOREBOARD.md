@@ -1,11 +1,11 @@
 # Scoreboard
 
-Last run: 2026-12-27 09:53 UTC
+Last run: 2026-12-28 10:14 UTC
 
 | Judge | Passed | Total | Metric |
 |---|---:|---:|---:|
 | sav-vs-pyreadstat | 193 | 193 | 100.0% |
-| pspp-conformance | 303 | 532 | 57.0% |
+| pspp-conformance | 304 | 532 | 57.1% |
 | stats-scipy | 1885 | 1885 | 100.0% |
 | ctables-banner | 50 | 50 | 100.0% |
 | spv-output | 62 | 62 | 100.0% |
@@ -15,11 +15,13 @@ Last run: 2026-12-27 09:53 UTC
 | web-hosted-m2 | 42 | 42 | 100.0% |
 | e2e-descriptives | 29154 | 29154 | 100.0% |
 | excel-import | 66640 | 66640 | 100.0% |
+| csv-files | 34325 | 34325 | 100.0% |
+| date-formats | 2962671 | 2962671 | 100.0% |
 
 ## History
 
-| date | sav-vs-pyreadstat | pspp-conformance | stats-scipy | ctables-banner | spv-output | charts-svg-spv | pdf-report | desktop-tauri | web-hosted-m2 | e2e-descriptives | excel-import |
-|---|---|---|---|---|---|---|---|---|---|---|---|
+| date | sav-vs-pyreadstat | pspp-conformance | stats-scipy | ctables-banner | spv-output | charts-svg-spv | pdf-report | desktop-tauri | web-hosted-m2 | e2e-descriptives | excel-import | csv-files | date-formats |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-12-01 23:08 UTC | 100.0% | 6.5% | 100.0% | — | 100.0% | — | — | — | — | 0.0% |
 | 2026-12-01 23:12 UTC | 99.5% | 8.2% | 100.0% | — | 100.0% | — | — | — | — | 0.0% |
 | 2026-12-01 23:21 UTC | 100.0% | 19.4% | 99.7% | — | 100.0% | — | — | — | — | 99.9% |
@@ -36,3 +38,4 @@ Last run: 2026-12-27 09:53 UTC
 | 2026-12-24 09:24 UTC | 100.0% | 54.7% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 | 2026-12-26 13:04 UTC | 100.0% | 57.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 | 2026-12-27 09:53 UTC | 100.0% | 57.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| 2026-12-28 10:14 UTC | 100.0% | 57.1% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |

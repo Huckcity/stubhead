@@ -1,12 +1,22 @@
 # Status
 
-**Milestone:** `v0.6.0` (27 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.7.0` (28 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
 `Huckcity/stubhead` with macOS Developer ID & Windows Azure Trusted Signing configured on
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
+
+## v0.7.0 (28 Dec 2026)
+
+* **CSV and tab export** (`crates/syntax/src/translate.rs`): `SAVE TRANSLATE /TYPE=CSV` and `TAB` with `/FIELDNAMES` (`VALUE=NAMES|LABELS`), `/CELLS`, `/TEXTOPTIONS`, `/ENCODING` (`BOM`), `/MISSING`, `/UNSELECTED`, `/REPLACE`, `/RENAME`, `/KEEP`, `/DROP` and `/MAP`. Layout after PSPP's `csv-file-writer.c`; all eight of its output cases are unit tests. Differences: `/KEEP` keeps the dataset's order (IBM), fractions of a second are written, and UTF-8 files start with a byte-order mark only when they hold a letter outside ASCII. Other types stop with an error.
+* **`/ENCODING` on text files** (`encoding.rs`), for `GET DATA /TYPE=TXT`, `DATA LIST` and `FILE HANDLE`. It was ignored, so windows-1252 files lost their accents. Without it, a file that isn't UTF-8 is read as windows-1252, with a warning.
+* **`FORMATS` before the data are read** no longer changes how they are read. `DATA LIST LIST`/`FREE` and delimited `GET DATA` parsed with the print format in force at the first procedure, so `EDATE10` data shown as `ADATE10` had day and month swapped, and `COMMA` data given an F format went missing.
+* **Dates and times** (`dates.rs`, after PSPP's `data-in.c` and `data-out.c`): `JDATE`, `QYR`, `MOYR`, `WKYR`, `DTIME` and `MTIME` work both ways (they read as missing and printed as seconds). Two-digit years follow `SET EPOCH`, by default from 69 years before this one; `65` used to mean 2065. `DATETIME` keeps fractions of a second. `ADATE` and the like refuse a trailing time, as PSPP does.
+* **Values that don't fit their format** are counted in one warning per variable, with the first one quoted. They went missing without a word.
+* A blank line in a delimited file is a case of missing values, as in PSPP. It was dropped.
+* New judges: `judge_csv.py` and `judge_dates.py`.
 
 ## v0.6.0 (27 Dec 2026)
 
@@ -60,15 +70,17 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.6.0 run: 2026-12-27)
+## Scoreboard (v0.7.0 run: 2026-12-28)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.6.0 run 27 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
-| PSPP conformance | 303/532 scored checks (57.0%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.7.0 run 28 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| PSPP conformance | 304/532 scored checks (57.1%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
 | CTABLES & MRSETS vs numpy/scipy | 50/50 cases (100.0%) |
 | Excel import vs openpyxl and LibreOffice | 66,640/66,640 names, labels and cells (100.0%), 150 workbooks from each writer |
+| CSV and tab files (`csv-files`) vs Python's `csv` and pyreadstat | 34,325/34,325 cells and headings (100.0%), 300 files |
+| Date and time formats (`date-formats`) vs PSPP's test data | 2,962,671/2,962,671 (100.0%): 2,943,630 read, 19,041 printed |
 | SPV read/write | 62/62 checks (100.0%) |
 | Charts (SVG + Chromium + SPV + XLSX) | 117/117 checks (100.0%) |
 | PDF report exporter (`pdf-report`) | 37/37 checks (100.0%) |

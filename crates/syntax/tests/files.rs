@@ -129,7 +129,7 @@ fn a_file_type_we_cannot_read_or_write_stops_the_job() {
         ("GET STATA FILE='x.dta'", "GET STATA is not supported"),
         ("GET", "expecting FILE"),
         (
-            &format!("SAVE TRANSLATE OUTFILE='{csv}' /TYPE=CSV"),
+            &format!("SAVE TRANSLATE OUTFILE='{csv}' /TYPE=XLS /VERSION=12"),
             "no file was written",
         ),
     ] {
@@ -302,4 +302,62 @@ end  data. LIST.
 ECHO 'after'.");
     assert_eq!(last_list(&out), "s\nend.data");
     assert!(out.contains("after"), "{out}");
+}
+
+/// The data are read at the first command that needs them. Until 28 Dec 2026 a
+/// FORMATS in between changed how they were read, and swapped day and month.
+#[test]
+fn formats_after_reading_only_changes_the_display() {
+    let dir = Dir::new("formats");
+    let file = dir.write("g.csv", "id;d;m\n1;05/04/2026;1,234.5\n");
+    let out = run(&format!(
+        "GET DATA /TYPE=TXT /FILE='{file}' /DELIMITERS=';' /FIRSTCASE=2
+  /VARIABLES=id F1 d EDATE10 m COMMA8.1.
+FORMATS d (DATE11) m (F8.2). LIST."
+    ));
+    assert_eq!(last_list(&out), "id,d,m\n1,05-APR-2026,1234.50");
+    let out = run("DATA LIST LIST(' ') NOTABLE /d (ADATE10) m (COMMA8.1).
+BEGIN DATA
+05/04/2026 2,000
+END DATA.
+FORMATS d (EDATE10) m (F8.1). LIST.");
+    assert_eq!(last_list(&out), "d,m\n04.05.2026,2000.0");
+}
+
+#[test]
+fn values_that_do_not_fit_their_format_are_counted() {
+    let out = run("DATA LIST LIST NOTABLE /n (F8) d (EDATE10).
+BEGIN DATA
+12 31/12/65
+n/a 12/31/1965
+. 1/1/2026
+x 5/5/2026
+END DATA.
+LIST.");
+    assert_eq!(
+        last_list(&out),
+        "n,d\n12,31.12.1965\n.,.\n.,01.01.2026\n.,05.05.2026"
+    );
+    assert!(
+        out.contains("2 value(s) of n aren't valid as format F and were read as system-missing. The first is `n/a'."),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 value(s) of d aren't valid as format EDATE"),
+        "{out}"
+    );
+}
+
+/// Dropping it, as we did until 28 Dec 2026, changes the number of cases.
+#[test]
+fn a_blank_line_in_a_file_is_a_case() {
+    let dir = Dir::new("blank");
+    let file = dir.write("b.csv", "1,a\n\n3,c\n");
+    let vars = "a F1 b A1";
+    for script in [
+        format!("GET DATA /TYPE=TXT /FILE='{file}' /DELIMITERS=',' /VARIABLES={vars}. LIST."),
+        format!("DATA LIST LIST NOTABLE FILE='{file}' /a (F1) b (A1). LIST."),
+    ] {
+        assert_eq!(last_list(&run(&script)), "a,b\n1,a\n.,\n3,c", "{script}");
+    }
 }

@@ -66,6 +66,29 @@ pub(crate) fn write_por(session: &Session, path: impl AsRef<Path>, ds: &Dataset)
     stubhead_sav::write_por_path(path, ds)
 }
 
+/// Write a file, or stop if it exists and the command didn't say it may be
+/// replaced. The policy is checked first, so a hosted run can't use this to ask
+/// whether a file exists.
+pub(crate) fn write_bytes(
+    session: &Session,
+    path: impl AsRef<Path>,
+    bytes: &[u8],
+    replace: bool,
+) -> Result<()> {
+    let path = path.as_ref();
+    check(session, FileOp::Write, path)?;
+    if !replace && path.exists() {
+        return Err(Error::semantic(format!(
+            "Output file `{}' exists but REPLACE was not specified.",
+            path.display()
+        )));
+    }
+    std::fs::write(path, bytes).map_err(|source| Error::Io {
+        context: format!("writing {}", path.display()),
+        source,
+    })
+}
+
 /// Read a whole file as bytes; I/O errors carry `reading <path>` as context.
 pub(crate) fn read_bytes(session: &Session, path: impl AsRef<Path>) -> Result<Vec<u8>> {
     let path = path.as_ref();
@@ -74,14 +97,6 @@ pub(crate) fn read_bytes(session: &Session, path: impl AsRef<Path>) -> Result<Ve
         context: format!("reading {}", path.display()),
         source: e,
     })
-}
-
-/// Read a whole UTF-8 text file; errors are semantic `reading <path>: <e>`.
-pub(crate) fn read_text(session: &Session, path: impl AsRef<Path>) -> Result<String> {
-    let path = path.as_ref();
-    check(session, FileOp::Read, path)?;
-    std::fs::read_to_string(path)
-        .map_err(|e| Error::semantic(format!("reading {}: {e}", path.display())))
 }
 
 #[cfg(test)]
@@ -166,10 +181,10 @@ mod tests {
             reason: "only the dataset".into(),
             readable: vec![std::fs::canonicalize(&file).unwrap()],
         };
-        assert_eq!(super::read_text(&session, &file).unwrap(), "1 2\n");
+        assert_eq!(super::read_bytes(&session, &file).unwrap(), b"1 2\n");
         let other = dir.join("other.txt");
         std::fs::write(&other, "x").unwrap();
-        assert!(super::read_text(&session, &other).is_err());
+        assert!(super::read_bytes(&session, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

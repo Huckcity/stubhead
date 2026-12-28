@@ -21,6 +21,8 @@ mod auto_format;
 pub mod combine;
 pub mod commands;
 pub mod crosstabs_ext;
+mod dates;
+pub mod encoding;
 pub mod examine_ext;
 pub mod excel;
 pub mod expr;
@@ -40,6 +42,7 @@ pub mod regression_ext;
 pub mod spreadsheet;
 pub mod tokenizer;
 pub mod transforms;
+mod translate;
 
 use expr::{Eval, Expr, Val};
 use format::format_cell;
@@ -145,7 +148,11 @@ pub enum Source {
     /// Inline data: take the next `BEGIN DATA` block when materializing.
     InlineNext,
     /// A text file on disk (or a file handle).
-    TextFile { path: String, display: String },
+    TextFile {
+        path: String,
+        display: String,
+        encoding: Option<encoding::TextEncoding>,
+    },
     /// Cases are already in the dataset.
     Loaded,
 }
@@ -161,11 +168,15 @@ pub struct FileHandle {
     pub name: String,
     pub path: String,
     pub mode: FileMode,
+    pub encoding: Option<encoding::TextEncoding>,
 }
 
 /// Delimited (free-format) field parsing configuration.
 #[derive(Clone, Debug)]
 pub struct Delimited {
+    /// How each variable is written in the data. The data are read later than
+    /// the command, when `FORMATS` may have changed the print formats.
+    pub inputs: Vec<Format>,
     pub soft: String,
     pub hard: String,
     pub quotes: String,
@@ -181,6 +192,7 @@ pub struct Delimited {
 impl Default for Delimited {
     fn default() -> Self {
         Delimited {
+            inputs: Vec::new(),
             soft: " \t".to_string(),
             hard: ",".to_string(),
             quotes: "'\"".to_string(),
@@ -394,6 +406,7 @@ pub struct Runtime<'a> {
 
 impl<'a> Runtime<'a> {
     pub fn new(session: &'a mut Session, blocks: Vec<tokenizer::DataBlock>) -> Self {
+        dates::set_epoch(None);
         Runtime {
             session,
             blocks,
@@ -619,8 +632,12 @@ impl<'a> Runtime<'a> {
                     self.session.emit(OutputItem::Text(w));
                 }
             }
-            Source::TextFile { path, .. } => {
-                let text = fsio::read_bytes(self.session, &path)?;
+            Source::TextFile { path, encoding, .. } => {
+                let bytes = fsio::read_bytes(self.session, &path)?;
+                let (text, note) = encoding::decode(&bytes, encoding, &path)?;
+                if let Some(note) = note {
+                    self.emit_diag(0, "warning", &note);
+                }
                 let lines = text_lines(&text);
                 let reader = self.last_reader.clone().ok_or_else(|| {
                     Error::semantic("DATA LIST has no field specification".to_string())
@@ -1734,12 +1751,9 @@ pub fn retain_cases(data: &mut Dataset, keep: &[bool]) {
 // ---------------------------------------------------------------------------
 // Data reading
 
-/// The lines of a text file, without a byte-order mark.
-pub(crate) fn text_lines(bytes: &[u8]) -> Vec<String> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let text = String::from_utf8_lossy(bytes)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+/// The lines of a text file.
+pub(crate) fn text_lines(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     // The newline that ends the last record does not start another one:
     // `split` would read a phantom all-blank case.
     let body = text.strip_suffix('\n').unwrap_or(&text);
@@ -1880,11 +1894,12 @@ fn read_delimited(
                 }
                 continue;
             }
-            if delim.span || !is_inline {
+            if delim.span {
                 continue;
             }
+            // One line is one case, so a blank one is a case of missing values.
             if nvars > 0 && !data.dict.vars.is_empty() {
-                if nvars > 1 {
+                if nvars > 1 && is_inline {
                     let vname = &data.dict.vars[0].name;
                     let prefix = if source_name.is_empty() || start_line == 0 {
                         String::new()
@@ -1939,6 +1954,7 @@ fn read_delimited(
         cases.push(current);
     }
 
+    let mut misfits: Vec<(usize, String)> = vec![(0, String::new()); data.dict.vars.len()];
     for case in cases {
         let mut nums: Vec<f64> = Vec::with_capacity(nvars);
         let mut strs: Vec<Option<String>> = Vec::with_capacity(nvars);
@@ -1946,10 +1962,14 @@ fn read_delimited(
             let raw = case.get(idx).cloned().flatten();
             match &var.var_type {
                 VarType::Numeric => {
+                    let input = delim.inputs.get(idx).copied().unwrap_or(var.print_format);
                     let (v, _) = match raw.as_deref() {
-                        Some(s) => format::parse_formatted_value(s, var.print_format, decimal),
+                        Some(s) => format::parse_formatted_value(s, input, decimal),
                         None => (f64::NAN, None),
                     };
+                    if let Some(s) = raw.as_deref().filter(|s| v.is_nan() && is_misfit(s)) {
+                        note_misfit(&mut misfits[idx], s);
+                    }
                     nums.push(v);
                     strs.push(None);
                 }
@@ -1981,7 +2001,40 @@ fn read_delimited(
             }
         }
     }
+    let formats = (0..misfits.len()).map(|i| delim.inputs.get(i).copied());
+    warn_misfits(data, &misfits, formats, warnings);
     Ok(())
+}
+
+/// Whether a field that read as system-missing held something else.
+fn is_misfit(field: &str) -> bool {
+    !matches!(field.trim(), "" | ".")
+}
+
+/// Count a field that isn't valid in its format, and keep the first.
+fn note_misfit(seen: &mut (usize, String), field: &str) {
+    if seen.0 == 0 {
+        seen.1 = field.trim().to_string();
+    }
+    seen.0 += 1;
+}
+
+/// One warning per variable. PSPP prints one per value.
+fn warn_misfits(
+    data: &Dataset,
+    misfits: &[(usize, String)],
+    formats: impl Iterator<Item = Option<Format>>,
+    warnings: &mut Vec<String>,
+) {
+    for ((var, (n, first)), format) in data.dict.vars.iter().zip(misfits).zip(formats) {
+        if *n > 0 {
+            let format = format.unwrap_or(var.print_format).name();
+            warnings.push(csv_escape_diag(&format!(
+                "warning: {n} value(s) of {} aren't valid as format {format} and were read as system-missing. The first is `{first}'.",
+                var.name
+            )));
+        }
+    }
 }
 
 fn read_fixed(
@@ -2000,6 +2053,7 @@ fn read_fixed(
     } = fixed;
     let records = (*records).max(1);
     let mut line_idx = *skip;
+    let mut misfits: Vec<(usize, String)> = vec![(0, String::new()); data.dict.vars.len()];
     while line_idx + records <= lines.len() {
         let mut nums = vec![f64::NAN; data.dict.vars.len()];
         let mut strs: Vec<Option<String>> = vec![None; data.dict.vars.len()];
@@ -2036,6 +2090,8 @@ fn read_fixed(
                                 field.format.name()
                             );
                             warnings.push(csv_escape_diag(&msg));
+                        } else if val.is_nan() && is_misfit(&text) {
+                            note_misfit(&mut misfits[idx], &text);
                         }
                         nums[idx] = val;
                     }
@@ -2062,6 +2118,11 @@ fn read_fixed(
         }
         line_idx += records;
     }
+    let formats = data.dict.vars.iter().map(|v| {
+        let field = fields.iter().find(|f| f.name.eq_ignore_ascii_case(&v.name));
+        field.map(|f| f.format)
+    });
+    warn_misfits(data, &misfits, formats, warnings);
     Ok(())
 }
 

@@ -149,8 +149,8 @@
                 <li><strong>Legacy point-and-click GUI dialogs:</strong> analysts who never touch <code>.sps</code> syntax and rely on decades of desktop menu wizards and interactive chart editing will still prefer the IBM desktop client.</li>
                 <li><strong>Specialized add-on modules:</strong> Stubhead does not include IBM AMOS (structural equation modelling), Exact Tests, Neural Networks, Forecasting, or specialized niche add-ons.</li>
                 <li><strong>Long-tail legacy macros &amp; scripting:</strong> decades-old SPSS macro libraries, Sax Basic scripts, and GUI-embedded Python/R extensions that manipulate desktop Viewer windows remain IBM-only.</li>
-                <li><strong>Old Excel files, databases and <code>SAVE TRANSLATE</code>:</strong> <code>GET DATA</code> reads <code>.xlsx</code>, <code>.xlsm</code>, <code>.ods</code> and text files. <code>.xls</code> (Excel 97&ndash;2003), ODBC and <code>SAVE TRANSLATE</code> stop with an error for now.</li>
-                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 303 / 532 checks (57.0%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
+                <li><strong>Old Excel files, databases and export to Excel from syntax:</strong> <code>GET DATA</code> reads <code>.xlsx</code>, <code>.xlsm</code>, <code>.ods</code> and text files. <code>SAVE TRANSLATE</code> writes CSV and tab files. <code>.xls</code> (Excel 97&ndash;2003), ODBC and <code>SAVE TRANSLATE</code> to Excel, SAS or Stata stop with an error for now.</li>
+                <li><strong>Unimplemented PSPP edge cases:</strong> our public PSPP conformance suite currently passes 304 / 532 checks (57.1%); teams running exotic legacy data-management idioms should test their scripts before switching.</li>
               </ul>
             </article>
           </div>
@@ -166,7 +166,7 @@
           </div>
           <div class="doc-card table-card">
             <div class="table-scroll">
-              <table class="data-table scoreboard-table">
+              <table class="data-table scoreboard-table judge-table">
                 <thead>
                   <tr>
                     <th scope="col">Judge</th>
@@ -187,15 +187,29 @@
                   <tr>
                     <th scope="row"><code>pspp-conformance</code></th>
                     <td>GNU PSPP Autotest suite</td>
-                    <td class="num">303</td>
+                    <td class="num">304</td>
                     <td class="num">532</td>
-                    <td class="num"><strong>57.0%</strong></td>
+                    <td class="num"><strong>57.1%</strong></td>
                   </tr>
                   <tr>
                     <th scope="row"><code>excel-import</code></th>
                     <td><code>GET DATA /TYPE=XLSX</code> on 150 generated workbooks, each written by <code>openpyxl</code> and again by LibreOffice: names, labels and cells</td>
                     <td class="num">66,640</td>
                     <td class="num">66,640</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>csv-files</code></th>
+                    <td>CSV and tab files written by <code>SAVE TRANSLATE</code> from 300 generated surveys, read by Python's <code>csv</code> module, then imported again and compared with the original</td>
+                    <td class="num">34,325</td>
+                    <td class="num">34,325</td>
+                    <td class="num"><strong>100.0%</strong></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>date-formats</code></th>
+                    <td>GNU PSPP's own test data for the 13 date and time formats: every spelling read, every width printed</td>
+                    <td class="num">2,962,671</td>
+                    <td class="num">2,962,671</td>
                     <td class="num"><strong>100.0%</strong></td>
                   </tr>
                   <tr>
@@ -251,8 +265,8 @@
               </table>
             </div>
           </div>
-          <p class="doc-note">Runs: every row except the two file-corpus rows is from the v0.6.0 release build (27 December 2026). The <code>.sav</code> reader and end-to-end rows are from the v0.4.0 run (2 December 2026) on its 340-file public corpus. The reader is unchanged since v0.4.0, and on the 193-file corpus fetched on 10 December, v0.6.0 matched all 193 files and all 29,154 end-to-end cells.</p>
-          <p class="doc-note">Why the PSPP score is lower than the 69.2% shown before v0.5.2: we widened the test. The old total of 373 left out PSPP checks that write their output to a file and then print it. Those 159 checks are now counted, and we pass fewer of them. On the original 373, v0.6.0 still passes 258, the same as v0.5.1. One check, <code>MEANS split</code>, fails by choice: PSPP prints each split group&rsquo;s table without saying which group it is, and Stubhead labels every group.</p>
+          <p class="doc-note">Runs: every row except the two file-corpus rows is from the v0.7.0 release build (28 December 2026). The <code>.sav</code> reader and end-to-end rows are from the v0.4.0 run (2 December 2026) on its 340-file public corpus. The reader is unchanged since v0.4.0, and on the 193-file corpus fetched on 10 December, v0.7.0 matched all 193 files and all 29,154 end-to-end cells.</p>
+          <p class="doc-note">Why the PSPP score is lower than the 69.2% shown before v0.5.2: we widened the test. The old total of 373 left out PSPP checks that write their output to a file and then print it. Those 159 checks are now counted, and we pass fewer of them. On the original 373, v0.7.0 still passes 258, the same as v0.5.1. One check, <code>MEANS split</code>, fails by choice: PSPP prints each split group&rsquo;s table without saying which group it is, and Stubhead labels every group.</p>
           <div class="doc-cta-row">
             <a class="button button-primary" href="/migrate">Read the SPSS migration guide</a>
             <a class="button button-secondary" href="/">Try the 500-case demo in your browser</a>

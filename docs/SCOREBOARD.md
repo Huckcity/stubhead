@@ -1,6 +1,6 @@
 # Scoreboard
 
-Last run: 2026-12-28 10:14 UTC
+Last run: 2026-12-29 09:55 UTC
 
 | Judge | Passed | Total | Metric |
 |---|---:|---:|---:|
@@ -17,11 +17,12 @@ Last run: 2026-12-28 10:14 UTC
 | excel-import | 66640 | 66640 | 100.0% |
 | csv-files | 34325 | 34325 | 100.0% |
 | date-formats | 2962671 | 2962671 | 100.0% |
+| excel-export | 116948 | 116948 | 100.0% |
 
 ## History
 
-| date | sav-vs-pyreadstat | pspp-conformance | stats-scipy | ctables-banner | spv-output | charts-svg-spv | pdf-report | desktop-tauri | web-hosted-m2 | e2e-descriptives | excel-import | csv-files | date-formats |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| date | sav-vs-pyreadstat | pspp-conformance | stats-scipy | ctables-banner | spv-output | charts-svg-spv | pdf-report | desktop-tauri | web-hosted-m2 | e2e-descriptives | excel-import | csv-files | date-formats | excel-export |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-12-01 23:08 UTC | 100.0% | 6.5% | 100.0% | — | 100.0% | — | — | — | — | 0.0% |
 | 2026-12-01 23:12 UTC | 99.5% | 8.2% | 100.0% | — | 100.0% | — | — | — | — | 0.0% |
 | 2026-12-01 23:21 UTC | 100.0% | 19.4% | 99.7% | — | 100.0% | — | — | — | — | 99.9% |
@@ -39,3 +40,4 @@ Last run: 2026-12-28 10:14 UTC
 | 2026-12-26 13:04 UTC | 100.0% | 57.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 | 2026-12-27 09:53 UTC | 100.0% | 57.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 | 2026-12-28 10:14 UTC | 100.0% | 57.1% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| 2026-12-29 09:55 UTC | 100.0% | 57.1% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |

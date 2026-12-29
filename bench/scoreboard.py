@@ -60,6 +60,7 @@ def main(argv):
         "judge_excel",
         "judge_csv",
         "judge_dates",
+        "judge_excel_export",
     ]:
         if (JUDGES / f"{name}.py").exists():
             rows.append(run_judge(name, [], f"{name.split('_', 1)[1]}.json"))

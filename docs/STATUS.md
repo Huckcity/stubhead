@@ -1,12 +1,20 @@
 # Status
 
-**Milestone:** `v0.7.0` (28 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
+**Milestone:** `v0.8.0` (29 Dec 2026) on top of M4 (2 Dec 2026, `v0.4.0`). Live at **https://stubhead.com**
 (with `www.stubhead.com` 301 → apex, Cloudflare DNS + Email Routing `support@stubhead.com`,
 live Stripe on ALGD shared `acct_1UKO7rISCz7PyaP9`, ALGD LTD legal & support pages at `/terms`,
 `/privacy`, `/refunds`, `/support`, `/download`, `/compare`, `/migrate`, public repo
 `Huckcity/stubhead` with macOS Developer ID & Windows Azure Trusted Signing configured on
 tag-only GitHub Releases, native Tauri v2 desktop app, Site-tier OIDC SSO, and persistent
 encrypted SQLite volume `/data/stubhead.db`).
+
+## v0.8.0 (29 Dec 2026)
+
+* **Excel export** (`crates/syntax/src/excel_write.rs`): `SAVE TRANSLATE /TYPE=XLS /VERSION=12` writes `.xlsx`, with `/EXCELOPTIONS SHEET`, `/APPEND`, `/FIELDNAMES`, `/CELLS`, `/MISSING`, `/UNSELECTED`, `/KEEP`, `/DROP`, `/RENAME`, `/MAP` and `/REPLACE`. Dates and times are real Excel dates, in the variable's own layout. Other versions stop with an error.
+* **`/APPEND`** adds a sheet to the user's own workbook or replaces the one of that name. Every other part is carried over unchanged; only the lists of sheets, styles and parts are edited. After a replacement Excel is told to work out all formulas again. The file is written next to the old one and moved over it. Strict Open XML, password-protected, `.xls` and damaged files are refused.
+* **Our choices where IBM's pages are silent or disagree:** system-missing is a blank cell (one page says `#NULL!`, a support note says that ended); the sheet is `Sheet1` without `/EXCELOPTIONS`; dates outside 1900 to 9999 are written as text, with a warning; cells past 32,767 characters are cut, with a warning; more than 16,384 variables is an error (IBM drops the rest).
+* **`GET DATA /TYPE=XLSX`** counted a cell style twice when the workbook held it with a fallback (`mc:AlternateContent`), so later styles could be read as the wrong kind, such as a date as a number.
+* New judge: `judge_excel_export.py`. One-off checks on 29 Dec: 357 public test workbooks from Apache POI with a sheet appended (327 written, 30 refused and left as they were; openpyxl can read 321 of the 327 originals and finds every other sheet unchanged in all 321), and Microsoft's Open XML validator, which reported nothing new except in one workbook that was already invalid.
 
 ## v0.7.0 (28 Dec 2026)
 
@@ -70,15 +78,16 @@ encrypted SQLite volume `/data/stubhead.db`).
 * **Variable lists:** `a TO b` and `ALL` now expand in FREQUENCIES, DESCRIPTIVES, CORRELATIONS, REGRESSION and T-TEST. Before, `q1 TO q3` silently meant `q1 q3`. T-TEST also accepts `GROUPS=`/`PAIRS=`/`TESTVAL=` without a leading slash.
 * **PSPP judge** runs single-argument `AT_CHECK` setup steps for their side effects.
 
-## Scoreboard (v0.7.0 run: 2026-12-28)
+## Scoreboard (v0.8.0 run: 2026-12-29)
 
 | Judge | Result |
 |---|---|
-| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.7.0 run 28 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
+| SAV/ZSAV/POR vs pyreadstat (read & round-trip) | 193/193 files on the 10 Dec corpus (100.0%, v0.8.0 run 29 Dec). The v0.4.0 run had 340/340 on a larger corpus; GitHub code search returned nothing on 10 Dec. The reader is unchanged since v0.4.0. |
 | PSPP conformance | 304/532 scored checks (57.1%). Since v0.5.2 this counts checks that write CSV with `-o` and then `cat` it. Without them (`judge_pspp.py --stdout-only`, the denominator up to v0.5.1) it is 258/373 (69.2%), the same as v0.5.1. `MEANS split` fails by choice: Stubhead labels split groups and PSPP doesn't (12 Dec decision). |
 | Statistics vs SciPy/statsmodels/lifelines/NIST StRD | 1,885/1,885 cells (100.0%) across 19 procedures plus the NIST StRD certified sets |
 | CTABLES & MRSETS vs numpy/scipy | 50/50 cases (100.0%) |
 | Excel import vs openpyxl and LibreOffice | 66,640/66,640 names, labels and cells (100.0%), 150 workbooks from each writer |
+| Excel export (`excel-export`) vs openpyxl and LibreOffice | 116,948/116,948 cells and headings (100.0%), 300 workbooks, 100 of them made by adding sheets to an existing one |
 | CSV and tab files (`csv-files`) vs Python's `csv` and pyreadstat | 34,325/34,325 cells and headings (100.0%), 300 files |
 | Date and time formats (`date-formats`) vs PSPP's test data | 2,962,671/2,962,671 (100.0%): 2,943,630 read, 19,041 printed |
 | SPV read/write | 62/62 checks (100.0%) |

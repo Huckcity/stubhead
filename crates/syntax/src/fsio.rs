@@ -89,6 +89,43 @@ pub(crate) fn write_bytes(
     })
 }
 
+/// Whether a file the command may write is already there. The policy is checked
+/// first, as in [`write_bytes`].
+pub(crate) fn exists(session: &Session, path: impl AsRef<Path>) -> Result<bool> {
+    check(session, FileOp::Write, &path)?;
+    Ok(path.as_ref().exists())
+}
+
+/// Put new contents in an existing file. They are written next to it and then
+/// moved over it, so a full disk can't leave the user with half a file.
+pub(crate) fn swap_bytes(session: &Session, path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    let path = path.as_ref();
+    check(session, FileOp::Write, path)?;
+    let swap = || {
+        let target = std::fs::canonicalize(path)?;
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.tmp", std::process::id()));
+        let temp = target.with_file_name(name);
+        let done = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target) // A read-only file stays as it is.
+            .and_then(|f| f.metadata())
+            .and_then(|meta| {
+                std::fs::write(&temp, bytes)?;
+                std::fs::set_permissions(&temp, meta.permissions())?;
+                std::fs::rename(&temp, &target)
+            });
+        if done.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        done
+    };
+    swap().map_err(|source| Error::Io {
+        context: format!("writing {}", path.display()),
+        source,
+    })
+}
+
 /// Read a whole file as bytes; I/O errors carry `reading <path>` as context.
 pub(crate) fn read_bytes(session: &Session, path: impl AsRef<Path>) -> Result<Vec<u8>> {
     let path = path.as_ref();

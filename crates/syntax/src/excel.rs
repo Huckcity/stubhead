@@ -56,7 +56,7 @@ fn fail<T>(msg: impl std::fmt::Display) -> Result<T> {
 // ---------------------------------------------------------------------------
 // XML
 
-enum Event<'a> {
+pub(crate) enum Event<'a> {
     Open {
         name: &'a str,
         attrs: &'a str,
@@ -69,9 +69,9 @@ enum Event<'a> {
 }
 
 /// A forward-only reader. Element names come without their namespace prefix.
-struct Xml<'a> {
-    src: &'a str,
-    pos: usize,
+pub(crate) struct Xml<'a> {
+    pub(crate) src: &'a str,
+    pub(crate) pos: usize,
 }
 
 fn local(name: &str) -> &str {
@@ -138,12 +138,12 @@ impl<'a> Iterator for Xml<'a> {
     }
 }
 
-fn xml(src: &str) -> Xml<'_> {
+pub(crate) fn xml(src: &str) -> Xml<'_> {
     Xml { src, pos: 0 }
 }
 
 /// The attributes of a tag as (name, raw value).
-fn attributes(mut s: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn attributes(mut s: &str) -> impl Iterator<Item = (&str, &str)> {
     std::iter::from_fn(move || {
         let eq = s.find('=')?;
         let name = s[..eq].trim();
@@ -156,13 +156,13 @@ fn attributes(mut s: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn attr(attrs: &str, name: &str) -> Option<String> {
+pub(crate) fn attr(attrs: &str, name: &str) -> Option<String> {
     attributes(attrs)
         .find(|(n, _)| *n == name)
         .map(|(_, v)| xml_unescape(v))
 }
 
-fn flag(attrs: &str, name: &str) -> bool {
+pub(crate) fn flag(attrs: &str, name: &str) -> bool {
     matches!(attr(attrs, name).as_deref(), Some("1" | "true" | "on"))
 }
 
@@ -349,8 +349,17 @@ fn read_styles(src: &str) -> Vec<Shown> {
     let mut custom: HashMap<u32, Shown> = HashMap::new();
     let mut styles = Vec::new();
     let mut in_cell_xfs = false;
+    // An `mc:AlternateContent` holds the same style twice.
+    let mut fallback = false;
     for event in xml(src) {
         match event {
+            Event::Open {
+                name: "Fallback",
+                empty,
+                ..
+            } => fallback = !empty,
+            Event::Close("Fallback") => fallback = false,
+            _ if fallback => {}
             Event::Open {
                 name: "numFmt",
                 attrs,
@@ -406,7 +415,7 @@ struct Workbook<'a> {
 }
 
 /// A relationship target as a part name. `../x` and `/xl/x` both occur.
-fn resolve_part(base: &str, target: &str) -> String {
+pub(crate) fn resolve_part(base: &str, target: &str) -> String {
     if let Some(absolute) = target.strip_prefix('/') {
         return absolute.to_string();
     }
@@ -430,14 +439,16 @@ struct Rel {
     part: String,
 }
 
+/// The part that lists a part's relationships.
+pub(crate) fn rels_path(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
 fn read_rels(zip: &Zip, part: &str) -> Result<Vec<Rel>> {
-    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
-    let path = if dir.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{dir}/_rels/{file}.rels")
-    };
-    let Some(src) = text_part(zip, &path)? else {
+    let Some(src) = text_part(zip, &rels_path(part))? else {
         return Ok(Vec::new());
     };
     Ok(xml(&src)
@@ -1195,6 +1206,16 @@ pub fn read_xlsx(opts: &ExcelOptions, bytes: &[u8]) -> Result<(Dataset, Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_style_with_a_fallback_counts_once() {
+        let src = "<s><cellXfs count='2'><mc:AlternateContent><mc:Choice><xf numFmtId='14'/></mc:Choice>\
+<mc:Fallback><xf numFmtId='14'/></mc:Fallback></mc:AlternateContent><xf numFmtId='2'/></cellXfs></s>";
+        assert_eq!(
+            read_styles(src),
+            [Shown::Date, Shown::Number(FormatKind::F, Some(2))]
+        );
+    }
 
     #[test]
     fn number_formats() {

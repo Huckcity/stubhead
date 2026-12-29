@@ -94,6 +94,14 @@ fn writes_are_refused_and_leave_no_file() {
         ("export.por", "EXPORT OUTFILE=%."),
         ("save.sav", "SAVE OUTFILE=%."),
         ("xsave.sav", "XSAVE OUTFILE=%."),
+        (
+            "new.xlsx",
+            "SAVE TRANSLATE OUTFILE=% /TYPE=XLS /VERSION=12.",
+        ),
+        (
+            "append.xlsx",
+            "SAVE TRANSLATE OUTFILE=% /TYPE=XLS /VERSION=12 /EXCELOPTIONS SHEET='a' /APPEND.",
+        ),
         ("save.zsav", "SAVE OUTFILE=% /ZCOMPRESSED /KEEP=region."),
         (
             "msave.sav",

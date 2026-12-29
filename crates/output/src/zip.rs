@@ -81,6 +81,8 @@ pub struct ZipEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ZipArchive {
     entries: Vec<ZipEntry>,
+    /// Two members had the same name; `entries` holds the first.
+    pub duplicates: bool,
 }
 
 impl ZipArchive {
@@ -152,6 +154,7 @@ impl ZipArchive {
             }
         }
 
+        let mut duplicates = false;
         let mut entries: Vec<ZipEntry> = Vec::with_capacity(central.len());
         for entry in central {
             if entry.flags & 1 != 0 {
@@ -220,9 +223,14 @@ impl ZipArchive {
                     name: entry.name,
                     data,
                 });
+            } else {
+                duplicates = true;
             }
         }
-        Ok(ZipArchive { entries })
+        Ok(ZipArchive {
+            entries,
+            duplicates,
+        })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -292,7 +300,9 @@ impl<W: Write> ZipWriter<W> {
         }
         let compressed = deflate(data)?;
         let crc = crc32(data);
-        if self.offset > u32::MAX as u64 {
+        // Sizes and offsets are 32 bits and the count is 16 without Zip64.
+        let end = self.offset + compressed.len() as u64 + 0x1_0000;
+        if end.max(data.len() as u64) > u32::MAX as u64 || self.entries.len() >= 0xffff {
             return Err(Error::other("zip: archive exceeds 4 GiB"));
         }
         let offset = self.offset as u32;

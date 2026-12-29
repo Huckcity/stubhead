@@ -229,8 +229,8 @@ fn mistakes_stop_before_a_file_is_written() {
     for (options, want) in [
         ("/OUTFILE='x'", "OUTFILE may only be specified once"),
         ("/TYPE=CSV /TYPE=TAB", "TYPE may only be specified once"),
-        ("/TYPE=BOGUS", "expecting CSV or TAB"),
-        ("/TYPE=XLS /VERSION=12", "/TYPE=XLS is not supported yet"),
+        ("/TYPE=BOGUS", "expecting CSV, TAB or XLS"),
+        ("/TYPE=SAS", "/TYPE=SAS is not supported yet"),
         ("", "Required subcommand TYPE"),
         ("/TYPE=CSV /MISSING=X", "expecting IGNORE or RECODE"),
         ("/TYPE=CSV /CELLS=X", "expecting VALUES or LABELS"),

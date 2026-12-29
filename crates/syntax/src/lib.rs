@@ -25,6 +25,7 @@ mod dates;
 pub mod encoding;
 pub mod examine_ext;
 pub mod excel;
+mod excel_write;
 pub mod expr;
 pub mod factor_matrix;
 pub mod files;

@@ -129,7 +129,7 @@ fn a_file_type_we_cannot_read_or_write_stops_the_job() {
         ("GET STATA FILE='x.dta'", "GET STATA is not supported"),
         ("GET", "expecting FILE"),
         (
-            &format!("SAVE TRANSLATE OUTFILE='{csv}' /TYPE=XLS /VERSION=12"),
+            &format!("SAVE TRANSLATE OUTFILE='{csv}' /TYPE=SAS /VERSION=9"),
             "no file was written",
         ),
     ] {
